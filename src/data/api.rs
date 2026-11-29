@@ -483,10 +483,8 @@ pub fn load_cached_catalog_sync() -> Option<Vec<AppEntry>> {
 }
 fn load_cached_catalog_blocking() -> Option<(Vec<AppEntry>, CatalogVersionInfo)> {
     let (cache_path, version_path) = get_catalog_cache_paths();
-    let version_bytes = std::fs::read(version_path).ok()?;
-    let version_info: CatalogVersionInfo = serde_json::from_slice(&version_bytes).ok()?;
-    let cache_bytes = std::fs::read(cache_path).ok()?;
-    let mut entries: Vec<AppEntry> = serde_json::from_slice(&cache_bytes).ok()?;
+    let version_info: CatalogVersionInfo = read_cache_json(version_path)?;
+    let mut entries: Vec<AppEntry> = read_cache_json(cache_path)?;
     for entry in &mut entries {
         entry.rebuild_derived();
         ensure_cover_fallback(entry);
@@ -495,24 +493,42 @@ fn load_cached_catalog_blocking() -> Option<(Vec<AppEntry>, CatalogVersionInfo)>
     entries.shrink_to_fit();
     Some((entries, version_info))
 }
+/// A file that no longer parses is deleted, so the next fetch rebuilds it from scratch.
+fn read_cache_json<T: serde::de::DeserializeOwned>(path: &str) -> Option<T> {
+    let bytes = std::fs::read(path).ok()?;
+    match serde_json::from_slice(&bytes) {
+        Ok(value) => Some(value),
+        Err(err) => {
+            crate::install::log_file(&format!("corrupt catalog cache {path} ({err}); deleting it"));
+            let _ = std::fs::remove_file(path);
+            None
+        }
+    }
+}
+/// Writes beside the target and renames, so a power cut or full card never leaves half a file in place.
+fn write_cache_json<T: serde::Serialize + ?Sized>(path: &str, value: &T) -> std::io::Result<()> {
+    let temp = format!("{path}.tmp");
+    let mut file = std::io::BufWriter::with_capacity(64 * 1024, std::fs::File::create(&temp)?);
+    serde_json::to_writer(&mut file, value)?;
+    std::io::Write::flush(&mut file)?;
+    drop(file);
+    // ux0 rename does not replace an existing file.
+    let _ = std::fs::remove_file(path);
+    std::fs::rename(&temp, path)
+}
 fn save_cached_catalog_blocking(entries: &[AppEntry], version_info: CatalogVersionInfo) {
+    if entries.is_empty() {
+        return;
+    }
     let (cache_path, version_path) = get_catalog_cache_paths();
     if let Some(parent) = std::path::Path::new(cache_path).parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let Ok(cache_file) = std::fs::File::create(cache_path) else {
-        return;
-    };
-    let mut cache_file = std::io::BufWriter::with_capacity(64 * 1024, cache_file);
-    if serde_json::to_writer(&mut cache_file, entries).is_err()
-        || std::io::Write::flush(&mut cache_file).is_err()
+    if let Err(err) = write_cache_json(cache_path, entries)
+        .and_then(|()| write_cache_json(version_path, &version_info))
     {
-        return;
+        crate::install::log_file(&format!("couldn't save the catalog cache: {err}"));
     }
-    let Ok(version_file) = std::fs::File::create(version_path) else { return };
-    let mut version_file = std::io::BufWriter::with_capacity(4 * 1024, version_file);
-    let _ = serde_json::to_writer(&mut version_file, &version_info);
-    let _ = std::io::Write::flush(&mut version_file);
 }
 fn drop_unavailable_platforms(entries: Vec<AppEntry>) -> Vec<AppEntry> {
     entries
@@ -931,6 +947,18 @@ pub async fn notify_install(app_id: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn corrupt_cache_is_deleted_and_rewritten_whole() {
+        let path = std::env::temp_dir().join(format!("vf_catalog_{}.json", std::process::id()));
+        let path = path.to_str().unwrap();
+        std::fs::write(path, b"[1,2").unwrap();
+        assert_eq!(super::read_cache_json::<Vec<u8>>(path), None);
+        assert!(!std::path::Path::new(path).exists());
+        super::write_cache_json(path, &[1u8, 2]).unwrap();
+        super::write_cache_json(path, &[3u8]).unwrap();
+        assert_eq!(super::read_cache_json::<Vec<u8>>(path), Some(vec![3]));
+        let _ = std::fs::remove_file(path);
+    }
     #[test]
     fn age_secs_parses_rfc3339() {
         // 2020-01-01T00:00:00Z is 1577836800; anything parsed must be far in the past, garbage is None.

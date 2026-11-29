@@ -150,27 +150,27 @@ impl ThemeId {
 }
 
 const MIDNIGHT: Palette = Palette {
-    bg_deep: rgb(0x050a15),
-    bg_header: rgb(0x0a1224),
-    bg_card: rgb(0x142038),
-    bg_card_hover: rgb(0x203152),
-    separator: rgb(0x354a70),
-    text: rgb(0xf4f7fb),
-    text_dim: rgb(0xc6d3e8),
-    text_faint: rgb(0x8298bc),
-    accent: rgb(0x3890ff),
-    accent_soft: rgb(0x73c6ff),
-    primary: rgb(0x0070ff),
-    primary_hover: rgb(0x33a6ff),
-    focus: rgb(0xf4f7fb),
-    focus_glow: glow(0x1eb7ff, 55),
+    bg_deep: rgb(0x000000),
+    bg_header: rgb(0x000000),
+    bg_card: rgb(0x121314),
+    bg_card_hover: rgb(0x1f1f1f),
+    separator: rgb(0x2e3033),
+    text: rgb(0xffffff),
+    text_dim: rgb(0xcccccc),
+    text_faint: rgb(0x8c8c8c),
+    accent: rgb(0x53b1ff),
+    accent_soft: rgb(0x53b1ff),
+    primary: rgb(0x0070cc),
+    primary_hover: rgb(0x1eaedb),
+    focus: rgb(0x1eaedb),
+    focus_glow: glow(0x0070cc, 90),
     success: SUCCESS,
     success_hover: SUCCESS_HOVER,
     warning: WARNING,
     warning_hover: WARNING_HOVER,
     danger: DANGER,
     danger_bg: DANGER_BG,
-    glass_edge: glow(0x2c2c2e, 0x55),
+    glass_edge: glow(0x2e3033, 0x55),
 };
 
 const OBSIDIAN: Palette = Palette {
@@ -666,7 +666,48 @@ pub const FONT_TITLE: f32 = 18.0;
 pub const FONT_HEADLINE: f32 = 24.0;
 
 pub fn font(size: f32) -> egui::FontId {
-    egui::FontId::proportional(size)
+    if size >= DISPLAY_MIN_SIZE {
+        egui::FontId::new(size, egui::FontFamily::Name(DISPLAY_FAMILY.into()))
+    } else {
+        egui::FontId::proportional(size)
+    }
+}
+
+const DISPLAY_FAMILY: &str = "display";
+const DISPLAY_MIN_SIZE: f32 = 22.0;
+/// Packed from `static/fonts` when present at build time; the repo itself carries no SST.
+const SST_DIR: &str = "app0:fonts";
+
+/// egui panics on bytes that are not a font, so anything without a TrueType header is refused.
+fn sst_font(file: &str) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(format!("{SST_DIR}/{file}")).ok()?;
+    if !is_truetype(&bytes) {
+        crate::install::log_file(&format!("ignoring {file}: not a TrueType font"));
+        return None;
+    }
+    Some(bytes)
+}
+
+fn is_truetype(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0, 1, 0, 0])
+}
+
+/// Puts the SST fonts ahead of egui's, which stay as fallback for missing glyphs.
+fn add_text_fonts(fonts: &mut egui::FontDefinitions, regular: Option<Vec<u8>>, light: Option<Vec<u8>>) {
+    let mut add = |fonts: &mut egui::FontDefinitions, family: egui::FontFamily, name: &str, bytes: Vec<u8>| {
+        fonts.font_data.insert(name.to_owned(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+        fonts.families.entry(family).or_default().insert(0, name.to_owned());
+    };
+    if let Some(bytes) = regular {
+        add(fonts, egui::FontFamily::Proportional, "sst-regular", bytes);
+    }
+    // Always registered: `font()` names this family whether or not the file exists.
+    let display = egui::FontFamily::Name(DISPLAY_FAMILY.into());
+    let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+    fonts.families.insert(display.clone(), fallback);
+    if let Some(bytes) = light {
+        add(fonts, display, "sst-light", bytes);
+    }
 }
 
 pub fn glass(color: egui::Color32) -> egui::Color32 {
@@ -731,6 +772,7 @@ pub fn apply_theme(ctx: &egui::Context) {
         egui::FontFamily::Name(super::chrome_icons::ICON_FAMILY.into()),
         vec![super::chrome_icons::ICON_FAMILY.to_owned()],
     );
+    add_text_fonts(&mut fonts, sst_font("SSTRg.TTF"), sst_font("SSTLight.TTF"));
     ctx.set_fonts(fonts);
     let mut style = (*ctx.style()).clone();
     style.spacing.scroll.bar_width = 4.0;
@@ -880,6 +922,19 @@ mod tests {
     fn contrast(a: egui::Color32, b: egui::Color32) -> f32 {
         let (a, b) = (luminance(a), luminance(b));
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn sst_fonts_are_optional_and_checked() {
+        assert!(is_truetype(&[0, 1, 0, 0, 9]));
+        assert!(!is_truetype(b"PK\x03\x04"));
+        assert!(!is_truetype(&[]));
+        let mut fonts = egui::FontDefinitions::default();
+        add_text_fonts(&mut fonts, None, None);
+        let display = egui::FontFamily::Name(DISPLAY_FAMILY.into());
+        assert_eq!(fonts.families[&display], fonts.families[&egui::FontFamily::Proportional]);
+        add_text_fonts(&mut fonts, Some(vec![0]), Some(vec![0]));
+        assert_eq!(fonts.families[&display][..2], ["sst-light", "sst-regular"]);
     }
 
     /// WCAG AA: body text 4.5:1, faint text and the focus ring 3:1.
