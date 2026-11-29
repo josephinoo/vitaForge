@@ -13,6 +13,8 @@ pub enum Prompt {
     AddMember,
     RemoveMember,
     Rename,
+    /// Gives another member this role.
+    Role(&'static str),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,12 +29,24 @@ pub enum Row {
     /// The three dots that open the conversation actions.
     Menu,
     Invite,
+    RevokeInvite,
+    MakeAdmin,
+    RemoveAdmin,
+    MakeOwner,
     AddMember,
     RemoveMember,
     Rename,
+    DeleteGroup,
     Leave,
     Block,
     Unblock,
+}
+
+impl Row {
+    /// Destructive actions take a second press.
+    pub fn needs_confirmation(self) -> bool {
+        matches!(self, Row::Leave | Row::DeleteGroup | Row::Block | Row::RevokeInvite | Row::MakeOwner)
+    }
 }
 
 #[derive(Default)]
@@ -63,10 +77,14 @@ pub fn rows(open: Option<i64>, snapshot: &Snapshot) -> Vec<Row> {
 }
 
 fn actions(conversation: &Conversation) -> Vec<Row> {
-    match (conversation.is_group(), conversation.role == "owner") {
-        (true, true) => vec![Row::Invite, Row::AddMember, Row::RemoveMember, Row::Rename, Row::Leave],
-        (true, false) => vec![Row::Leave],
-        (false, _) => vec![Row::Block, Row::Unblock],
+    use Row::*;
+    if !conversation.is_group() {
+        return vec![Block, Unblock];
+    }
+    match conversation.role.as_str() {
+        "owner" => vec![Invite, RevokeInvite, AddMember, RemoveMember, MakeAdmin, RemoveAdmin, MakeOwner, Rename, Leave, DeleteGroup],
+        "admin" => vec![Invite, RevokeInvite, AddMember, RemoveMember, Rename, Leave],
+        _ => vec![Leave],
     }
 }
 
@@ -156,8 +174,8 @@ impl ChatScreen {
     fn activate(&mut self, row: Row, client: &Client) {
         let confirmed = self.armed == Some(row);
         self.armed = None;
-        // Choosing an action closes the menu; Leave and Block stay for their second press.
-        let arming = matches!(row, Row::Leave | Row::Block) && !confirmed;
+        // Choosing an action closes the menu; Leave, DeleteGroup and Block stay for their second press.
+        let arming = row.needs_confirmation() && !confirmed;
         if self.menu && row != Row::Menu && !arming {
             self.close_menu(client);
         }
@@ -188,11 +206,20 @@ impl ChatScreen {
             Row::AddMember => self.prompt = Some(Prompt::AddMember),
             Row::RemoveMember => self.prompt = Some(Prompt::RemoveMember),
             Row::Rename => self.prompt = Some(Prompt::Rename),
-            Row::Leave | Row::Block if !confirmed => self.armed = Some(row),
+            _ if row.needs_confirmation() && !confirmed => self.armed = Some(row),
+            Row::RevokeInvite => client.send(Command::RevokeInvite),
+            Row::MakeAdmin => self.prompt = Some(Prompt::Role("admin")),
+            Row::RemoveAdmin => self.prompt = Some(Prompt::Role("member")),
+            Row::MakeOwner => self.prompt = Some(Prompt::Role("owner")),
             Row::Leave => {
                 self.open = None;
                 self.focus = 0;
                 client.send(Command::Leave);
+            }
+            Row::DeleteGroup => {
+                self.open = None;
+                self.focus = 0;
+                client.send(Command::DeleteGroup);
             }
             Row::Block | Row::Unblock => {
                 let other = client.snapshot().thread.as_ref().map(|t| t.conversation.name(&client.username).to_owned());
@@ -226,6 +253,7 @@ impl ChatScreen {
             Prompt::AddMember => Command::AddMember(text),
             Prompt::RemoveMember => Command::RemoveMember(text),
             Prompt::Rename => Command::Rename(text),
+            Prompt::Role(role) => Command::Role(text, role),
         });
     }
 }

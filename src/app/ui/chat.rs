@@ -341,17 +341,22 @@ fn menu(
                 for &row in rows {
                     let (key, glyph) = match row {
                         Row::Invite => ("chat-invite", ChromeIcon::Invite),
+                        Row::RevokeInvite => ("chat-revoke-invite", ChromeIcon::Block),
+                        Row::MakeAdmin => ("chat-make-admin", ChromeIcon::AddUser),
+                        Row::RemoveAdmin => ("chat-remove-admin", ChromeIcon::RemoveUser),
+                        Row::MakeOwner => ("chat-make-owner", ChromeIcon::User),
                         Row::AddMember => ("chat-add-member", ChromeIcon::AddUser),
                         Row::RemoveMember => ("chat-remove-member", ChromeIcon::RemoveUser),
                         Row::Rename => ("chat-rename", ChromeIcon::Edit),
+                        Row::DeleteGroup => ("chat-delete-group", ChromeIcon::Trash),
                         Row::Leave => ("chat-leave", ChromeIcon::Leave),
                         Row::Block => ("chat-block", ChromeIcon::Block),
                         _ => ("chat-unblock", ChromeIcon::Unblock),
                     };
                     let armed = screen.armed == Some(row);
                     let key = if armed { "chat-confirm" } else { key };
-                    let color = if armed || matches!(row, Row::Leave | Row::Block) { pal().danger } else { pal().text };
-                    let (rect, response) = ui.allocate_exact_size(egui::vec2(250.0, 36.0), egui::Sense::click());
+                    let color = if armed || row.needs_confirmation() { pal().danger } else { pal().text };
+                    let (rect, response) = ui.allocate_exact_size(egui::vec2(250.0, 28.0), egui::Sense::click());
                     if focused == Some(row) {
                         ui.painter().rect_filled(rect, RADIUS_SM, pal().primary.gamma_multiply(0.35));
                     }

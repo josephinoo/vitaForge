@@ -92,9 +92,13 @@ pub enum Command {
     NewGroup(String),
     Join(String),
     Invite,
+    RevokeInvite,
+    /// (username, new role)
+    Role(String, &'static str),
     AddMember(String),
     RemoveMember(String),
     Rename(String),
+    DeleteGroup,
     Leave,
     Block(String),
     Unblock(String),
@@ -281,7 +285,6 @@ impl Worker {
         let (events_tx, mut events) = mpsc::unbounded_channel();
         // The socket exists only while the chat screen is open.
         let mut socket = None;
-        let mut live_up = false;
         loop {
             let wake = tokio::select! {
                 command = commands.recv() => match command {
@@ -306,13 +309,10 @@ impl Worker {
                     if let Wake::Live(first) = wake {
                         // One refresh covers a burst of events.
                         let mut changed = first != live::Event::Down;
-                        live_up = changed;
                         while let Ok(event) = events.try_recv() {
-                            live_up = event != live::Event::Down;
-                            changed |= live_up;
+                            changed |= event != live::Event::Down;
                         }
                         if !changed || !self.visible {
-                            next = Instant::now() + self.interval(live_up);
                             continue;
                         }
                     }
@@ -324,18 +324,14 @@ impl Worker {
             }
             if !self.visible {
                 socket = None;
-                live_up = false;
             } else if socket.is_none() && self.secret.is_some() {
                 socket = Some(live::open(events_tx.clone()));
             }
-            next = Instant::now() + self.interval(live_up);
+            // shortcut: socket events don't cross server instances, so polling stays on.
+            let interval = if self.visible && self.thread.is_some() { THREAD_POLL } else { IDLE_POLL };
+            next = Instant::now() + interval;
             let _ = self.out.send(self.state.clone());
         }
-    }
-
-    /// Fast polling is only the fallback for an open thread without a socket.
-    fn interval(&self, live_up: bool) -> Duration {
-        if self.visible && self.thread.is_some() && !live_up { THREAD_POLL } else { IDLE_POLL }
     }
 
     async fn check_unread(&mut self) -> anyhow::Result<()> {
@@ -397,6 +393,15 @@ impl Worker {
                 let code = reply["code"].as_str().context("bad server reply")?.to_owned();
                 self.state.notice = Some(Notice::InviteCode(code));
             }
+            Command::RevokeInvite => {
+                let id = self.thread_id()?;
+                call(Method::DELETE, &format!("/me/conversations/{id}/invites"), None).await?;
+            }
+            Command::Role(user, role) => {
+                let id = self.thread_id()?;
+                let path = format!("/me/conversations/{id}/members/{}/role", encode(&user));
+                call(Method::PUT, &path, Some(json!({ "role": role }))).await?;
+            }
             Command::AddMember(user) => {
                 let id = self.thread_id()?;
                 let body = json!({ "usernames": [user.trim()] });
@@ -409,6 +414,12 @@ impl Worker {
             Command::Rename(title) => {
                 let id = self.thread_id()?;
                 call(Method::PATCH, &format!("/me/conversations/{id}"), Some(json!({ "title": title }))).await?;
+            }
+            Command::DeleteGroup => {
+                let id = self.thread_id()?;
+                call(Method::DELETE, &format!("/me/conversations/{id}"), None).await?;
+                self.thread = None;
+                self.state.thread = None;
             }
             Command::Leave => {
                 let id = self.thread_id()?;
@@ -471,8 +482,17 @@ impl Worker {
 
         let thread = self.thread.as_mut().context("no conversation open")?;
         for key in &info.keys {
-            if let Some(plain) = from_hex(&key.wrapped_key).and_then(|w| crypto::unwrap_key(&secret, &w, id, key.version)) {
-                thread.keys.insert(key.version, plain);
+            match from_hex(&key.wrapped_key).and_then(|w| crypto::unwrap_key(&secret, &w, id, key.version)) {
+                Some(plain) => {
+                    thread.keys.insert(key.version, plain);
+                }
+                // A copy that doesn't open is dropped so another member shares it again.
+                None if key.version == info.version && !info.rekey_needed => {
+                    if let Err(err) = call(Method::DELETE, &format!("{path}/{}", key.version), None).await {
+                        crate::install::log_file(&format!("couldn't discard a bad chat key: {err:#}"));
+                    }
+                }
+                None => {}
             }
         }
 
