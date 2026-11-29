@@ -328,7 +328,7 @@ impl RawApp {
             )
         } else {
             (
-                icon_url.map(|u| optimize_external_image(&u, 128, true)),
+                icon_url.map(|u| optimize_external_image(&u, 256, true)),
                 cover_url.map(|u| optimize_external_image(&u, 480, false)),
             )
         };
@@ -1126,7 +1126,7 @@ mod tests {
         let entry = raw.into_app_entry().expect("has a download url");
         assert_eq!(
             entry.icon_url.as_deref(),
-            Some("http://wsrv.nl/?url=https%3A%2F%2Fraw.githubusercontent.com%2Fexample%2Ficon.png&w=128&h=128&fit=cover&output=png&q=82&maxage=1y")
+            Some("http://wsrv.nl/?url=https%3A%2F%2Fraw.githubusercontent.com%2Fexample%2Ficon.png&w=256&h=256&fit=cover&output=png&q=82&maxage=1y")
         );
     }
 
