@@ -7,7 +7,7 @@ pub mod lifecycle;
 mod licensing;
 pub mod notify;
 mod pbp;
-pub mod pkg;
+mod pkg2zip;
 mod promoter;
 pub mod requirements;
 mod sfo;
@@ -557,13 +557,12 @@ async fn run(
     match entry.platform {
         crate::data::Platform::Vita if is_self(entry) => run_self_update(entry, tx, cancel).await,
         crate::data::Platform::Vita => run_vita(entry, tx, cancel).await,
-        crate::data::Platform::Psp => run_psp(entry, tx, cancel).await,
+        crate::data::Platform::Psp
+        | crate::data::Platform::NpsPsp
+        | crate::data::Platform::NpsPsx => run_psp(entry, tx, cancel).await,
         crate::data::Platform::Plugin => run_plugin(entry, tx, cancel).await,
         crate::data::Platform::Theme => theme::run(entry, tx, cancel).await,
         crate::data::Platform::NpsVita => download::or_cancelled(cancel, run_nps_vita(entry, tx)).await,
-        crate::data::Platform::NpsPsp | crate::data::Platform::NpsPsx => {
-            bail!("PSP/PS1 installs are temporarily unavailable")
-        }
     }
 }
 async fn run_nps_vita(entry: &AppEntry, tx: &watch::Sender<Progress>) -> Result<Progress> {
@@ -576,53 +575,26 @@ async fn run_nps_vita(entry: &AppEntry, tx: &watch::Sender<Progress>) -> Result<
 async fn install_pbp_pkg(
     entry: &AppEntry,
     tx: &watch::Sender<Progress>,
+    cancel: &Arc<AtomicBool>,
     pkg_path: &Path,
-    kind: pkg::PkgKind,
     storage: crate::data::settings::PspStorage,
 ) -> Result<Progress> {
     let mount = storage.mount();
-    let psp_game_dir = format!("{mount}pspemu/PSP/GAME");
     let psp_license_dir = format!("{mount}pspemu/PSP/LICENSE");
     let _ = tx.send(Progress::Decrypting);
-    let staging_dir = PathBuf::from(EXTRACT_DIR).join(format!("pbp_{:?}", kind));
-    let pkg_path_owned = pkg_path.to_path_buf();
-    let staging_dir_worker = staging_dir.clone();
-    let extract_fn = match kind {
-        pkg::PkgKind::Psx => pkg::extract_psx,
-        pkg::PkgKind::Psp => pkg::extract_psp,
-        _ => bail!("invalid pkg kind for pbp install"),
-    };
-    tokio::task::spawn_blocking(move || extract_fn(&pkg_path_owned, &staging_dir_worker))
-        .await
-        .context("the pkg extract worker crashed")??;
+    // Staged on the destination partition so the final moves are renames.
+    let stage = format!("{mount}data/vitaforge/psp_stage/");
+    let _ = std::fs::remove_dir_all(&stage);
+    // On this thread, not a blocking worker: pkg2zip needs the install thread's 1 MB stack.
+    let unpacked = pkg2zip::unpack(&pkg_path.to_string_lossy(), &stage, &mut |done, total| {
+        let _ = tx.send(Progress::Extracting { done: (done / 1024) as u32, total: (total / 1024) as u32, file: 0, files: 0 });
+        cancel.load(Ordering::Relaxed)
+    })
+    .and_then(|()| move_into_pspemu(&Path::new(&stage).join("pspemu"), &PathBuf::from(format!("{mount}pspemu")), entry));
+    let _ = std::fs::remove_dir_all(&stage);
+    check_cancelled(cancel)?;
+    unpacked?;
     let _ = std::fs::remove_file(pkg_path);
-
-    let eboot_path = staging_dir.join("EBOOT.PBP");
-    let disc_id =
-        pbp::read_disc_id(&eboot_path).unwrap_or_else(|| entry.titleid.trim().to_string());
-    let final_id = if disc_id.len() >= 9 {
-        &disc_id[..9]
-    } else {
-        entry.titleid.trim()
-    };
-
-    let dest = PathBuf::from(&psp_game_dir).join(final_id);
-    std::fs::create_dir_all(&psp_game_dir)?;
-    let _ = std::fs::remove_dir_all(&dest);
-    if std::fs::rename(&staging_dir, &dest).is_err() {
-        std::fs::create_dir_all(&dest)?;
-        for entry in std::fs::read_dir(&staging_dir)? {
-            let entry = entry?;
-            let file_name = entry.file_name();
-            let dest_path = dest.join(&file_name);
-            if entry.metadata()?.is_dir() {
-                merge_into(&entry.path(), &dest_path)?;
-            } else {
-                std::fs::copy(entry.path(), &dest_path)?;
-            }
-        }
-        let _ = std::fs::remove_dir_all(&staging_dir);
-    }
 
     if licensing::is_module_present("NoPspEmuDrm_kern") {
         let content_id = licensing::resolve_content_id(entry)?;
@@ -715,12 +687,7 @@ async fn run_psp(
         std::fs::create_dir_all(WORK_DIR).context("couldn't create the work folder")?;
         let pkg_path = Path::new(TEMP_PKG);
         download(&entry.download_url, pkg_path, tx, cancel).await?;
-        let kind = match entry.platform {
-            crate::data::Platform::NpsPsx => pkg::PkgKind::Psx,
-            crate::data::Platform::NpsPsp => pkg::PkgKind::Psp,
-            _ => bail!("unexpected platform in NPS block"),
-        };
-        return install_pbp_pkg(entry, tx, pkg_path, kind, settings.psp_storage).await;
+        return install_pbp_pkg(entry, tx, cancel, pkg_path, settings.psp_storage).await;
     }
     std::fs::create_dir_all(WORK_DIR).context("couldn't create the work folder")?;
     download(&entry.download_url, Path::new(TEMP_VPK), tx, cancel).await?;
@@ -1455,6 +1422,29 @@ fn discard_data_download(dest: &Path) {
     if let Some(dir) = dest.parent().filter(|d| d.starts_with(TEMP_DATA_DIR)) {
         let _ = std::fs::remove_dir(dir);
     }
+}
+/// Moves an unpacked tree into pspemu, renaming a GAME folder to the EBOOT's disc ID (as usagi-pkgj does).
+fn move_into_pspemu(from: &Path, to: &Path, entry: &AppEntry) -> Result<()> {
+    let games = from.join("PSP/GAME");
+    if let Ok(folders) = std::fs::read_dir(&games) {
+        for folder in folders.flatten() {
+            let Some(disc_id) = pbp::read_disc_id(&folder.path().join("EBOOT.PBP")) else {
+                continue;
+            };
+            // Path-safe IDs only: it comes from inside the downloaded file.
+            let Some(id) = disc_id.get(..9).filter(|id| id.bytes().all(|b| b.is_ascii_alphanumeric())) else {
+                continue;
+            };
+            let renamed = games.join(id);
+            if renamed != folder.path() {
+                std::fs::rename(folder.path(), renamed).context("couldn't name the game folder")?;
+            }
+        }
+    }
+    if !from.is_dir() {
+        bail!("'{}' pkg had no game files", entry.name);
+    }
+    merge_into(from, to)
 }
 fn merge_into(from: &Path, to: &Path) -> Result<()> {
     std::fs::create_dir_all(to)?;

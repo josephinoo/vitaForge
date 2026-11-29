@@ -24,6 +24,17 @@ fn main() {
         build.flag_if_supported("-mfpu=neon");
     }
     build.compile("zrif_c");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("vita") {
+        let mut pkg2zip = cc::Build::new();
+        pkg2zip.opt_level(3).warnings(false);
+        for name in ["aes", "crc32", "out", "psp", "sys_vita"] {
+            pkg2zip.file(format!("src/install/pkg2zip/pkg2zip_{name}.c"));
+        }
+        pkg2zip
+            .file("src/install/pkg2zip/miniz_tdef.c")
+            .file("src/install/pkg2zip/psp_pkg_unpack.c")
+            .compile("pkg2zip");
+    }
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
