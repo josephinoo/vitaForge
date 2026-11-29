@@ -30,7 +30,7 @@ pub fn removable(entry: &AppEntry) -> bool {
         return true;
     }
     let id = entry.titleid.trim().to_uppercase();
-    entry.platform == Platform::Vita
+    matches!(entry.platform, Platform::Vita | Platform::NpsVita)
         && valid_title(&id)
         && !PROTECTED_TITLES.iter().any(|protected| id.starts_with(protected))
 }

@@ -2417,6 +2417,13 @@ impl App {
                     }
                 }
                 if let AppState::Catalog(catalog) = &mut self.state {
+                    if catalog.tab == StoreTab::Roms && self.roms.sidebar_focus {
+                        if !self.roms.filtered_indices(&catalog.search_query).is_empty() {
+                            self.roms.sidebar_focus = false;
+                            self.audio.play(crate::audio::Sfx::Navigate);
+                        }
+                        return Ok(());
+                    }
                     if catalog.focus_pane == FocusPane::Sidebar {
                         if catalog.leave_sidebar() {
                             self.audio.play(crate::audio::Sfx::Navigate);
@@ -2425,11 +2432,13 @@ impl App {
                     }
                     if catalog.tab == StoreTab::Categories
                         && (catalog.category_filter.is_some()
+                            || catalog.genre_filter.is_some()
                             || catalog.favorites_filter
                             || !catalog.search_query.is_empty()
                             || catalog.search_requested)
                     {
                         catalog.category_filter = None;
+                        catalog.genre_filter = None;
                         catalog.favorites_filter = false;
                         catalog.search_query.clear();
                         catalog.search_requested = false;
@@ -2998,15 +3007,24 @@ impl App {
             AppCommand::Input(step @ (InputCommand::CategoryPrev | InputCommand::CategoryNext)) => {
                 let AppState::Catalog(catalog) = &self.state else { return Ok(()) };
                 let groups = ContentTypeGroup::ALL;
-                // Library/Updates are footer-chip only: not in the ring, L/R leaves them as ROMs would.
+                let roms_slot = groups.len();
+                let library_slot = groups.len() + 1;
+                let updates_slot = groups.len() + 2;
                 let current = match catalog.tab {
                     StoreTab::Categories => groups.iter().position(|&g| g == catalog.content_type_group).unwrap_or(0),
-                    StoreTab::Roms | StoreTab::Library | StoreTab::Updates => groups.len(),
+                    StoreTab::Roms => roms_slot,
+                    StoreTab::Library => library_slot,
+                    StoreTab::Updates => updates_slot,
                 };
-                let next = ring_step(current, groups.len() + 1, step == InputCommand::CategoryNext);
-                let command = match groups.get(next) {
-                    Some(&group) => AppCommand::SetContentTypeGroup(group),
-                    None => AppCommand::SetStoreTab(StoreTab::Roms),
+                let next = ring_step(current, groups.len() + 3, step == InputCommand::CategoryNext);
+                let command = if let Some(&group) = groups.get(next) {
+                    AppCommand::SetContentTypeGroup(group)
+                } else if next == roms_slot {
+                    AppCommand::SetStoreTab(StoreTab::Roms)
+                } else if next == library_slot {
+                    AppCommand::SetStoreTab(StoreTab::Library)
+                } else {
+                    AppCommand::SetStoreTab(StoreTab::Updates)
                 };
                 self.handle_command(command)?;
                 // Moving by buttons must leave something highlighted.
@@ -3149,6 +3167,8 @@ impl App {
                         lightbox: None,
                         data_prompt: false,
                         uninstall_prompt: false,
+                        clash_prompt: None,
+                        comment_entry_requested: false,
                         ..
                     } => {
                         // Only move to things that are actually on screen.
@@ -3258,12 +3278,10 @@ impl App {
                                 InputCommand::MoveDown => nav.sub_index = (nav.sub_index + 1).min(last),
                                 _ => {}
                             }
-                            // Live preview: the whole app recolors as the cursor moves, persisting the theme.
+                            // Live preview: recolor without persisting until Confirm; Back reverts to theme_before.
                             if nav.sub == Some(ui::settings::SubPage::Theme) {
                                 let theme = ui::theme::ThemeId::ALL[nav.sub_index];
                                 ui::theme::set_theme(theme);
-                                data::settings::set_theme(theme);
-                                nav.theme_before = theme;
                             }
                         } else if nav.rail {
                             match direction {
@@ -3489,6 +3507,9 @@ impl App {
                 }
             }
             AppCommand::OpenSettings => {
+                if self.navigation_locked() {
+                    return Ok(());
+                }
                 let previous = match std::mem::replace(&mut self.state, AppState::Loading) {
                     AppState::Catalog(catalog) => Box::new(catalog),
                     AppState::Detail { previous, .. } => previous,
@@ -4406,13 +4427,10 @@ fn plugin_entries(apps: &[AppEntry]) -> Vec<AppEntry> {
     apps.iter().filter(|app| app.platform == crate::data::Platform::Plugin).cloned().collect()
 }
 
-/// Closes an open choice list; ensures the active theme is persisted.
+/// Closes an open choice list; reverts any unconfirmed theme preview.
 fn close_settings_sub(nav: &mut ui::settings::SettingsNav) {
     if nav.sub == Some(ui::settings::SubPage::Theme) {
-        let theme = ui::theme::ThemeId::ALL[nav.sub_index.min(ui::theme::ThemeId::ALL.len() - 1)];
-        ui::theme::set_theme(theme);
-        data::settings::set_theme(theme);
-        nav.theme_before = theme;
+        ui::theme::set_theme(nav.theme_before);
     }
     nav.sub = None;
     nav.moving = false;

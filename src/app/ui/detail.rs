@@ -975,9 +975,9 @@ pub(crate) fn install_progress_modal_opt(
                                 pal().text_dim
                             };
                             let bat_str = if charging {
-                                format!("⚡ {pct}%")
+                                format!("CHG {pct}%")
                             } else {
-                                format!("🔋 {pct}%")
+                                format!("BAT {pct}%")
                             };
                             ui.label(
                                 egui::RichText::new(bat_str)
@@ -1006,10 +1006,18 @@ pub(crate) fn install_progress_modal_opt(
                             }
                             ui.add_space(8.0);
                         }
-                        ui.label(
-                            egui::RichText::new(job.label_for(lang))
-                                .size(FONT_SMALL)
-                                .color(pal().text_dim),
+                        let status_color = if matches!(job, crate::install::Progress::Failed(_)) {
+                            pal().danger
+                        } else {
+                            pal().text_dim
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(job.label_for(lang))
+                                    .size(FONT_SMALL)
+                                    .color(status_color),
+                            )
+                            .wrap(),
                         );
                         if cancellable {
                             ui.add_space(14.0);
@@ -1480,6 +1488,7 @@ fn install_action(
     entry: &crate::data::AppEntry,
     state: InstallState,
     install: Option<&crate::install::Progress>,
+    focused: bool,
     commands: &mut Vec<AppCommand>,
 ) {
     use crate::install::Progress;
@@ -1555,8 +1564,7 @@ fn install_action(
                 galley,
                 text_color,
             );
-            if enabled {
-                // Soft always-on ring for gamepad focus; brightens on hover.
+            if enabled && focused {
                 let glow_t = 0.55 + 0.45 * hover_t;
                 ui.painter().rect_stroke(
                     rect.expand(1.5 + 0.5 * hover_t),
@@ -1778,7 +1786,15 @@ fn left_column(
     // A running install is represented by the modal above the detail view.
     // Do not replace this action with a progress bar in the background.
     if install.is_none() {
-        install_action(ui, lang, entry, state, None, commands);
+        install_action(
+            ui,
+            lang,
+            entry,
+            state,
+            None,
+            detail_focus == DetailFocus::Primary,
+            commands,
+        );
         ui.add_space(8.0);
     }
     if entry.platform == crate::data::Platform::Theme && state != InstallState::Absent {
@@ -2480,6 +2496,7 @@ fn heavy_data_prompt(
     ui.label(egui::RichText::new(lang.data_heavy_choose()).size(FONT_BODY).color(pal().text_dim));
     ui.add_space(12.0);
     ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
         option_card(ui, 220.0, |ui| {
             ui.label(egui::RichText::new(lang.data_heavy_vita_title()).size(FONT_BODY).strong().color(pal().text));
             ui.add_space(6.0);
@@ -2633,10 +2650,10 @@ fn theme_detail(
             theme_stats(ui, lang, entry);
             ui.add_space(14.0);
             if install.is_none() {
-                install_action(ui, lang, entry, state, None, commands);
+                install_action(ui, lang, entry, state, None, true, commands);
                 ui.add_space(6.0);
             }
-            if state != InstallState::Absent {
+            if entry.platform == crate::data::Platform::Theme && state != InstallState::Absent {
                 ui.label(egui::RichText::new(lang.tr("theme-apply-hint")).size(FONT_SMALL).color(pal().success));
                 ui.add_space(6.0);
             }
@@ -2647,7 +2664,11 @@ fn theme_detail(
                     if let Some(action) = secondary
                         && action_chip(ui, Glyph::Triangle, action_label(lang, action))
                     {
-                        commands.push(AppCommand::InstallCurrent);
+                        commands.push(if action == DetailAction::Open {
+                            AppCommand::LaunchCurrent
+                        } else {
+                            AppCommand::InstallCurrent
+                        });
                     }
                     if let Some(action) = tertiary
                         && action_chip(ui, Glyph::Square, action_label(lang, action))

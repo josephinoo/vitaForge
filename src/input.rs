@@ -281,13 +281,34 @@ pub fn map_keyboard_event(event: &Event) -> Option<AppCommand> {
     };
     Some(command.into())
 }
+/// Returns `true` when the PS Vita system enter button is Circle (Asian/JP units).
+pub fn circle_confirms() -> bool {
+    static CIRCLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CIRCLE.get_or_init(|| {
+        #[cfg(target_os = "vita")]
+        unsafe {
+            let mut enter_button: i32 = 1;
+            let rc = vitasdk_sys::sceAppUtilSystemParamGetInt(
+                vitasdk_sys::SCE_SYSTEM_PARAM_ID_ENTER_BUTTON as u32,
+                &mut enter_button,
+            );
+            rc == 0 && enter_button == vitasdk_sys::SCE_SYSTEM_PARAM_ENTER_BUTTON_CIRCLE as i32
+        }
+        #[cfg(not(target_os = "vita"))]
+        {
+            false
+        }
+    })
+}
+
 pub fn map_controller_button_event(event: &Event) -> Option<AppCommand> {
     let Event::ControllerButtonDown { button, .. } = event else {
         return None;
     };
+    let swapped = circle_confirms();
     let command = match button {
-        Button::A => InputCommand::Confirm,
-        Button::B => InputCommand::Back,
+        Button::A => if swapped { InputCommand::Back } else { InputCommand::Confirm },
+        Button::B => if swapped { InputCommand::Confirm } else { InputCommand::Back },
         Button::Y => return Some(AppCommand::CycleCategoryFilter),
         Button::Start => return Some(AppCommand::OpenSettings),
         Button::X => return Some(AppCommand::FlipSortDirection),

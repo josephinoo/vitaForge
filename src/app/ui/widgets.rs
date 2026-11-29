@@ -48,9 +48,10 @@ pub(crate) fn button_texture(ctx: &egui::Context, glyph: Glyph) -> Option<egui::
             ),
         ]
     });
+    let swapped = crate::input::circle_confirms();
     match glyph {
-        Glyph::Cross => Some(textures[0].clone()),
-        Glyph::Circle => Some(textures[1].clone()),
+        Glyph::Cross => Some(textures[if swapped { 1 } else { 0 }].clone()),
+        Glyph::Circle => Some(textures[if swapped { 0 } else { 1 }].clone()),
         Glyph::Triangle => Some(textures[2].clone()),
         Glyph::Square => Some(textures[3].clone()),
         Glyph::Shoulders | Glyph::Start => None,
@@ -562,14 +563,14 @@ pub(crate) fn install_marker(painter: &egui::Painter, rect: egui::Rect, state: I
         InstallState::Installed => pal().success,
         InstallState::Outdated => pal().warning,
     };
-    let size = 14.0;
+    let size = 16.0;
     let marker = egui::Rect::from_min_size(
         egui::pos2(rect.right() - size - 4.0, rect.top() + 4.0),
         egui::vec2(size, size),
     );
     let center = marker.center();
     painter.rect_filled(marker, RADIUS_XS, color);
-    let stroke = egui::Stroke::new(2.0_f32, pal().text);
+    let stroke = egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(0x12, 0x13, 0x14));
     match state {
         InstallState::Installed => {
             painter.line_segment(

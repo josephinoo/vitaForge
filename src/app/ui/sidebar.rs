@@ -217,7 +217,7 @@ fn sidebar_action_row(
     } else if !matches!(fill, egui::Color32::TRANSPARENT) {
         ui.painter().rect_filled(rect, RADIUS_SM, fill);
     }
-    if focused && !active {
+    if focused {
         ui.painter().rect_stroke(
             rect,
             RADIUS_SM,
@@ -276,7 +276,7 @@ pub(crate) fn sidebar_row(
     } else if !matches!(fill, egui::Color32::TRANSPARENT) {
         ui.painter().rect_filled(rect, RADIUS_SM, fill);
     }
-    if focused && !active {
+    if focused {
         ui.painter().rect_stroke(
             rect,
             RADIUS_SM,

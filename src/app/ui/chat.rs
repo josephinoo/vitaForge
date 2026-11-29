@@ -132,10 +132,14 @@ fn aside(
             let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::click());
             let open = matches!(row, Row::Conversation(id) if screen.open == Some(id));
             let is_focused = focused == Some(row);
-            if open || is_focused {
-                ui.painter().rect_filled(rect, RADIUS_MD, WASH);
+            if open {
+                ui.painter().rect_filled(rect, RADIUS_MD, pal().bg_card);
+                let bar = egui::Rect::from_min_size(rect.min + egui::vec2(2.0, 8.0), egui::vec2(3.0, rect.height() - 16.0));
+                ui.painter().rect_filled(bar, 1.5, pal().accent);
             }
             if is_focused {
+                ui.painter().rect_filled(rect, RADIUS_MD, WASH);
+                ui.painter().rect_stroke(rect, RADIUS_MD, egui::Stroke::new(FOCUS_STROKE, pal().focus), egui::StrokeKind::Inside);
                 follow_focus(ui, &response, (row, list.len()));
             }
             let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));

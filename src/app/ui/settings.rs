@@ -784,6 +784,7 @@ fn auth_input_row(
         ui.painter().rect_filled(rect, RADIUS_MD, WASH);
     }
     if focused {
+        scroll_on_focus_change(ui, &response);
     }
     let icon_rect = egui::Rect::from_center_size(egui::pos2(rect.left() + 28.0, rect.center().y), egui::Vec2::splat(18.0));
     chrome_icons::paint(ui, icon, icon_rect, pal().text);
@@ -867,6 +868,7 @@ fn auth_link_row(
     let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::click());
     if focused {
         ui.painter().rect_stroke(rect, RADIUS_MD, egui::Stroke::new(1.5_f32, pal().focus), egui::StrokeKind::Inside);
+        scroll_on_focus_change(ui, &response);
     }
     let icon_rect = egui::Rect::from_center_size(egui::pos2(rect.left() + 24.0, rect.center().y), egui::Vec2::splat(18.0));
     let color = if response.hovered() || focused { pal().text } else { pal().text_dim };

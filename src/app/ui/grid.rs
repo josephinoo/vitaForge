@@ -160,15 +160,25 @@ fn paint_cover_placeholder(
 }
 
 pub(crate) fn tile_label_below(ui: &mut egui::Ui, rect: egui::Rect, name: &str, focused: bool) {
-    if rect.height() <= 0.0 {
+    if rect.height() <= 0.0 || rect.width() <= 4.0 {
         return;
     }
-    let mut job =
-        egui::text::LayoutJob::simple(name.to_owned(), font(FONT_SMALL), pal().text, rect.width());
-    job.wrap.max_rows = 2;
+    let label_rect = egui::Rect::from_min_max(
+        rect.min,
+        egui::pos2(rect.right() - 4.0, rect.bottom()),
+    );
+    let clip = label_rect.intersect(ui.clip_rect());
+    let mut job = egui::text::LayoutJob::simple(
+        name.to_owned(),
+        font(FONT_SMALL),
+        pal().text,
+        label_rect.width(),
+    );
+    job.wrap.max_rows = 1;
     job.wrap.break_anywhere = false;
     job.wrap.overflow_character = Some('…');
     let galley = ui.fonts(|f| f.layout_job(job));
+    let painter = ui.painter().with_clip_rect(clip);
     if focused && galley.elided {
         // A long title on the focused tile scrolls past instead of ending in "…".
         let line = ui.fonts(|f| f.layout_no_wrap(name.to_owned(), font(FONT_SMALL), pal().text));
@@ -176,19 +186,18 @@ pub(crate) fn tile_label_below(ui: &mut egui::Ui, rect: egui::Rect, name: &str, 
         let span = line.size().x + gap;
         let time = ui.input(|i| i.time) as f32;
         let travel = ((time - 0.8).max(0.0) * 32.0) % span;
-        let painter = ui.painter().with_clip_rect(rect);
-        let y = rect.top() + (rect.height() - line.size().y) / 2.0;
+        let y = label_rect.top() + (label_rect.height() - line.size().y) / 2.0;
         painter.galley(
-            egui::pos2(rect.left() - travel, y),
+            egui::pos2(label_rect.left() - travel, y),
             line.clone(),
             pal().text,
         );
-        painter.galley(egui::pos2(rect.left() - travel + span, y), line, pal().text);
-        ui.ctx().request_repaint();
+        painter.galley(egui::pos2(label_rect.left() - travel + span, y), line, pal().text);
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
         return;
     }
-    let pos = egui::pos2(rect.left(), rect.top());
-    ui.painter().galley(pos, galley, pal().text);
+    let y = label_rect.top() + (label_rect.height() - galley.size().y) / 2.0;
+    painter.galley(egui::pos2(label_rect.left(), y), galley, pal().text);
 }
 
 pub(crate) fn tile_platform_badge(
