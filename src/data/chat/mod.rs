@@ -199,11 +199,14 @@ impl std::fmt::Display for Status {
 impl std::error::Error for Status {}
 
 async fn call(method: Method, path: &str, body: Option<Value>) -> anyhow::Result<Value> {
-    let mut request = crate::data::api::request(method, path).timeout(Duration::from_secs(20));
-    if let Some(body) = body {
-        request = request.json(&body);
-    }
-    let response = request.send().await?;
+    let response = crate::data::api::send_authed(|| {
+        let request = crate::data::api::request(method.clone(), path).timeout(Duration::from_secs(20));
+        match &body {
+            Some(body) => request.json(body),
+            None => request,
+        }
+    })
+    .await?;
     let status = response.status();
     if !status.is_success() {
         let body: Value = response.json().await.unwrap_or_default();

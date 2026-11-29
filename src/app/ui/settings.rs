@@ -370,16 +370,10 @@ fn rail(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCommand>) 
         let (rect, response) = ui.allocate_exact_size(egui::vec2(RAIL_WIDTH, 42.0), egui::Sense::click());
         let radius = rect.height() / 2.0;
         // Active section = solid pill; the ring only shows while the rail has focus.
-        let (fill, text) = if active {
-            (pal().primary, egui::Color32::WHITE)
-        } else if response.hovered() {
-            (pal().text.gamma_multiply(0.08), pal().text)
-        } else {
-            (egui::Color32::TRANSPARENT, pal().text_dim)
-        };
-        ui.painter().rect_filled(rect, radius, fill);
+        // PS5 rail: the chosen section is bright, the rest recede; focus adds a faint wash.
+        let text = dim(pal().text, active || response.hovered());
         if focused {
-            ui.painter().rect_stroke(rect.expand(3.0), radius + 3.0, egui::Stroke::new(2.0_f32, pal().focus), egui::StrokeKind::Inside);
+            ui.painter().rect_filled(rect, radius, WASH);
         }
         let icon = egui::Rect::from_center_size(egui::pos2(rect.left() + 26.0, rect.center().y), egui::Vec2::splat(18.0));
         chrome_icons::paint(ui, section_icon(*section), icon, text);
@@ -635,20 +629,10 @@ fn account_section(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<Ap
         let focused = nav.current_row() == Some(Row::AccountLogout);
         let logout_height = 54.0;
         let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), logout_height), egui::Sense::click());
-        let bg_fill = if response.hovered() {
-            pal().danger.gamma_multiply(0.18)
-        } else {
-            pal().danger.gamma_multiply(0.10)
-        };
-        let stroke_color = if focused {
-            pal().focus
-        } else {
-            pal().danger.gamma_multiply(0.45)
-        };
-        ui.painter().rect_filled(rect, RADIUS_MD, bg_fill);
-        ui.painter().rect_stroke(rect, RADIUS_MD, egui::Stroke::new(1.0_f32, stroke_color), egui::StrokeKind::Inside);
+        // Destructive stays a PS5 pill; only the label is red.
+        focus_pill(ui.painter(), rect, focused || response.hovered());
         if focused {
-            ui.painter().rect_stroke(rect.expand(2.0), RADIUS_MD + 2.0, egui::Stroke::new(2.0_f32, pal().focus), egui::StrokeKind::Inside);
+            scroll_on_focus_change(ui, &response);
         }
 
         // Center content: "Log out" + icon, subtitle "Disconnect your VitaForge account from this console"
@@ -674,7 +658,7 @@ fn account_section(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<Ap
             egui::Align2::CENTER_CENTER,
             &lang.tr("auth-logout-hint"),
             font(FONT_SMALL),
-            pal().text_dim,
+            if focused || response.hovered() { egui::Color32::from_rgb(0x55, 0x55, 0x55) } else { pal().text_dim },
         );
 
         if response.clicked() {
@@ -794,10 +778,12 @@ fn auth_input_row(
     focused: bool,
 ) -> bool {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_HEIGHT), egui::Sense::click());
-    let lift = if focused { 0.12 } else if response.hovered() { 0.09 } else { 0.06 };
-    ui.painter().rect_filled(rect, RADIUS_MD, pal().text.gamma_multiply(lift));
+    // PS5 list: plain rows on thin separators; only the focused one gets a wash.
+    ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, egui::Stroke::new(1.0_f32, pal().separator));
+    if focused || response.hovered() {
+        ui.painter().rect_filled(rect, RADIUS_MD, WASH);
+    }
     if focused {
-        ui.painter().rect_stroke(rect.expand(2.0), RADIUS_MD + 2.0, egui::Stroke::new(2.0_f32, pal().focus), egui::StrokeKind::Inside);
     }
     let icon_rect = egui::Rect::from_center_size(egui::pos2(rect.left() + 28.0, rect.center().y), egui::Vec2::splat(18.0));
     chrome_icons::paint(ui, icon, icon_rect, pal().text);
@@ -852,31 +838,18 @@ fn auth_button_row(
 ) -> bool {
     let height = 48.0;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::click());
-    let fill = if busy {
-        pal().primary.gamma_multiply(0.7)
-    } else if response.hovered() {
-        pal().primary.gamma_multiply(0.9)
-    } else {
-        pal().primary
-    };
-    let radius = height / 2.0;
-    ui.painter().rect_filled(rect, radius, fill);
-    ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.5_f32, pal().accent_soft), egui::StrokeKind::Inside);
-    if focused {
-        ui.painter().rect_stroke(rect.expand(2.5), radius + 2.5, egui::Stroke::new(2.0_f32, pal().focus), egui::StrokeKind::Inside);
-    }
-
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), font(FONT_BODY), egui::Color32::WHITE);
+    let ink = dim(focus_pill(ui.painter(), rect, focused || response.hovered()), !busy);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font(FONT_BODY), ink);
     let text_w = galley.size().x;
     if let Some(ic) = icon {
         let ic_size = 16.0;
         let gap = 8.0;
         let start_x = rect.center().x - (ic_size + gap + text_w) / 2.0;
         let ic_rect = egui::Rect::from_center_size(egui::pos2(start_x + ic_size / 2.0, rect.center().y), egui::Vec2::splat(ic_size));
-        chrome_icons::paint(ui, ic, ic_rect, egui::Color32::WHITE);
-        ui.painter().galley(egui::pos2(start_x + ic_size + gap, rect.center().y - galley.size().y / 2.0), galley, egui::Color32::WHITE);
+        chrome_icons::paint(ui, ic, ic_rect, ink);
+        ui.painter().galley(egui::pos2(start_x + ic_size + gap, rect.center().y - galley.size().y / 2.0), galley, ink);
     } else {
-        ui.painter().galley(egui::pos2(rect.center().x - text_w / 2.0, rect.center().y - galley.size().y / 2.0), galley, egui::Color32::WHITE);
+        ui.painter().galley(egui::pos2(rect.center().x - text_w / 2.0, rect.center().y - galley.size().y / 2.0), galley, ink);
     }
     if focused {
         scroll_on_focus_change(ui, &response);
@@ -988,15 +961,17 @@ fn setting_row(
     control: impl FnOnce(&mut egui::Ui),
 ) -> bool {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_HEIGHT), egui::Sense::click());
-    let lift = if focused { 0.12 } else if response.hovered() { 0.09 } else { 0.06 };
-    ui.painter().rect_filled(rect, RADIUS_MD, pal().text.gamma_multiply(lift));
+    // PS5 list: plain rows on thin separators; only the focused one gets a wash.
+    ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, egui::Stroke::new(1.0_f32, pal().separator));
+    if focused || response.hovered() {
+        ui.painter().rect_filled(rect, RADIUS_MD, WASH);
+    }
     if focused {
-        ui.painter().rect_stroke(rect, RADIUS_MD, egui::Stroke::new(2.0_f32, pal().focus), egui::StrokeKind::Inside);
         scroll_on_focus_change(ui, &response);
         #[cfg(test)]
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test_focus_rect"), (rect, ui.clip_rect())));
     }
-    let title_color = if destructive { pal().danger } else { pal().text };
+    let title_color = dim(if destructive { pal().danger } else { pal().text }, focused || response.hovered());
     let icon_color = if destructive { pal().danger } else if focused { pal().text } else { pal().text_dim };
     let icon_rect = egui::Rect::from_center_size(egui::pos2(rect.left() + 26.0, rect.center().y), egui::Vec2::splat(18.0));
     chrome_icons::paint(ui, icon, icon_rect, icon_color);
@@ -1087,10 +1062,12 @@ fn swatch(ui: &mut egui::Ui, p: &Palette, size: egui::Vec2) {
 fn theme_row(ui: &mut egui::Ui, theme: ThemeId, name: &str, saved: bool, focused: bool) -> bool {
     const THEME_ROW_HEIGHT: f32 = 40.0;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), THEME_ROW_HEIGHT), egui::Sense::click());
-    let lift = if focused { 0.12 } else if response.hovered() { 0.09 } else { 0.06 };
-    ui.painter().rect_filled(rect, RADIUS_MD, pal().text.gamma_multiply(lift));
+    // PS5 list: plain rows on thin separators; only the focused one gets a wash.
+    ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, egui::Stroke::new(1.0_f32, pal().separator));
+    if focused || response.hovered() {
+        ui.painter().rect_filled(rect, RADIUS_MD, WASH);
+    }
     if focused {
-        ui.painter().rect_stroke(rect, RADIUS_MD, egui::Stroke::new(2.0_f32, pal().focus), egui::StrokeKind::Inside);
         scroll_on_focus_change(ui, &response);
     }
     let preview = egui::Rect::from_min_size(egui::pos2(rect.left() + 10.0, rect.top() + 7.0), egui::vec2(42.0, THEME_ROW_HEIGHT - 14.0));

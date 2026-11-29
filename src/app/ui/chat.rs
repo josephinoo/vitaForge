@@ -52,7 +52,11 @@ pub(crate) fn chat_page(ctx: &egui::Context, lang: Language, screen: &ChatScreen
         match thread {
             Some(thread) => messages(ui, lang, thread, focused, &mut commands),
             None => {
-                let key = if screen.open.is_some() || !snapshot.loaded {
+                // A failed load (e.g. expired session) already shows its error; no endless "Loading".
+                let failed = matches!(snapshot.notice, Some(Notice::Error(_)));
+                let key = if failed {
+                    "chat-pick"
+                } else if screen.open.is_some() || !snapshot.loaded {
                     "chat-loading"
                 } else if snapshot.inbox.is_empty() {
                     "chat-empty"
@@ -129,10 +133,9 @@ fn aside(
             let open = matches!(row, Row::Conversation(id) if screen.open == Some(id));
             let is_focused = focused == Some(row);
             if open || is_focused {
-                ui.painter().rect_filled(rect, RADIUS_MD, pal().primary.gamma_multiply(0.3));
+                ui.painter().rect_filled(rect, RADIUS_MD, WASH);
             }
             if is_focused {
-                ui.painter().rect_stroke(rect, RADIUS_MD, egui::Stroke::new(2.0_f32, pal().focus), egui::StrokeKind::Inside);
                 follow_focus(ui, &response, (row, list.len()));
             }
             let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
@@ -159,8 +162,9 @@ fn aside(
                     _ => ("chat-join", ChromeIcon::Join),
                 };
                 let at = egui::Rect::from_center_size(rect.left_center() + egui::vec2(17.0, 0.0), egui::Vec2::splat(17.0));
-                chrome_icons::paint(ui, glyph, at, pal().accent_soft);
-                painter.text(rect.left_center() + egui::vec2(34.0, 0.0), egui::Align2::LEFT_CENTER, lang.tr(key), font(FONT_SMALL), pal().accent_soft);
+                let ink = dim(pal().text, is_focused);
+                chrome_icons::paint(ui, glyph, at, ink);
+                painter.text(rect.left_center() + egui::vec2(34.0, 0.0), egui::Align2::LEFT_CENTER, lang.tr(key), font(FONT_SMALL), ink);
             }
             if response.clicked() {
                 commands.push(AppCommand::ChatActivate(row));

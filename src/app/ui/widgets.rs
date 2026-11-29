@@ -420,38 +420,17 @@ pub(crate) fn pill_button(ui: &mut egui::Ui, label: &str, active: bool) -> bool 
 }
 
 pub(crate) fn pill_button_focused(ui: &mut egui::Ui, label: &str, active: bool, focused: bool) -> bool {
-    let text_color = if active { pal().bg_deep } else { pal().text };
-    let galley = ui.fonts(|f| f.layout_no_wrap(label.to_owned(), font(FONT_SMALL), text_color));
-    let size = egui::vec2(galley.size().x + 22.0, 28.0);
+    let galley_size = ui.fonts(|f| f.layout_no_wrap(label.to_owned(), font(FONT_SMALL), pal().text)).size();
+    let size = egui::vec2(galley_size.x + 22.0, 28.0);
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     let response = ui.interact(rect.expand2(egui::vec2(3.0, 4.0)), ui.id().with(label), egui::Sense::click());
-    let hover_t = if response.hovered() { 1.0_f32 } else { 0.0_f32 };
-    if active {
-        ui.painter()
-            .rect_filled(rect, rect.height() / 2.0, pal().text);
-    } else {
-        ui.painter().rect_filled(
-            rect,
-            rect.height() / 2.0,
-            pal().bg_card.lerp_to_gamma(pal().bg_card_hover, hover_t),
-        );
-        ui.painter().rect_stroke(
-            rect,
-            rect.height() / 2.0,
-            egui::Stroke::new(1.0_f32, pal().separator),
-            egui::StrokeKind::Inside,
-        );
+    let text_color = focus_pill(ui.painter(), rect, active || focused || response.hovered());
+    if focused && active {
+        // Selected and focused: a ring tells the cursor apart from the chosen filter.
+        ui.painter().rect_stroke(rect.expand(2.0), rect.height() / 2.0 + 2.0, egui::Stroke::new(FOCUS_STROKE, pal().focus), egui::StrokeKind::Outside);
     }
-    if focused {
-        ui.painter().rect_stroke(
-            rect.expand(1.5),
-            rect.height() / 2.0,
-            egui::Stroke::new(FOCUS_STROKE, pal().focus),
-            egui::StrokeKind::Outside,
-        );
-    }
-    ui.painter()
-        .galley(rect.center() - galley.size() / 2.0, galley, text_color);
+    let galley = ui.fonts(|f| f.layout_no_wrap(label.to_owned(), font(FONT_SMALL), text_color));
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, text_color);
     response.clicked()
 }
 

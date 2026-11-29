@@ -71,6 +71,7 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
             data_language,
             data_step,
             uninstall_prompt,
+            clash_prompt,
             detail_focus,
             verified_tab,
             previous,
@@ -80,7 +81,7 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
                 .as_ref()
                 .filter(|job| job.app_id == entry.id)
                 .map(shown_progress);
-            detail_screen(
+            let mut commands = detail_screen(
                 ctx,
                 &app.icons,
                 &app.installed,
@@ -111,7 +112,11 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
                 app.report_choice,
                 app.verify_modal.as_ref(),
                 app.is_dimmed(),
-            )
+            );
+            if let Some(other) = clash_prompt {
+                detail::clash_modal(ctx, app.lang, other, &mut commands);
+            }
+            commands
         }
         AppState::Settings { nav, previous } => {
             // The catalog still draws the footer hints; the page covers the rest.

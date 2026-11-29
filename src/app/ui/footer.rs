@@ -223,9 +223,7 @@ pub(crate) fn button_hints(
     egui::TopBottomPanel::bottom("hints")
         .exact_height(HINT_BAR_HEIGHT)
         .frame(
-            egui::Frame::NONE
-                .fill(glass(pal().bg_header))
-                .stroke(egui::Stroke::new(1.0_f32, pal().glass_edge)),
+            egui::Frame::NONE.fill(egui::Color32::TRANSPARENT),
         )
         .show(ctx, |ui| {
             let panel = ui.max_rect();
@@ -248,6 +246,16 @@ pub(crate) fn button_hints(
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.set_min_height(row.height());
                         ui.spacing_mut().item_spacing.x = 3.0;
+                        // PS5 keeps the hints in a dark box in the corner, not a full-width bar.
+                        let width = hints_width(ui, hints);
+                        if width > 0.0 {
+                            let right = ui.max_rect().right();
+                            let box_rect = egui::Rect::from_min_max(
+                                egui::pos2(right - width - 8.0, row.top() - 2.0),
+                                egui::pos2(right + 6.0, row.bottom() + 2.0),
+                            );
+                            paint_frosted(ui.painter(), box_rect, RADIUS_XS, 0x90);
+                        }
                         for (i, (glyph, label)) in hints.iter().enumerate().rev() {
                             let visual_i = i;
                             if visual_i == 2 || visual_i == 4 {

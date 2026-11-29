@@ -5,6 +5,7 @@ pub struct SfoIds {
     pub content_id: Option<String>,
     pub disc_id: Option<String>, // from usagi-pkgj's DISC_ID extraction for PSP install routing
     pub app_ver: Option<String>,
+    pub title: Option<String>,
 }
 fn u16_at(bytes: &[u8], offset: usize) -> Result<u16> {
     let slice = bytes.get(offset..offset + 2).context("sfo truncated")?;
@@ -30,6 +31,7 @@ pub fn read_ids(sfo: &[u8]) -> Result<SfoIds> {
     let mut content_id = None;
     let mut disc_id = None;
     let mut app_ver = None;
+    let mut title = None;
     for index in 0..entries {
         let entry = 20 + index * 16;
         let key_offset = u16_at(sfo, entry)? as usize;
@@ -50,6 +52,7 @@ pub fn read_ids(sfo: &[u8]) -> Result<SfoIds> {
                     disc_id = Some(value);
                 }
             }
+            "TITLE" => title = Some(string_at(sfo, data_table + data_offset, value_len)),
             "APP_VER" => {
                 let value = string_at(sfo, data_table + data_offset, value_len);
                 if !value.is_empty() {
@@ -64,6 +67,7 @@ pub fn read_ids(sfo: &[u8]) -> Result<SfoIds> {
         content_id,
         disc_id,
         app_ver,
+        title,
     })
 }
 pub fn read_app_ver(param_sfo: &std::path::Path) -> Option<String> {

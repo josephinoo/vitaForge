@@ -694,7 +694,7 @@ fn is_truetype(bytes: &[u8]) -> bool {
 
 /// Puts the SST fonts ahead of egui's, which stay as fallback for missing glyphs.
 fn add_text_fonts(fonts: &mut egui::FontDefinitions, regular: Option<Vec<u8>>, light: Option<Vec<u8>>) {
-    let mut add = |fonts: &mut egui::FontDefinitions, family: egui::FontFamily, name: &str, bytes: Vec<u8>| {
+    let add = |fonts: &mut egui::FontDefinitions, family: egui::FontFamily, name: &str, bytes: Vec<u8>| {
         fonts.font_data.insert(name.to_owned(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
         fonts.families.entry(family).or_default().insert(0, name.to_owned());
     };
@@ -708,6 +708,21 @@ fn add_text_fonts(fonts: &mut egui::FontDefinitions, regular: Option<Vec<u8>>, l
     if let Some(bytes) = light {
         add(fonts, display, "sst-light", bytes);
     }
+}
+
+/// PS5 lists: the focused item is full color, everything else recedes.
+pub fn dim(color: egui::Color32, focused: bool) -> egui::Color32 {
+    if focused { color } else { color.gamma_multiply(0.45) }
+}
+
+/// Faint white wash behind an unfocused button or the active list item.
+pub const WASH: egui::Color32 = glow(0xffffff, 0x1a);
+
+/// PS5 button: solid white when focused, a faint wash otherwise. Returns the text color to use.
+pub fn focus_pill(painter: &egui::Painter, rect: egui::Rect, focused: bool) -> egui::Color32 {
+    let (fill, text) = if focused { (egui::Color32::WHITE, rgb(0x121314)) } else { (WASH, pal().text) };
+    painter.rect_filled(rect, rect.height() / 2.0, fill);
+    text
 }
 
 pub fn glass(color: egui::Color32) -> egui::Color32 {
@@ -836,7 +851,6 @@ pub fn paint_background(painter: &egui::Painter, rect: egui::Rect) {
     painter.add(egui::Shape::mesh(wash));
 }
 
-pub const HERO_FRACTION: f32 = 0.46;
 
 pub fn backdrop_url(entry: &crate::data::AppEntry) -> Option<&str> {
     entry
@@ -844,6 +858,33 @@ pub fn backdrop_url(entry: &crate::data::AppEntry) -> Option<&str> {
         .as_deref()
         .or_else(|| entry.screenshot_urls.first().map(String::as_str))
         .or(entry.cover_url.as_deref())
+}
+
+const FROST_SIDE: u32 = 24;
+const FROST_KEY: &str = "frost_backdrop";
+
+#[derive(Clone, Copy)]
+struct Frost {
+    texture: egui::TextureId,
+    band: egui::Rect,
+    uv: egui::Rect,
+    frame: u64,
+}
+
+/// Frosted-glass panel over the current game art; a plain dark panel when there is none.
+pub fn paint_frosted(painter: &egui::Painter, rect: egui::Rect, radius: f32, shade: u8) {
+    let ctx = painter.ctx();
+    let frost = ctx.data(|d| d.get_temp::<Frost>(egui::Id::new(FROST_KEY)));
+    // Only art painted this frame or the last one counts: other screens have no backdrop.
+    if let Some(f) = frost.filter(|f| ctx.cumulative_pass_nr() <= f.frame + 1) {
+        let map = |p: egui::Pos2| {
+            let t = (p - f.band.min) / f.band.size();
+            f.uv.min + t * f.uv.size()
+        };
+        let uv = egui::Rect::from_min_max(map(rect.min), map(rect.max));
+        painter.add(egui::epaint::RectShape::filled(rect, radius, egui::Color32::WHITE).with_texture(f.texture, uv));
+    }
+    painter.rect_filled(rect, radius, egui::Color32::from_black_alpha(shade));
 }
 
 pub fn paint_hero(ui: &egui::Ui, icons: &IconCache, entry: &crate::data::AppEntry) -> bool {
@@ -856,38 +897,33 @@ pub fn paint_hero(ui: &egui::Ui, icons: &IconCache, entry: &crate::data::AppEntr
     let Some(texture) = icons.get_hero(ui.ctx(), url) else {
         return icons.is_loading(url, crate::app::icons::HERO_SIDE);
     };
-    let band = egui::Rect::from_min_max(
-        screen.left_top(),
-        egui::pos2(
-            screen.right(),
-            screen.top() + screen.height() * HERO_FRACTION,
-        ),
-    );
+    // PS5: the art fills the screen and a scrim keeps the text side readable.
+    let band = screen;
     let size = texture.size_vec2();
     let scale = (band.width() / size.x).max(band.height() / size.y);
-    let uv_size = egui::vec2(
-        band.width() / scale / size.x,
-        band.height() / scale / size.y,
-    );
-    let uv = egui::Rect::from_min_size(
-        ((egui::Vec2::splat(1.0) - uv_size) / 2.0).to_pos2(),
-        uv_size,
-    );
+    let uv_size = egui::vec2(band.width() / scale / size.x, band.height() / scale / size.y);
+    let uv = egui::Rect::from_min_size(((egui::Vec2::splat(1.0) - uv_size) / 2.0).to_pos2(), uv_size);
     let mut mesh = egui::Mesh::with_texture(texture.id());
-    mesh.add_rect_with_uv(band, uv, egui::Color32::WHITE.gamma_multiply(0.7));
+    mesh.add_rect_with_uv(band, uv, egui::Color32::WHITE);
     ui.painter().add(egui::Shape::mesh(mesh));
-    let fade = egui::Rect::from_min_max(
-        egui::pos2(band.left(), band.top() + band.height() * 0.35),
-        band.right_bottom(),
-    );
-    let mut scrim = egui::Mesh::default();
-    scrim.colored_vertex(fade.left_top(), egui::Color32::TRANSPARENT);
-    scrim.colored_vertex(fade.right_top(), egui::Color32::TRANSPARENT);
-    scrim.colored_vertex(fade.right_bottom(), pal().bg_deep);
-    scrim.colored_vertex(fade.left_bottom(), pal().bg_deep);
-    scrim.add_triangle(0, 1, 2);
-    scrim.add_triangle(0, 2, 3);
-    ui.painter().add(egui::Shape::mesh(scrim));
+    // Same art at a tiny size: stretched with linear filtering it reads as frosted glass, no blur pass.
+    if let Some(small) = icons.get_sized(ui.ctx(), url, FROST_SIDE) {
+        let frame = ui.ctx().cumulative_pass_nr();
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(FROST_KEY), Frost { texture: small.id(), band, uv, frame }));
+    }
+    let shade = |alpha: f32| pal().bg_deep.gamma_multiply(alpha);
+    let gradient = |rect: egui::Rect, [tl, tr, br, bl]: [egui::Color32; 4]| {
+        let mut m = egui::Mesh::default();
+        for (pos, color) in [(rect.left_top(), tl), (rect.right_top(), tr), (rect.right_bottom(), br), (rect.left_bottom(), bl)] {
+            m.colored_vertex(pos, color);
+        }
+        m.add_triangle(0, 1, 2);
+        m.add_triangle(0, 2, 3);
+        ui.painter().add(egui::Shape::mesh(m));
+    };
+    gradient(band, [shade(0.88), shade(0.25), shade(0.25), shade(0.88)]);
+    let bottom = egui::Rect::from_min_max(egui::pos2(band.left(), band.center().y), band.right_bottom());
+    gradient(bottom, [egui::Color32::TRANSPARENT, egui::Color32::TRANSPARENT, shade(0.95), shade(0.95)]);
     false
 }
 

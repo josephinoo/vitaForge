@@ -453,3 +453,7 @@ settings-psp-target = Destinazione installazione PSP/PS1
 settings-psp-target-hint = Adrenaline estrae EBOOT.PBP in pspemu; LiveArea usa BGDL (richiede NoPspEmuDrm)
 settings-psp-storage = Archiviazione PSP/PS1
 settings-psp-storage-hint = Partizione per le installazioni Adrenaline (ux0: o uma0:)
+mark-updated = Segna come aggiornata
+clash-title = Stesso Title ID
+clash-body = "{ $name }" è installata con questo Title ID. L’installazione la sostituisce.
+clash-confirm = Sostituisci

@@ -742,6 +742,8 @@ pub enum AppState {
         data_language: usize,
         data_step: DataStep,
         uninstall_prompt: bool,
+        /// Name of the installed app this install would overwrite.
+        clash_prompt: Option<String>,
         detail_focus: DetailFocus,
         verified_tab: bool,
     },
@@ -1060,6 +1062,8 @@ impl App {
             let _ = tx.send(result);
         });
 
+        tokio::spawn(async { data::api::renew_session(None).await });
+
         let (self_update_tx, self_update_rx) = oneshot::channel();
         tokio::spawn(async move {
             let Some(release) = crate::install::github::latest_release(SELF_REPO_URL).await else {
@@ -1276,6 +1280,11 @@ impl App {
     }
     /// What "update all" would install: homebrew and plugins with a newer
     /// version, no extra data to pick, never the store itself.
+    pub fn can_mark_updated(&self, entry: &AppEntry) -> bool {
+        self.installed.state(entry) == crate::install::installed::InstallState::Outdated
+            && !matches!(entry.platform, crate::data::Platform::Plugin | crate::data::Platform::Theme)
+            && !crate::install::is_self(entry)
+    }
     pub fn is_updatable(&self, entry: &AppEntry) -> bool {
         self.installed.state(entry) == crate::install::installed::InstallState::Outdated
             && matches!(
@@ -2382,6 +2391,9 @@ impl App {
                 if matches!(self.state, AppState::Detail { uninstall_prompt: true, .. }) {
                     return self.handle_command(AppCommand::CancelUninstall);
                 }
+                if matches!(self.state, AppState::Detail { clash_prompt: Some(_), .. }) {
+                    return self.handle_command(AppCommand::CancelClash);
+                }
                 if matches!(self.state, AppState::Detail { .. })
                     && !self.update_active
                     && self.install.as_ref().is_some_and(|job| job.progress.is_cancellable())
@@ -2578,6 +2590,8 @@ impl App {
                 }
             }
             AppCommand::TertiaryAction if matches!(self.state, AppState::Detail { data_prompt: true, .. }) => {}
+            AppCommand::SecondaryAction | AppCommand::TertiaryAction
+                if matches!(self.state, AppState::Detail { clash_prompt: Some(_), .. }) => {}
             AppCommand::SecondaryAction => {
                 if let AppState::Detail { app, lightbox: None, .. } = &self.state
                     && self.install.is_none()
@@ -2731,6 +2745,8 @@ impl App {
                     .apps
                     .iter()
                     .filter(|candidate| self.is_updatable(candidate))
+                    // Never let a batch update replace one app with another that shares its title id.
+                    .filter(|candidate| self.installed.title_clash(candidate, &catalog.apps).is_none())
                     .filter(|candidate| {
                         seen.insert(crate::install::installed::index_key(candidate))
                     })
@@ -2811,6 +2827,15 @@ impl App {
                 };
                 return self.handle_command(AppCommand::ScreenshotStep(step));
             }
+            AppCommand::Input(InputCommand::CategoryPrev | InputCommand::CategoryNext)
+                if matches!(
+                    self.state,
+                    AppState::Detail { lightbox: None, data_prompt: false, uninstall_prompt: false, clash_prompt: None, .. }
+                ) && self.report_modal.is_none()
+                    && self.verify_modal.is_none() =>
+            {
+                return self.handle_command(AppCommand::MarkUpdated);
+            }
             AppCommand::Input(InputCommand::Confirm) => {
                 if self.self_update_prompt {
                     self.self_update_prompt = false;
@@ -2848,6 +2873,9 @@ impl App {
                 }
                 if matches!(self.state, AppState::Detail { uninstall_prompt: true, .. }) {
                     return self.handle_command(AppCommand::ConfirmUninstall);
+                }
+                if matches!(self.state, AppState::Detail { clash_prompt: Some(_), .. }) {
+                    return self.handle_command(AppCommand::ConfirmClash);
                 }
                 if let AppState::Detail { lightbox: None, app, detail_focus, previous, comments, verified_tab, .. } = &self.state {
                     match *detail_focus {
@@ -3361,28 +3389,41 @@ impl App {
                 }
             }
             AppCommand::BackToCatalog => self.back_to_catalog(),
-            AppCommand::InstallCurrent => {
-                let busy = self.install.as_ref().is_some_and(|job| !job.progress.is_finished());
-                if let AppState::Detail { app, data_prompt, data_language, data_step, .. } =
-                    &mut self.state
-                    && !busy
-                    && app.data_url.is_some()
-                    && !*data_prompt
+            AppCommand::MarkUpdated => {
+                if let AppState::Detail { app, .. } = &self.state
+                    && self.install.is_none()
+                    && self.can_mark_updated(app)
                 {
-                    *data_prompt = true;
-                    *data_step = DataStep::Choice;
-                    *data_language = preferred_data_language(app, self.lang);
+                    match self.installed.mark_updated(app) {
+                        Ok(()) => self.audio.play(crate::audio::Sfx::Activation),
+                        Err(err) => eprintln!("mark as updated failed: {err}"),
+                    }
+                }
+            }
+            AppCommand::ConfirmClash => {
+                if let AppState::Detail { clash_prompt, .. } = &mut self.state
+                    && clash_prompt.take().is_some()
+                {
+                    self.install_current();
+                }
+            }
+            AppCommand::CancelClash => {
+                if let AppState::Detail { clash_prompt, .. } = &mut self.state
+                    && clash_prompt.take().is_some()
+                {
+                    self.audio.play(crate::audio::Sfx::HideModal);
+                }
+            }
+            AppCommand::InstallCurrent => {
+                if let AppState::Detail { app, previous, data_prompt: false, clash_prompt, .. } = &mut self.state
+                    && !self.install.as_ref().is_some_and(|job| !job.progress.is_finished())
+                    && let Some(other) = self.installed.title_clash(app, &previous.apps)
+                {
+                    *clash_prompt = Some(other);
                     self.audio.play(crate::audio::Sfx::ShowModal);
                     return Ok(());
                 }
-                if let AppState::Detail { app, data_language, .. } = &self.state
-                    && !busy
-                {
-                    let entry = data::with_data_language(app, *data_language);
-                    if crate::install::space_shortfall(&entry).is_none() {
-                        self.start_install(entry);
-                    }
-                }
+                self.install_current();
             }
             AppCommand::WantGameData => {
                 if let AppState::Detail { app, data_prompt: true, data_step, .. } = &mut self.state
@@ -3745,6 +3786,9 @@ impl App {
                 }
             }
             AppCommand::AuthLogout => {
+                if let Some(token) = crate::data::auth::current().and_then(|s| s.refresh_token) {
+                    tokio::spawn(crate::data::api::revoke_session(token));
+                }
                 crate::data::auth::logout();
                 self.verifier_status = None;
                 self.verifier_rx = None;
@@ -3765,6 +3809,29 @@ impl App {
             return Ok(());
         }
         self.handle_command(AppCommand::InstallCurrent)
+    }
+    fn install_current(&mut self) {
+        let busy = self.install.as_ref().is_some_and(|job| !job.progress.is_finished());
+        if let AppState::Detail { app, data_prompt, data_language, data_step, .. } =
+            &mut self.state
+            && !busy
+            && app.data_url.is_some()
+            && !*data_prompt
+        {
+            *data_prompt = true;
+            *data_step = DataStep::Choice;
+            *data_language = preferred_data_language(app, self.lang);
+            self.audio.play(crate::audio::Sfx::ShowModal);
+            return;
+        }
+        if let AppState::Detail { app, data_language, .. } = &self.state
+            && !busy
+        {
+            let entry = data::with_data_language(app, *data_language);
+            if crate::install::space_shortfall(&entry).is_none() {
+                self.start_install(entry);
+            }
+        }
     }
     fn start_install(&mut self, entry: AppEntry) {
         let app_id = entry.id.clone();
@@ -3868,6 +3935,7 @@ impl App {
             data_language: 0,
             data_step: DataStep::Choice,
             uninstall_prompt: false,
+            clash_prompt: None,
             lightbox: None,
             detail_focus: DetailFocus::Primary,
             verified_tab: false,
@@ -3924,6 +3992,7 @@ impl App {
             data_language: 0,
             data_step: DataStep::Choice,
             uninstall_prompt: false,
+            clash_prompt: None,
             lightbox: None,
             detail_focus: DetailFocus::Primary,
             verified_tab: false,
@@ -3987,7 +4056,7 @@ impl App {
     }
 }
 #[cfg(test)]
-mod sort_tests {
+pub(crate) mod sort_tests {
     #[test]
     fn ps_games_row_walks_its_pills() {
         use crate::app::ui::sidebar::{sidebar_slots, SidebarSlot};
@@ -4009,7 +4078,7 @@ mod sort_tests {
     use super::*;
     use crate::data::Category;
 
-    pub(super) fn entry(id: &str, source_catalog: &str, size_bytes: u64, downloads: u64, rating: f32, updated_at: &str) -> AppEntry {
+    pub(crate) fn entry(id: &str, source_catalog: &str, size_bytes: u64, downloads: u64, rating: f32, updated_at: &str) -> AppEntry {
         let mut e = AppEntry {
             id: id.to_owned(),
             titleid: String::new(),

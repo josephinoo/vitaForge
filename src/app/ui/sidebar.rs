@@ -212,7 +212,7 @@ fn sidebar_action_row(
         ui.painter().rect_filled(
             rect,
             RADIUS_SM,
-            pal().primary.gamma_multiply(0.35 + 0.45 * active_t),
+            WASH.gamma_multiply(0.5 + 0.5 * active_t),
         );
     } else if !matches!(fill, egui::Color32::TRANSPARENT) {
         ui.painter().rect_filled(rect, RADIUS_SM, fill);
@@ -221,7 +221,7 @@ fn sidebar_action_row(
         ui.painter().rect_stroke(
             rect,
             RADIUS_SM,
-            egui::Stroke::new(FOCUS_STROKE, pal().accent_soft),
+            egui::Stroke::new(FOCUS_STROKE, pal().focus),
             egui::StrokeKind::Outside,
         );
     }
@@ -272,7 +272,7 @@ pub(crate) fn sidebar_row(
         .animate_bool_with_time(ui.id().with(("side", label)), active, 0.12);
     if active_t > 0.01 {
         ui.painter()
-            .rect_filled(rect, RADIUS_SM, pal().primary.gamma_multiply(active_t));
+            .rect_filled(rect, RADIUS_SM, WASH.gamma_multiply(active_t));
     } else if !matches!(fill, egui::Color32::TRANSPARENT) {
         ui.painter().rect_filled(rect, RADIUS_SM, fill);
     }
@@ -280,7 +280,7 @@ pub(crate) fn sidebar_row(
         ui.painter().rect_stroke(
             rect,
             RADIUS_SM,
-            egui::Stroke::new(FOCUS_STROKE, pal().accent_soft),
+            egui::Stroke::new(FOCUS_STROKE, pal().focus),
             egui::StrokeKind::Outside,
         );
     }
