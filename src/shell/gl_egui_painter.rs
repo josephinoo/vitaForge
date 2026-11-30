@@ -241,36 +241,6 @@ impl GlEguiPainter {
                 -1.0, 1.0, 1.0, 1.0,
             ];
             glUniformMatrix4fv(self.uniform_projection, 1, GL_FALSE, projection.as_ptr());
-            glBindBuffer(GL_ARRAY_BUFFER, self.vbo);
-            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, self.ibo);
-            let stride = (VERTEX_STRIDE * std::mem::size_of::<f32>()) as i32;
-            glVertexAttribPointer(
-                self.attr_pos as u32,
-                2,
-                GL_FLOAT,
-                GL_FALSE,
-                stride,
-                ptr::null(),
-            );
-            glEnableVertexAttribArray(self.attr_pos as u32);
-            glVertexAttribPointer(
-                self.attr_uv as u32,
-                2,
-                GL_FLOAT,
-                GL_FALSE,
-                stride,
-                (2 * std::mem::size_of::<f32>()) as *const _,
-            );
-            glEnableVertexAttribArray(self.attr_uv as u32);
-            glVertexAttribPointer(
-                self.attr_color as u32,
-                4,
-                GL_FLOAT,
-                GL_FALSE,
-                stride,
-                (4 * std::mem::size_of::<f32>()) as *const _,
-            );
-            glEnableVertexAttribArray(self.attr_color as u32);
             glEnable(GL_SCISSOR_TEST);
         }
 
@@ -301,8 +271,8 @@ impl GlEguiPainter {
             if mesh.indices.is_empty() || mesh.vertices.is_empty() {
                 continue;
             }
-            let uv_scale = match self.textures.get(&mesh.texture_id) {
-                Some(t) => t.uv_scale,
+            let (uv_scale, tex_w, tex_h) = match self.textures.get(&mesh.texture_id) {
+                Some(t) => (t.uv_scale, t.width.max(1) as f32, t.height.max(1) as f32),
                 None => {
                     missing_textures += 1;
                     continue;
@@ -328,12 +298,12 @@ impl GlEguiPainter {
             }
             let base_index = (self.vertices.len() / VERTEX_STRIDE) as u32;
             let max_u = if uv_scale.x < 1.0 {
-                (uv_scale.x - 0.5 / crate::app::icons::MAX_ICON_SIDE as f32).max(0.0)
+                (uv_scale.x - 0.5 / tex_w).max(0.0)
             } else {
                 1.0
             };
             let max_v = if uv_scale.y < 1.0 {
-                (uv_scale.y - 0.5 / crate::app::icons::MAX_ICON_SIDE as f32).max(0.0)
+                (uv_scale.y - 0.5 / tex_h).max(0.0)
             } else {
                 1.0
             };
@@ -374,6 +344,34 @@ impl GlEguiPainter {
                     (self.vertices.len() * std::mem::size_of::<f32>()) as isize,
                     self.vertices.as_ptr() as *const _,
                 );
+                let stride = (VERTEX_STRIDE * std::mem::size_of::<f32>()) as i32;
+                glVertexAttribPointer(
+                    self.attr_pos as u32,
+                    2,
+                    GL_FLOAT,
+                    GL_FALSE,
+                    stride,
+                    ptr::null(),
+                );
+                glEnableVertexAttribArray(self.attr_pos as u32);
+                glVertexAttribPointer(
+                    self.attr_uv as u32,
+                    2,
+                    GL_FLOAT,
+                    GL_FALSE,
+                    stride,
+                    (2 * std::mem::size_of::<f32>()) as *const _,
+                );
+                glEnableVertexAttribArray(self.attr_uv as u32);
+                glVertexAttribPointer(
+                    self.attr_color as u32,
+                    4,
+                    GL_FLOAT,
+                    GL_FALSE,
+                    stride,
+                    (4 * std::mem::size_of::<f32>()) as *const _,
+                );
+                glEnableVertexAttribArray(self.attr_color as u32);
                 glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, self.ibo);
                 glBufferSubData(
                     GL_ELEMENT_ARRAY_BUFFER,

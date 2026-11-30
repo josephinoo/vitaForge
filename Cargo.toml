@@ -1,14 +1,16 @@
 [package]
 name = "vitaforge"
-version = "0.1.15"
+version = "0.1.16"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "Homebrew catalog browser for games/apps/ports on the PS Vita"
 [dependencies]
-aes = { version = "0.8", default-features = false }
 anyhow = "1"
 bytes = "1"
-ctr = { version = "0.9", default-features = false }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+hkdf = "0.12"
+sha2 = "0.10"
+x25519-dalek = { version = "2", default-features = false, features = ["static_secrets"] }
 egui = "0.31"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
@@ -21,7 +23,7 @@ reqwest = { version = "0.12", features = ["gzip", "json", "rustls-tls", "stream"
 sdl2 = { version = "0.38", features = ["use-pkgconfig", "unsafe_textures"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 sha1 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate-flate2", "flate2"] }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
@@ -48,8 +50,8 @@ title_name = "VitaForge"
 assets = "static"
 vita_make_fself_flags = []
 # Vita/Vita3K read APP_VER from param.sfo (XX.YY). Keep in sync with package.version
-# 0.1.15 → 01.15 (minor.patch). Catalog update checks use stamped semver, not this field.
-vita_mksfoex_flags = ["-d", "ATTRIBUTE2=12", "-s", "APP_VER=01.15"]
+# 0.1.16 → 01.16 (minor.patch). Catalog update checks use stamped semver, not this field.
+vita_mksfoex_flags = ["-d", "ATTRIBUTE2=12", "-s", "APP_VER=01.16"]
 [profile.release]
 opt-level = "s"
 lto = "fat"

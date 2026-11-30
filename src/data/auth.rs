@@ -9,7 +9,11 @@ pub struct AuthSession {
     #[serde(default)]
     pub user_id: i64,
     pub username: String,
+    /// Short-lived access token, sent on every request.
     pub token: String,
+    /// Trades for a new access token; absent on sessions from servers or builds without it.
+    #[serde(default)]
+    pub refresh_token: Option<String>,
     /// Server role at login ("verifier", "admin", ...); empty on sessions saved by older builds.
     #[serde(default)]
     pub role: String,

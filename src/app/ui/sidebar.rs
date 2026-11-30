@@ -36,7 +36,7 @@ pub fn active_sidebar_index(
     let target = if favorites_filter {
         SidebarSlot::Favorites
     } else if let Some(cat) = selected {
-        SidebarSlot::Category(cat)
+        SidebarSlot::Category(cat.sidebar_group())
     } else {
         match sort_order {
             SortOrder::Rating => SidebarSlot::Featured,
@@ -141,7 +141,7 @@ pub(crate) fn catalog_sidebar(
                             |ui, rect, tint| chrome_icons::paint(ui, ChromeIcon::for_category(category), rect, tint),
                             lang.sidebar_platform_label(category),
                             Some(count),
-                            selected == Some(category) && !favorites_filter,
+                            selected.map(Category::sidebar_group) == Some(category) && !favorites_filter,
                             focused,
                         )
                         .clicked()
@@ -212,16 +212,16 @@ fn sidebar_action_row(
         ui.painter().rect_filled(
             rect,
             RADIUS_SM,
-            pal().primary.gamma_multiply(0.35 + 0.45 * active_t),
+            WASH.gamma_multiply(0.5 + 0.5 * active_t),
         );
     } else if !matches!(fill, egui::Color32::TRANSPARENT) {
         ui.painter().rect_filled(rect, RADIUS_SM, fill);
     }
-    if focused && !active {
+    if focused {
         ui.painter().rect_stroke(
             rect,
             RADIUS_SM,
-            egui::Stroke::new(FOCUS_STROKE, pal().accent_soft),
+            egui::Stroke::new(FOCUS_STROKE, pal().focus),
             egui::StrokeKind::Outside,
         );
     }
@@ -272,15 +272,15 @@ pub(crate) fn sidebar_row(
         .animate_bool_with_time(ui.id().with(("side", label)), active, 0.12);
     if active_t > 0.01 {
         ui.painter()
-            .rect_filled(rect, RADIUS_SM, pal().primary.gamma_multiply(active_t));
+            .rect_filled(rect, RADIUS_SM, WASH.gamma_multiply(active_t));
     } else if !matches!(fill, egui::Color32::TRANSPARENT) {
         ui.painter().rect_filled(rect, RADIUS_SM, fill);
     }
-    if focused && !active {
+    if focused {
         ui.painter().rect_stroke(
             rect,
             RADIUS_SM,
-            egui::Stroke::new(FOCUS_STROKE, pal().accent_soft),
+            egui::Stroke::new(FOCUS_STROKE, pal().focus),
             egui::StrokeKind::Outside,
         );
     }

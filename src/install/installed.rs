@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 const APP_ROOTS: &[&str] = &["ux0:app", "ur0:app", "uma0:app"];
-const PSP_ROOTS: &[&str] = &["ux0:pspemu/PSP/GAME", "ur0:pspemu/PSP/GAME"];
+const PSP_ROOTS: &[&str] = &["ux0:pspemu/PSP/GAME", "uma0:pspemu/PSP/GAME", "ur0:pspemu/PSP/GAME"];
 const META_ROOTS: &[&str] = &["ux0:appmeta", "ur0:appmeta"];
 const WORK_DIR: &str = "ux0:data/vitaforge";
 const HASH_CACHE_DIR: &str = "ux0:data/vitaforge/hashes";
@@ -374,6 +374,32 @@ impl InstalledIndex {
         *self.counts.lock().unwrap() = count_states(&states);
         save_installed_cache(&states);
     }
+    /// For apps modded or built outside the catalog: record the catalog's digests and version
+    /// as the installed ones, so the next scan agrees until the catalog moves on.
+    pub fn mark_updated(&self, entry: &AppEntry) -> std::io::Result<()> {
+        let missing = || std::io::Error::from(std::io::ErrorKind::NotFound);
+        let wanted = Wanted::from_entry(entry).ok_or_else(missing)?;
+        let dir = locate(&wanted).ok_or_else(missing)?;
+        stamp_pending_install(&wanted.key, &wanted.hash, &wanted.catalog_version, None);
+        for (name, hash) in [("hash.vdb", &wanted.hash), ("aux_hash.vdb", &wanted.hash2)] {
+            if hash.len() == HASH_LEN {
+                std::fs::write(dir.join(name), hash.to_lowercase())?;
+            }
+        }
+        self.version_cache.lock().unwrap().remove(&wanted.key);
+        self.mark_installed(&wanted.key);
+        Ok(())
+    }
+    /// The other catalog app that currently owns this title id on the console, if installing
+    /// `entry` would overwrite it.
+    pub fn title_clash(&self, entry: &AppEntry, apps: &[AppEntry]) -> Option<String> {
+        if entry.platform != Platform::Vita || self.state(entry) == InstallState::Absent {
+            return None;
+        }
+        let sfo = format!("{}/sce_sys/param.sfo", locate(&Wanted::from_entry(entry)?)?.display());
+        let title = super::sfo::read_ids(&std::fs::read(sfo).ok()?).ok()?.title?;
+        clash_name(&title, entry, apps)
+    }
     pub fn mark_installed(&self, key: &str) {
         if key.is_empty() {
             return;
@@ -388,6 +414,28 @@ impl Default for InstalledIndex {
     fn default() -> Self {
         Self::new()
     }
+}
+/// Only reports a clash when the installed title is positively another catalog app: titles
+/// often differ slightly from catalog names, so a mere mismatch proves nothing.
+fn clash_name(installed_title: &str, entry: &AppEntry, apps: &[AppEntry]) -> Option<String> {
+    let norm = |name: &str| -> String {
+        name.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+    };
+    let title = norm(installed_title);
+    let same = |name: &str| {
+        let name = norm(name);
+        !name.is_empty() && (name.contains(&title) || title.contains(&name))
+    };
+    if title.is_empty() || same(&entry.name) {
+        return None;
+    }
+    apps.iter()
+        .find(|other| {
+            other.platform == entry.platform
+                && other.titleid.trim().eq_ignore_ascii_case(entry.titleid.trim())
+                && same(&other.name)
+        })
+        .map(|other| other.name.clone())
 }
 pub fn hash_file_path(titleid: &str) -> PathBuf {
     PathBuf::from(HASH_CACHE_DIR).join(format!("{}.hash", titleid.trim().to_uppercase()))
@@ -1177,5 +1225,20 @@ mod tests {
         );
         let _ = std::fs::remove_file(hash_file_path("TESTID03"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod clash_tests {
+    #[test]
+    fn clash_needs_another_catalog_app_to_own_the_installed_title() {
+        let mut a = crate::app::sort_tests::entry("a", "vitadb", 0, 1, 0.0, "");
+        let mut b = a.clone();
+        (a.name, b.name) = ("Alpha Game".into(), "Beta".into());
+        let apps = [a.clone(), b.clone()];
+        assert_eq!(super::clash_name("ALPHA GAME", &b, &apps), Some("Alpha Game".into()));
+        assert_eq!(super::clash_name("Alpha", &a, &apps), None);
+        assert_eq!(super::clash_name("Unknown", &b, &apps), None);
+        assert_eq!(super::clash_name("", &b, &apps), None);
     }
 }

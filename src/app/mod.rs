@@ -1,3 +1,4 @@
+pub mod chat;
 pub mod detail_actions;
 pub mod disk_lru;
 pub mod i18n;
@@ -357,7 +358,7 @@ impl CatalogState {
             .filter(|&index| {
                 let app = &apps[index];
                 let matches_group = content_type_group.contains(app.category);
-                let matches_cat = category_filter.is_none_or(|c| c as u8 == app.category as u8);
+                let matches_cat = category_filter.is_none_or(|c| c.matches(app.category));
                 let matches_fav = !favorites_filter || app.user_liked;
                 let matches_genre = genre_filter.is_none_or(|genre| {
                     app.genres.iter().any(|app_genre| app_genre.eq_ignore_ascii_case(genre))
@@ -417,7 +418,7 @@ impl CatalogState {
             .sidebar_categories()
             .iter()
             .map(|&category| {
-                let count = apps.iter().filter(|app| app.category == category).count();
+                let count = apps.iter().filter(|app| category.matches(app.category)).count();
                 // Themes load page by page; show the full size from the start.
                 let count = if category == Category::Theme { count.max(data::psvt::total()) } else { count };
                 (category, count)
@@ -513,7 +514,15 @@ impl CatalogState {
             }
             crate::app::ui::sidebar::SidebarSlot::Category(category) => {
                 self.favorites_filter = false;
-                self.category_filter = Some(category);
+                // Pressing "PS Games" again walks its pills, since △ opens genres on the Games tab.
+                let next = match self.category_filter {
+                    Some(current) if category == Category::PsGames && current.is_ps() => {
+                        let at = Category::PS.iter().position(|&c| c == current);
+                        Category::PS.get(at.map_or(0, |i| i + 1)).copied().unwrap_or(category)
+                    }
+                    _ => category,
+                };
+                self.category_filter = Some(next);
                 self.refresh_filter();
             }
             crate::app::ui::sidebar::SidebarSlot::Featured => {
@@ -569,7 +578,7 @@ impl CatalogState {
     }
 
     fn cycle_category_filter(&mut self) {
-        let cats = self.content_type_group.sidebar_categories();
+        let cats = self.content_type_group.categories();
         let next = match self.category_filter {
             None => cats.first().copied(),
             Some(current) => {
@@ -733,6 +742,8 @@ pub enum AppState {
         data_language: usize,
         data_step: DataStep,
         uninstall_prompt: bool,
+        /// Name of the installed app this install would overwrite.
+        clash_prompt: Option<String>,
         detail_focus: DetailFocus,
         verified_tab: bool,
     },
@@ -800,6 +811,9 @@ pub struct App {
     verification_rx: Option<oneshot::Receiver<(String, data::api::Verification)>>,
     pub verify_modal: Option<VerifyDraft>,
     pub verify_entry: Option<crate::input::TextTarget>,
+    pub chat: Option<chat::ChatScreen>,
+    /// Lives while logged in, so new messages are announced with the screen closed.
+    pub chat_client: Option<crate::data::chat::Client>,
     social_rx: Option<oneshot::Receiver<(String, data::api::Social)>>,
     cache_stats_rx: Option<oneshot::Receiver<data::cache_manager::CacheStats>>,
     audio: crate::audio::AudioEngine,
@@ -813,6 +827,8 @@ pub struct App {
     detail_max_scroll: f32,
     detail_rating_at: f32,
     install_notifications: bool,
+    psp_install_target: data::settings::PspInstallTarget,
+    psp_storage: data::settings::PspStorage,
     pub roms_dirs: Vec<String>,
     update_queue: std::collections::VecDeque<AppEntry>,
     pub update_active: bool,
@@ -1046,6 +1062,8 @@ impl App {
             let _ = tx.send(result);
         });
 
+        tokio::spawn(async { data::api::renew_session(None).await });
+
         let (self_update_tx, self_update_rx) = oneshot::channel();
         tokio::spawn(async move {
             let Some(release) = crate::install::github::latest_release(SELF_REPO_URL).await else {
@@ -1088,6 +1106,8 @@ impl App {
             verification_rx: None,
             verify_modal: None,
             verify_entry: None,
+            chat: None,
+            chat_client: None,
             social_rx: None,
             cache_stats_rx: None,
             audio: crate::audio::AudioEngine::new(settings.sound_effects),
@@ -1099,6 +1119,8 @@ impl App {
             detail_rating_at: 0.0,
             icons_need_clear: false,
             install_notifications: settings.install_notifications,
+            psp_install_target: settings.psp_install_target,
+            psp_storage: settings.psp_storage,
             roms_dirs: data::settings::all_roms_dirs(&settings),
             update_queue: std::collections::VecDeque::new(),
             update_active: false,
@@ -1258,6 +1280,11 @@ impl App {
     }
     /// What "update all" would install: homebrew and plugins with a newer
     /// version, no extra data to pick, never the store itself.
+    pub fn can_mark_updated(&self, entry: &AppEntry) -> bool {
+        self.installed.state(entry) == crate::install::installed::InstallState::Outdated
+            && !matches!(entry.platform, crate::data::Platform::Plugin | crate::data::Platform::Theme)
+            && !crate::install::is_self(entry)
+    }
     pub fn is_updatable(&self, entry: &AppEntry) -> bool {
         self.installed.state(entry) == crate::install::installed::InstallState::Outdated
             && matches!(
@@ -1309,6 +1336,7 @@ impl App {
         }
         self.icons.publish_completed(ctx);
         self.roms.poll();
+        self.sync_chat_client();
         if self.needs_installed_rescan {
             let entries: &[AppEntry] = match &self.state {
                 AppState::Catalog(catalog) => &catalog.apps,
@@ -1689,6 +1717,8 @@ impl App {
             }
             Some(Row::Notifications) => AppCommand::ToggleInstallNotifications,
             Some(Row::SoundEffects) => AppCommand::ToggleSoundEffects,
+            Some(Row::PspTarget) => AppCommand::TogglePspInstallTarget,
+            Some(Row::PspStorage) => AppCommand::TogglePspStorage,
             Some(Row::ClearIcons) => AppCommand::ClearIconCache,
             Some(Row::ClearCatalog) => AppCommand::ClearCatalogCache,
             Some(Row::PurgeAll) => AppCommand::PurgeAllCache,
@@ -2276,6 +2306,16 @@ impl App {
         });
     }
 
+    /// One chat worker per logged-in user; logging out drops it.
+    fn sync_chat_client(&mut self) {
+        let user = data::auth::username();
+        if self.chat_client.as_ref().map(|c| c.username.as_str()) != user.as_deref() {
+            self.chat = None;
+            self.chat_client = user
+                .map(|user| crate::data::chat::Client::start(user, self.lang, self.install_notifications));
+        }
+    }
+
     pub fn handle_command(&mut self, command: AppCommand) -> Result<()> {
         self.sync_account_rows();
         if self.self_update_prompt {
@@ -2292,6 +2332,14 @@ impl App {
                 _ => return Ok(()),
             }
         }
+        if let (Some(screen), Some(client)) = (&mut self.chat, &self.chat_client) {
+            if !screen.handle(command, client) {
+                client.send(crate::data::chat::Command::Visible(false));
+                self.chat = None;
+                self.audio.play(crate::audio::Sfx::HideModal);
+            }
+            return Ok(());
+        }
         if self.verify_modal.is_some() {
             self.handle_verify_modal(command);
             return Ok(());
@@ -2305,6 +2353,27 @@ impl App {
         }
         match command {
             AppCommand::PickFilter(_) | AppCommand::CloseFilterPicker => {}
+            AppCommand::CloseChat
+            | AppCommand::ChatActivate(_)
+            | AppCommand::SubmitChatText(_)
+            | AppCommand::CloseChatEntry => {}
+            // Select keeps exporting on the profiles page.
+            AppCommand::OpenChat if self.in_profiles() => self.tai_profile_export(),
+            // Select still reports from the detail screen.
+            AppCommand::OpenChat if matches!(self.state, AppState::Detail { .. }) => {
+                return self.handle_command(AppCommand::RequestReport);
+            }
+            AppCommand::OpenChat if data::auth::username().is_none() => {
+                return self.handle_command(AppCommand::OpenSettings);
+            }
+            AppCommand::OpenChat => {
+                self.sync_chat_client();
+                if let Some(client) = &self.chat_client {
+                    client.send(crate::data::chat::Command::Visible(true));
+                    self.chat = Some(Default::default());
+                    self.audio.play(crate::audio::Sfx::ShowModal);
+                }
+            }
             AppCommand::RomsRetry => self.roms.load_catalog(),
             AppCommand::Input(InputCommand::Back) => {
                 if self.self_update_prompt {
@@ -2321,6 +2390,9 @@ impl App {
                 }
                 if matches!(self.state, AppState::Detail { uninstall_prompt: true, .. }) {
                     return self.handle_command(AppCommand::CancelUninstall);
+                }
+                if matches!(self.state, AppState::Detail { clash_prompt: Some(_), .. }) {
+                    return self.handle_command(AppCommand::CancelClash);
                 }
                 if matches!(self.state, AppState::Detail { .. })
                     && !self.update_active
@@ -2345,6 +2417,13 @@ impl App {
                     }
                 }
                 if let AppState::Catalog(catalog) = &mut self.state {
+                    if catalog.tab == StoreTab::Roms && self.roms.sidebar_focus {
+                        if !self.roms.filtered_indices(&catalog.search_query).is_empty() {
+                            self.roms.sidebar_focus = false;
+                            self.audio.play(crate::audio::Sfx::Navigate);
+                        }
+                        return Ok(());
+                    }
                     if catalog.focus_pane == FocusPane::Sidebar {
                         if catalog.leave_sidebar() {
                             self.audio.play(crate::audio::Sfx::Navigate);
@@ -2353,11 +2432,13 @@ impl App {
                     }
                     if catalog.tab == StoreTab::Categories
                         && (catalog.category_filter.is_some()
+                            || catalog.genre_filter.is_some()
                             || catalog.favorites_filter
                             || !catalog.search_query.is_empty()
                             || catalog.search_requested)
                     {
                         catalog.category_filter = None;
+                        catalog.genre_filter = None;
                         catalog.favorites_filter = false;
                         catalog.search_query.clear();
                         catalog.search_requested = false;
@@ -2518,6 +2599,8 @@ impl App {
                 }
             }
             AppCommand::TertiaryAction if matches!(self.state, AppState::Detail { data_prompt: true, .. }) => {}
+            AppCommand::SecondaryAction | AppCommand::TertiaryAction
+                if matches!(self.state, AppState::Detail { clash_prompt: Some(_), .. }) => {}
             AppCommand::SecondaryAction => {
                 if let AppState::Detail { app, lightbox: None, .. } = &self.state
                     && self.install.is_none()
@@ -2671,6 +2754,8 @@ impl App {
                     .apps
                     .iter()
                     .filter(|candidate| self.is_updatable(candidate))
+                    // Never let a batch update replace one app with another that shares its title id.
+                    .filter(|candidate| self.installed.title_clash(candidate, &catalog.apps).is_none())
                     .filter(|candidate| {
                         seen.insert(crate::install::installed::index_key(candidate))
                     })
@@ -2751,6 +2836,15 @@ impl App {
                 };
                 return self.handle_command(AppCommand::ScreenshotStep(step));
             }
+            AppCommand::Input(InputCommand::CategoryPrev | InputCommand::CategoryNext)
+                if matches!(
+                    self.state,
+                    AppState::Detail { lightbox: None, data_prompt: false, uninstall_prompt: false, clash_prompt: None, .. }
+                ) && self.report_modal.is_none()
+                    && self.verify_modal.is_none() =>
+            {
+                return self.handle_command(AppCommand::MarkUpdated);
+            }
             AppCommand::Input(InputCommand::Confirm) => {
                 if self.self_update_prompt {
                     self.self_update_prompt = false;
@@ -2788,6 +2882,9 @@ impl App {
                 }
                 if matches!(self.state, AppState::Detail { uninstall_prompt: true, .. }) {
                     return self.handle_command(AppCommand::ConfirmUninstall);
+                }
+                if matches!(self.state, AppState::Detail { clash_prompt: Some(_), .. }) {
+                    return self.handle_command(AppCommand::ConfirmClash);
                 }
                 if let AppState::Detail { lightbox: None, app, detail_focus, previous, comments, verified_tab, .. } = &self.state {
                     match *detail_focus {
@@ -2910,15 +3007,24 @@ impl App {
             AppCommand::Input(step @ (InputCommand::CategoryPrev | InputCommand::CategoryNext)) => {
                 let AppState::Catalog(catalog) = &self.state else { return Ok(()) };
                 let groups = ContentTypeGroup::ALL;
-                // Library/Updates are footer-chip only: not in the ring, L/R leaves them as ROMs would.
+                let roms_slot = groups.len();
+                let library_slot = groups.len() + 1;
+                let updates_slot = groups.len() + 2;
                 let current = match catalog.tab {
                     StoreTab::Categories => groups.iter().position(|&g| g == catalog.content_type_group).unwrap_or(0),
-                    StoreTab::Roms | StoreTab::Library | StoreTab::Updates => groups.len(),
+                    StoreTab::Roms => roms_slot,
+                    StoreTab::Library => library_slot,
+                    StoreTab::Updates => updates_slot,
                 };
-                let next = ring_step(current, groups.len() + 1, step == InputCommand::CategoryNext);
-                let command = match groups.get(next) {
-                    Some(&group) => AppCommand::SetContentTypeGroup(group),
-                    None => AppCommand::SetStoreTab(StoreTab::Roms),
+                let next = ring_step(current, groups.len() + 3, step == InputCommand::CategoryNext);
+                let command = if let Some(&group) = groups.get(next) {
+                    AppCommand::SetContentTypeGroup(group)
+                } else if next == roms_slot {
+                    AppCommand::SetStoreTab(StoreTab::Roms)
+                } else if next == library_slot {
+                    AppCommand::SetStoreTab(StoreTab::Library)
+                } else {
+                    AppCommand::SetStoreTab(StoreTab::Updates)
                 };
                 self.handle_command(command)?;
                 // Moving by buttons must leave something highlighted.
@@ -3061,6 +3167,8 @@ impl App {
                         lightbox: None,
                         data_prompt: false,
                         uninstall_prompt: false,
+                        clash_prompt: None,
+                        comment_entry_requested: false,
                         ..
                     } => {
                         // Only move to things that are actually on screen.
@@ -3170,12 +3278,10 @@ impl App {
                                 InputCommand::MoveDown => nav.sub_index = (nav.sub_index + 1).min(last),
                                 _ => {}
                             }
-                            // Live preview: the whole app recolors as the cursor moves, persisting the theme.
+                            // Live preview: recolor without persisting until Confirm; Back reverts to theme_before.
                             if nav.sub == Some(ui::settings::SubPage::Theme) {
                                 let theme = ui::theme::ThemeId::ALL[nav.sub_index];
                                 ui::theme::set_theme(theme);
-                                data::settings::set_theme(theme);
-                                nav.theme_before = theme;
                             }
                         } else if nav.rail {
                             match direction {
@@ -3301,28 +3407,41 @@ impl App {
                 }
             }
             AppCommand::BackToCatalog => self.back_to_catalog(),
-            AppCommand::InstallCurrent => {
-                let busy = self.install.as_ref().is_some_and(|job| !job.progress.is_finished());
-                if let AppState::Detail { app, data_prompt, data_language, data_step, .. } =
-                    &mut self.state
-                    && !busy
-                    && app.data_url.is_some()
-                    && !*data_prompt
+            AppCommand::MarkUpdated => {
+                if let AppState::Detail { app, .. } = &self.state
+                    && self.install.is_none()
+                    && self.can_mark_updated(app)
                 {
-                    *data_prompt = true;
-                    *data_step = DataStep::Choice;
-                    *data_language = preferred_data_language(app, self.lang);
+                    match self.installed.mark_updated(app) {
+                        Ok(()) => self.audio.play(crate::audio::Sfx::Activation),
+                        Err(err) => eprintln!("mark as updated failed: {err}"),
+                    }
+                }
+            }
+            AppCommand::ConfirmClash => {
+                if let AppState::Detail { clash_prompt, .. } = &mut self.state
+                    && clash_prompt.take().is_some()
+                {
+                    self.install_current();
+                }
+            }
+            AppCommand::CancelClash => {
+                if let AppState::Detail { clash_prompt, .. } = &mut self.state
+                    && clash_prompt.take().is_some()
+                {
+                    self.audio.play(crate::audio::Sfx::HideModal);
+                }
+            }
+            AppCommand::InstallCurrent => {
+                if let AppState::Detail { app, previous, data_prompt: false, clash_prompt, .. } = &mut self.state
+                    && !self.install.as_ref().is_some_and(|job| !job.progress.is_finished())
+                    && let Some(other) = self.installed.title_clash(app, &previous.apps)
+                {
+                    *clash_prompt = Some(other);
                     self.audio.play(crate::audio::Sfx::ShowModal);
                     return Ok(());
                 }
-                if let AppState::Detail { app, data_language, .. } = &self.state
-                    && !busy
-                {
-                    let entry = data::with_data_language(app, *data_language);
-                    if crate::install::space_shortfall(&entry).is_none() {
-                        self.start_install(entry);
-                    }
-                }
+                self.install_current();
             }
             AppCommand::WantGameData => {
                 if let AppState::Detail { app, data_prompt: true, data_step, .. } = &mut self.state
@@ -3388,6 +3507,9 @@ impl App {
                 }
             }
             AppCommand::OpenSettings => {
+                if self.navigation_locked() {
+                    return Ok(());
+                }
                 let previous = match std::mem::replace(&mut self.state, AppState::Loading) {
                     AppState::Catalog(catalog) => Box::new(catalog),
                     AppState::Detail { previous, .. } => previous,
@@ -3441,6 +3563,14 @@ impl App {
                 let enabled = !self.audio.is_enabled();
                 self.audio.set_enabled(enabled);
                 data::settings::set_sound_effects(enabled);
+            }
+            AppCommand::TogglePspInstallTarget => {
+                self.psp_install_target = self.psp_install_target.toggle();
+                data::settings::set_psp_install_target(self.psp_install_target);
+            }
+            AppCommand::TogglePspStorage => {
+                self.psp_storage = self.psp_storage.toggle();
+                data::settings::set_psp_storage(self.psp_storage);
             }
             AppCommand::ClearIconCache => {
                 let freed = data::cache_manager::clear_icon_cache();
@@ -3677,6 +3807,9 @@ impl App {
                 }
             }
             AppCommand::AuthLogout => {
+                if let Some(token) = crate::data::auth::current().and_then(|s| s.refresh_token) {
+                    tokio::spawn(crate::data::api::revoke_session(token));
+                }
                 crate::data::auth::logout();
                 self.verifier_status = None;
                 self.verifier_rx = None;
@@ -3697,6 +3830,29 @@ impl App {
             return Ok(());
         }
         self.handle_command(AppCommand::InstallCurrent)
+    }
+    fn install_current(&mut self) {
+        let busy = self.install.as_ref().is_some_and(|job| !job.progress.is_finished());
+        if let AppState::Detail { app, data_prompt, data_language, data_step, .. } =
+            &mut self.state
+            && !busy
+            && app.data_url.is_some()
+            && !*data_prompt
+        {
+            *data_prompt = true;
+            *data_step = DataStep::Choice;
+            *data_language = preferred_data_language(app, self.lang);
+            self.audio.play(crate::audio::Sfx::ShowModal);
+            return;
+        }
+        if let AppState::Detail { app, data_language, .. } = &self.state
+            && !busy
+        {
+            let entry = data::with_data_language(app, *data_language);
+            if crate::install::space_shortfall(&entry).is_none() {
+                self.start_install(entry);
+            }
+        }
     }
     fn start_install(&mut self, entry: AppEntry) {
         let app_id = entry.id.clone();
@@ -3800,6 +3956,7 @@ impl App {
             data_language: 0,
             data_step: DataStep::Choice,
             uninstall_prompt: false,
+            clash_prompt: None,
             lightbox: None,
             detail_focus: DetailFocus::Primary,
             verified_tab: false,
@@ -3856,6 +4013,7 @@ impl App {
             data_language: 0,
             data_step: DataStep::Choice,
             uninstall_prompt: false,
+            clash_prompt: None,
             lightbox: None,
             detail_focus: DetailFocus::Primary,
             verified_tab: false,
@@ -3919,11 +4077,29 @@ impl App {
     }
 }
 #[cfg(test)]
-mod sort_tests {
+pub(crate) mod sort_tests {
+    #[test]
+    fn ps_games_row_walks_its_pills() {
+        use crate::app::ui::sidebar::{sidebar_slots, SidebarSlot};
+        use crate::data::Category;
+        let mut state = super::CatalogState::empty();
+        state.group_category_counts = vec![(Category::PsGames, 0)];
+        state.sidebar_cursor = sidebar_slots(&state.group_category_counts)
+            .iter()
+            .position(|&s| s == SidebarSlot::Category(Category::PsGames))
+            .unwrap();
+        for expected in [Category::PsGames, Category::PsVitaGame, Category::PspGame, Category::Ps1Game, Category::PsGames] {
+            state.apply_sidebar_slot_at_cursor();
+            assert_eq!(state.category_filter, Some(expected));
+        }
+        assert!(Category::PsGames.matches(Category::Ps1Game));
+        assert!(!Category::PsGames.matches(Category::Port));
+    }
+
     use super::*;
     use crate::data::Category;
 
-    pub(super) fn entry(id: &str, source_catalog: &str, size_bytes: u64, downloads: u64, rating: f32, updated_at: &str) -> AppEntry {
+    pub(crate) fn entry(id: &str, source_catalog: &str, size_bytes: u64, downloads: u64, rating: f32, updated_at: &str) -> AppEntry {
         let mut e = AppEntry {
             id: id.to_owned(),
             titleid: String::new(),
@@ -4251,13 +4427,10 @@ fn plugin_entries(apps: &[AppEntry]) -> Vec<AppEntry> {
     apps.iter().filter(|app| app.platform == crate::data::Platform::Plugin).cloned().collect()
 }
 
-/// Closes an open choice list; ensures the active theme is persisted.
+/// Closes an open choice list; reverts any unconfirmed theme preview.
 fn close_settings_sub(nav: &mut ui::settings::SettingsNav) {
     if nav.sub == Some(ui::settings::SubPage::Theme) {
-        let theme = ui::theme::ThemeId::ALL[nav.sub_index.min(ui::theme::ThemeId::ALL.len() - 1)];
-        ui::theme::set_theme(theme);
-        data::settings::set_theme(theme);
-        nav.theme_before = theme;
+        ui::theme::set_theme(nav.theme_before);
     }
     nav.sub = None;
     nav.moving = false;

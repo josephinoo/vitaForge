@@ -917,8 +917,7 @@ fn paint_modal_scrim(ctx: &egui::Context) {
         .show(ctx, |ui| {
             let screen = ui.ctx().screen_rect();
             let (bg, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
-            ui.painter()
-                .rect_filled(bg, 0.0, egui::Color32::from_black_alpha(175));
+            paint_frosted(ui.painter(), bg, 0.0, 150);
         });
 }
 
@@ -976,9 +975,9 @@ pub(crate) fn install_progress_modal_opt(
                                 pal().text_dim
                             };
                             let bat_str = if charging {
-                                format!("⚡ {pct}%")
+                                format!("CHG {pct}%")
                             } else {
-                                format!("🔋 {pct}%")
+                                format!("BAT {pct}%")
                             };
                             ui.label(
                                 egui::RichText::new(bat_str)
@@ -1007,10 +1006,18 @@ pub(crate) fn install_progress_modal_opt(
                             }
                             ui.add_space(8.0);
                         }
-                        ui.label(
-                            egui::RichText::new(job.label_for(lang))
-                                .size(FONT_SMALL)
-                                .color(pal().text_dim),
+                        let status_color = if matches!(job, crate::install::Progress::Failed(_)) {
+                            pal().danger
+                        } else {
+                            pal().text_dim
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(job.label_for(lang))
+                                    .size(FONT_SMALL)
+                                    .color(status_color),
+                            )
+                            .wrap(),
                         );
                         if cancellable {
                             ui.add_space(14.0);
@@ -1121,12 +1128,13 @@ fn install_stepper(ui: &mut egui::Ui, progress: &crate::install::Progress, lang:
     }
 }
 
+fn rgb_dark() -> egui::Color32 {
+    egui::Color32::from_rgb(0x12, 0x13, 0x14)
+}
+
 fn text_panel(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
     egui::Frame::NONE
-        .fill(glass(pal().bg_card))
-        .corner_radius(RADIUS_MD)
-        .stroke(egui::Stroke::new(1.0_f32, pal().glass_edge))
-        .inner_margin(egui::vec2(14.0, 12.0))
+        .inner_margin(egui::vec2(0.0, 4.0))
         .show(ui, |ui| {
             ui.label(egui::RichText::new(text).size(FONT_BODY).color(color));
         });
@@ -1480,6 +1488,7 @@ fn install_action(
     entry: &crate::data::AppEntry,
     state: InstallState,
     install: Option<&crate::install::Progress>,
+    focused: bool,
     commands: &mut Vec<AppCommand>,
 ) {
     use crate::install::Progress;
@@ -1504,12 +1513,8 @@ fn install_action(
                 let red = pal().danger_bg;
                 (red, red)
             } else {
-                match action {
-                    DetailAction::Update => (pal().warning, pal().warning_hover),
-                    DetailAction::Install | DetailAction::Open => (pal().success, pal().success_hover),
-                    DetailAction::Download => (pal().primary, pal().primary_hover),
-                    _ => (pal().bg_card_hover, pal().bg_card_hover.gamma_multiply(1.3)),
-                }
+                // PS5 primary action: a plain white pill.
+                (egui::Color32::WHITE, egui::Color32::WHITE)
             };
             let enabled = short.is_none();
             let press_t = ui.ctx().animate_bool_with_time(
@@ -1533,10 +1538,8 @@ fn install_action(
                     other => action_label(lang, other).to_owned(),
                 }
             };
-            let text_color = match action {
-                DetailAction::Install | DetailAction::Open if enabled => pal().bg_deep,
-                _ => pal().text,
-            };
+            let _ = action;
+            let text_color = if enabled { rgb_dark() } else { pal().text };
             let galley = ui.fonts(|f| f.layout_no_wrap(label, font(FONT_LARGE), text_color));
             let glyph = enabled
                 .then(|| button_texture(ui.ctx(), Glyph::Cross))
@@ -1561,8 +1564,7 @@ fn install_action(
                 galley,
                 text_color,
             );
-            if enabled {
-                // Soft always-on ring for gamepad focus; brightens on hover.
+            if enabled && focused {
                 let glow_t = 0.55 + 0.45 * hover_t;
                 ui.painter().rect_stroke(
                     rect.expand(1.5 + 0.5 * hover_t),
@@ -1784,7 +1786,15 @@ fn left_column(
     // A running install is represented by the modal above the detail view.
     // Do not replace this action with a progress bar in the background.
     if install.is_none() {
-        install_action(ui, lang, entry, state, None, commands);
+        install_action(
+            ui,
+            lang,
+            entry,
+            state,
+            None,
+            detail_focus == DetailFocus::Primary,
+            commands,
+        );
         ui.add_space(8.0);
     }
     if entry.platform == crate::data::Platform::Theme && state != InstallState::Absent {
@@ -1827,6 +1837,14 @@ fn left_column(
             }
         }
         Some(_) => {}
+    }
+    if install.is_none()
+        && state == InstallState::Outdated
+        && !matches!(entry.platform, crate::data::Platform::Plugin | crate::data::Platform::Theme)
+        && !crate::install::is_self(entry)
+        && action_chip(ui, Glyph::Shoulders, &lang.tr("mark-updated"))
+    {
+        commands.push(AppCommand::MarkUpdated);
     }
     version_info_block(ui, lang, installed, entry, state);
     ui.add_space(10.0);
@@ -2099,7 +2117,47 @@ pub(crate) fn prompt_chip(ui: &mut egui::Ui, glyph: Glyph, label: &str, primary:
         galley,
         pal().text,
     );
+    if glyph == Glyph::Shoulders {
+        ui.painter().text(
+            egui::pos2(rect.left() + 14.0 + icon / 2.0, rect.center().y),
+            egui::Align2::CENTER_CENTER,
+            "L/R",
+            font(FONT_MICRO),
+            pal().text_dim,
+        );
+    }
     response.clicked()
+}
+
+pub(crate) fn clash_modal(ctx: &egui::Context, lang: Language, installed: &str, commands: &mut Vec<AppCommand>) {
+    paint_modal_scrim(ctx);
+    egui::Area::new(egui::Id::new("clash_prompt"))
+        .anchor(egui::Align2::CENTER_CENTER, modal_center_offset(ctx))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            egui::Frame::window(&ctx.style())
+                .fill(glass_modal(pal().bg_card))
+                .stroke(egui::Stroke::new(1.5_f32, pal().warning))
+                .corner_radius(RADIUS_LG)
+                .inner_margin(egui::vec2(24.0, 18.0))
+                .show(ui, |ui| {
+                    ui.set_width(420.0);
+                    ui.label(egui::RichText::new(lang.tr("clash-title")).size(FONT_LARGE).strong().color(pal().warning));
+                    ui.add_space(10.0);
+                    let body = lang.tr_args("clash-body", &[("name", installed)]);
+                    ui.add(egui::Label::new(egui::RichText::new(body).size(FONT_BODY).color(pal().text_dim)).wrap());
+                    ui.add_space(18.0);
+                    ui.horizontal(|ui| {
+                        if prompt_chip(ui, Glyph::Cross, &lang.tr("clash-confirm"), true) {
+                            commands.push(AppCommand::ConfirmClash);
+                        }
+                        ui.add_space(10.0);
+                        if prompt_chip(ui, Glyph::Circle, lang.cancel_btn(), false) {
+                            commands.push(AppCommand::CancelClash);
+                        }
+                    });
+                });
+        });
 }
 
 #[cfg(test)]
@@ -2438,6 +2496,7 @@ fn heavy_data_prompt(
     ui.label(egui::RichText::new(lang.data_heavy_choose()).size(FONT_BODY).color(pal().text_dim));
     ui.add_space(12.0);
     ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
         option_card(ui, 220.0, |ui| {
             ui.label(egui::RichText::new(lang.data_heavy_vita_title()).size(FONT_BODY).strong().color(pal().text));
             ui.add_space(6.0);
@@ -2591,10 +2650,10 @@ fn theme_detail(
             theme_stats(ui, lang, entry);
             ui.add_space(14.0);
             if install.is_none() {
-                install_action(ui, lang, entry, state, None, commands);
+                install_action(ui, lang, entry, state, None, true, commands);
                 ui.add_space(6.0);
             }
-            if state != InstallState::Absent {
+            if entry.platform == crate::data::Platform::Theme && state != InstallState::Absent {
                 ui.label(egui::RichText::new(lang.tr("theme-apply-hint")).size(FONT_SMALL).color(pal().success));
                 ui.add_space(6.0);
             }
@@ -2605,7 +2664,11 @@ fn theme_detail(
                     if let Some(action) = secondary
                         && action_chip(ui, Glyph::Triangle, action_label(lang, action))
                     {
-                        commands.push(AppCommand::InstallCurrent);
+                        commands.push(if action == DetailAction::Open {
+                            AppCommand::LaunchCurrent
+                        } else {
+                            AppCommand::InstallCurrent
+                        });
                     }
                     if let Some(action) = tertiary
                         && action_chip(ui, Glyph::Square, action_label(lang, action))

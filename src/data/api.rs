@@ -274,13 +274,10 @@ impl RawApp {
             return None;
         }
         let platform = Platform::from_api_type(&self.kind);
-        if matches!(platform, Platform::Psp | Platform::NpsPsp | Platform::NpsPsx) {
+        if matches!(platform, Platform::Psp) {
             return None;
         }
         let category = Category::from_api(&self.category, &self.kind);
-        if matches!(category, Category::PspGame | Category::Ps1Game) {
-            return None;
-        }
         let titleid = self.title_id.unwrap_or_default();
         let author = self.author
             .map(|a| if a.trim().is_empty() { "unknown".to_owned() } else { a })
@@ -331,7 +328,7 @@ impl RawApp {
             )
         } else {
             (
-                icon_url.map(|u| optimize_external_image(&u, 128, true)),
+                icon_url.map(|u| optimize_external_image(&u, 256, true)),
                 cover_url.map(|u| optimize_external_image(&u, 480, false)),
             )
         };
@@ -458,7 +455,7 @@ pub fn age_secs(stamp: &str) -> Option<u64> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
     Some((now - then).max(0) as u64)
 }
-fn request(method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+pub(crate) fn request(method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
     let mut req = crate::net::client().request(method, endpoint(path)).header("X-Client-ID", client_id::get());
     if let Some(token) = super::auth::token() {
         req = req.header("Authorization", format!("Bearer {token}"));
@@ -486,10 +483,8 @@ pub fn load_cached_catalog_sync() -> Option<Vec<AppEntry>> {
 }
 fn load_cached_catalog_blocking() -> Option<(Vec<AppEntry>, CatalogVersionInfo)> {
     let (cache_path, version_path) = get_catalog_cache_paths();
-    let version_bytes = std::fs::read(version_path).ok()?;
-    let version_info: CatalogVersionInfo = serde_json::from_slice(&version_bytes).ok()?;
-    let cache_bytes = std::fs::read(cache_path).ok()?;
-    let mut entries: Vec<AppEntry> = serde_json::from_slice(&cache_bytes).ok()?;
+    let version_info: CatalogVersionInfo = read_cache_json(version_path)?;
+    let mut entries: Vec<AppEntry> = read_cache_json(cache_path)?;
     for entry in &mut entries {
         entry.rebuild_derived();
         ensure_cover_fallback(entry);
@@ -498,28 +493,44 @@ fn load_cached_catalog_blocking() -> Option<(Vec<AppEntry>, CatalogVersionInfo)>
     entries.shrink_to_fit();
     Some((entries, version_info))
 }
+/// A file that no longer parses is deleted, so the next fetch rebuilds it from scratch.
+fn read_cache_json<T: serde::de::DeserializeOwned>(path: &str) -> Option<T> {
+    let bytes = std::fs::read(path).ok()?;
+    match serde_json::from_slice(&bytes) {
+        Ok(value) => Some(value),
+        Err(err) => {
+            crate::install::log_file(&format!("corrupt catalog cache {path} ({err}); deleting it"));
+            let _ = std::fs::remove_file(path);
+            None
+        }
+    }
+}
+/// Writes beside the target and renames, so a power cut or full card never leaves half a file in place.
+fn write_cache_json<T: serde::Serialize + ?Sized>(path: &str, value: &T) -> std::io::Result<()> {
+    let temp = format!("{path}.tmp");
+    let mut file = std::io::BufWriter::with_capacity(64 * 1024, std::fs::File::create(&temp)?);
+    serde_json::to_writer(&mut file, value)?;
+    std::io::Write::flush(&mut file)?;
+    drop(file);
+    // ux0 rename does not replace an existing file.
+    let _ = std::fs::remove_file(path);
+    std::fs::rename(&temp, path)
+}
 fn save_cached_catalog_blocking(entries: &[AppEntry], version_info: CatalogVersionInfo) {
+    if entries.is_empty() {
+        return;
+    }
     let (cache_path, version_path) = get_catalog_cache_paths();
     if let Some(parent) = std::path::Path::new(cache_path).parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let Ok(cache_file) = std::fs::File::create(cache_path) else {
-        return;
-    };
-    let mut cache_file = std::io::BufWriter::with_capacity(64 * 1024, cache_file);
-    if serde_json::to_writer(&mut cache_file, entries).is_err()
-        || std::io::Write::flush(&mut cache_file).is_err()
+    if let Err(err) = write_cache_json(cache_path, entries)
+        .and_then(|()| write_cache_json(version_path, &version_info))
     {
-        return;
+        crate::install::log_file(&format!("couldn't save the catalog cache: {err}"));
     }
-    let Ok(version_file) = std::fs::File::create(version_path) else { return };
-    let mut version_file = std::io::BufWriter::with_capacity(4 * 1024, version_file);
-    let _ = serde_json::to_writer(&mut version_file, &version_info);
-    let _ = std::io::Write::flush(&mut version_file);
 }
-fn drop_unavailable_platforms(mut entries: Vec<AppEntry>) -> Vec<AppEntry> {
-    entries.retain(|entry| !matches!(entry.platform, Platform::NpsPsp | Platform::NpsPsx));
-    entries.shrink_to_fit();
+fn drop_unavailable_platforms(entries: Vec<AppEntry>) -> Vec<AppEntry> {
     entries
 }
 
@@ -668,7 +679,7 @@ pub struct Social {
     pub user_rating: Option<u8>,
 }
 pub async fn fetch_social(app_id: &str) -> anyhow::Result<Social> {
-    Ok(request(reqwest::Method::GET, &format!("/apps/{app_id}")).send().await?.json().await?)
+    Ok(send_authed(|| request(reqwest::Method::GET, &format!("/apps/{app_id}"))).await?.json().await?)
 }
 pub async fn fetch_comments(app_id: &str) -> anyhow::Result<Vec<Comment>> {
     let mut comments: Vec<Comment> =
@@ -700,20 +711,18 @@ pub struct MyVerification {
     pub note: Option<String>,
 }
 pub async fn fetch_verification(app_id: &str) -> anyhow::Result<Verification> {
-    Ok(request(reqwest::Method::GET, &format!("/apps/{app_id}/verification")).send().await?.error_for_status()?.json().await?)
+    Ok(send_authed(|| request(reqwest::Method::GET, &format!("/apps/{app_id}/verification"))).await?.error_for_status()?.json().await?)
 }
 pub async fn put_verification(app_id: &str, score: i16, installs_ok: bool, works_ok: bool, note: &str) -> anyhow::Result<()> {
-    request(reqwest::Method::PUT, &format!("/apps/{app_id}/verification"))
-        .json(&serde_json::json!({ "score": score, "installs_ok": installs_ok, "works_ok": works_ok, "note": (!note.is_empty()).then_some(note) }))
-        .send()
+    send_authed(|| request(reqwest::Method::PUT, &format!("/apps/{app_id}/verification"))
+        .json(&serde_json::json!({ "score": score, "installs_ok": installs_ok, "works_ok": works_ok, "note": (!note.is_empty()).then_some(note) })))
         .await?
         .error_for_status()?;
     Ok(())
 }
 pub async fn post_comment(app_id: &str, author_name: &str, content: &str, parent_id: Option<&str>) -> anyhow::Result<()> {
-    request(reqwest::Method::POST, &format!("/apps/{app_id}/comments"))
-        .json(&serde_json::json!({ "author_name": author_name, "content": content, "parent_id": parent_id }))
-        .send()
+    send_authed(|| request(reqwest::Method::POST, &format!("/apps/{app_id}/comments"))
+        .json(&serde_json::json!({ "author_name": author_name, "content": content, "parent_id": parent_id })))
         .await?
         .error_for_status()?;
     Ok(())
@@ -726,8 +735,7 @@ pub async fn verifier_application_status() -> anyhow::Result<String> {
     struct S {
         status: String,
     }
-    let s: S = request(reqwest::Method::GET, "/me/verifier-application")
-        .send()
+    let s: S = send_authed(|| request(reqwest::Method::GET, "/me/verifier-application"))
         .await?
         .error_for_status()?
         .json()
@@ -737,9 +745,8 @@ pub async fn verifier_application_status() -> anyhow::Result<String> {
 
 /// Submits a verifier application; the admin decides. Returns the new status (`pending`).
 pub async fn apply_verifier() -> anyhow::Result<String> {
-    let resp = request(reqwest::Method::POST, "/me/verifier-application")
-        .json(&serde_json::json!({}))
-        .send()
+    let resp = send_authed(|| request(reqwest::Method::POST, "/me/verifier-application")
+        .json(&serde_json::json!({})))
         .await?;
     let status = resp.status();
     if !status.is_success() {
@@ -772,6 +779,8 @@ pub struct AuthResponse {
     #[serde(default)]
     pub role: String,
     pub token: Option<String>,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
 }
 
 pub async fn login_user(username: &str, password: &str) -> anyhow::Result<super::auth::AuthSession> {
@@ -816,6 +825,7 @@ pub async fn login_user(username: &str, password: &str) -> anyhow::Result<super:
         user_id: auth_data.id,
         username: auth_data.username,
         token,
+        refresh_token: auth_data.refresh_token,
         role: auth_data.role,
     };
     super::auth::save(session.clone());
@@ -872,11 +882,74 @@ pub async fn register_user(username: &str, password: &str, email: Option<&str>) 
         user_id: auth_data.id,
         username: auth_data.username,
         token,
+        refresh_token: auth_data.refresh_token,
         role: auth_data.role,
     };
     super::auth::save(session.clone());
     Ok(session)
 }
+/// One refresh at a time: concurrent 401s must not spend the same refresh token twice.
+static REFRESHING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Sends a request and, if the access token expired, renews it and sends once more.
+pub(crate) async fn send_authed(build: impl Fn() -> reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
+    let sent_with = super::auth::token();
+    let response = build().send().await?;
+    if response.status() != reqwest::StatusCode::UNAUTHORIZED {
+        return Ok(response);
+    }
+    let Some(stale) = sent_with else { return Ok(response) };
+    if renew_session(Some(&stale)).await { build().send().await } else { Ok(response) }
+}
+
+/// True when a usable access token is now saved. `stale` is the token the server just rejected;
+/// `None` renews at boot, so endpoints that silently ignore an expired token see a fresh one.
+pub async fn renew_session(stale: Option<&str>) -> bool {
+    let _guard = REFRESHING.lock().await;
+    let Some(session) = super::auth::current() else { return false };
+    if stale.is_some_and(|stale| stale != session.token) {
+        return true; // Another request renewed it while this one waited.
+    }
+    let Some(refresh_token) = session.refresh_token.clone() else {
+        // Rejected and nothing to renew with: drop it so Settings offers the login again.
+        if stale.is_some() {
+            super::auth::logout();
+        }
+        return false;
+    };
+    let sent = crate::net::client()
+        .post(endpoint("/auth/refresh"))
+        .header("X-Client-ID", client_id::get())
+        .timeout(std::time::Duration::from_secs(20))
+        .json(&serde_json::json!({ "refresh_token": refresh_token }))
+        .send()
+        .await;
+    // Offline or a server error keeps the session for a later try.
+    let Ok(response) = sent else { return false };
+    let status = response.status();
+    let renewed = if status.is_success() { response.json::<AuthResponse>().await.ok() } else { None };
+    // The user may have logged out or switched account while we waited.
+    if super::auth::current().as_ref() != Some(&session) {
+        return false;
+    }
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        super::auth::logout();
+    }
+    let Some(AuthResponse { token: Some(token), refresh_token, role, username, id }) = renewed else { return false };
+    super::auth::save(super::auth::AuthSession { user_id: id, username, token, refresh_token, role });
+    true
+}
+
+/// Best effort: tells the server to forget this console's refresh token.
+pub async fn revoke_session(refresh_token: String) {
+    let _ = crate::net::client()
+        .post(endpoint("/auth/logout"))
+        .header("X-Client-ID", client_id::get())
+        .json(&serde_json::json!({ "refresh_token": refresh_token }))
+        .send()
+        .await;
+}
+
 /// shortcut: fixed copy of the server's report categories (GET /reports/categories), upgrade if it adds one.
 pub const REPORT_CATEGORIES: [(&str, &str); 11] = [
     ("vpk_download", "VPK download"),
@@ -899,15 +972,14 @@ pub async fn post_report(
     app_version: &str,
     title_id: &str,
 ) -> anyhow::Result<bool> {
-    let response = request(reqwest::Method::POST, "/reports")
+    let response = send_authed(|| request(reqwest::Method::POST, "/reports")
         .json(&serde_json::json!({
             "category": category,
             "message": message,
             "app_id": app_id,
             "app_version": app_version,
             "title_id": title_id,
-        }))
-        .send()
+        })))
         .await?;
     if response.status() == reqwest::StatusCode::BAD_REQUEST {
         return Ok(false);
@@ -916,26 +988,37 @@ pub async fn post_report(
     Ok(true)
 }
 pub async fn post_rating(app_id: &str, score: u8) -> anyhow::Result<()> {
-    request(reqwest::Method::POST, &format!("/apps/{app_id}/rate"))
-        .json(&serde_json::json!({ "score": score }))
-        .send()
+    send_authed(|| request(reqwest::Method::POST, &format!("/apps/{app_id}/rate"))
+        .json(&serde_json::json!({ "score": score })))
         .await?
         .error_for_status()?;
     Ok(())
 }
 pub async fn set_like(app_id: &str, liked: bool) -> anyhow::Result<()> {
     let method = if liked { reqwest::Method::POST } else { reqwest::Method::DELETE };
-    request(method, &format!("/apps/{app_id}/like")).send().await?.error_for_status()?;
+    send_authed(|| request(method.clone(), &format!("/apps/{app_id}/like"))).await?.error_for_status()?;
     Ok(())
 }
 pub async fn notify_install(app_id: &str) -> anyhow::Result<()> {
-    request(reqwest::Method::POST, &format!("/apps/{app_id}/install")).send().await?.error_for_status()?;
+    send_authed(|| request(reqwest::Method::POST, &format!("/apps/{app_id}/install"))).await?.error_for_status()?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn corrupt_cache_is_deleted_and_rewritten_whole() {
+        let path = std::env::temp_dir().join(format!("vf_catalog_{}.json", std::process::id()));
+        let path = path.to_str().unwrap();
+        std::fs::write(path, b"[1,2").unwrap();
+        assert_eq!(super::read_cache_json::<Vec<u8>>(path), None);
+        assert!(!std::path::Path::new(path).exists());
+        super::write_cache_json(path, &[1u8, 2]).unwrap();
+        super::write_cache_json(path, &[3u8]).unwrap();
+        assert_eq!(super::read_cache_json::<Vec<u8>>(path), Some(vec![3]));
+        let _ = std::fs::remove_file(path);
+    }
     #[test]
     fn age_secs_parses_rfc3339() {
         // 2020-01-01T00:00:00Z is 1577836800; anything parsed must be far in the past, garbage is None.
@@ -1043,7 +1126,7 @@ mod tests {
         let entry = raw.into_app_entry().expect("has a download url");
         assert_eq!(
             entry.icon_url.as_deref(),
-            Some("http://wsrv.nl/?url=https%3A%2F%2Fraw.githubusercontent.com%2Fexample%2Ficon.png&w=128&h=128&fit=cover&output=png&q=82&maxage=1y")
+            Some("http://wsrv.nl/?url=https%3A%2F%2Fraw.githubusercontent.com%2Fexample%2Ficon.png&w=256&h=256&fit=cover&output=png&q=82&maxage=1y")
         );
     }
 
