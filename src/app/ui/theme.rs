@@ -876,7 +876,8 @@ pub fn paint_frosted(painter: &egui::Painter, rect: egui::Rect, radius: f32, sha
     let ctx = painter.ctx();
     let frost = ctx.data(|d| d.get_temp::<Frost>(egui::Id::new(FROST_KEY)));
     // Only art painted this frame or the last one counts: other screens have no backdrop.
-    if let Some(f) = frost.filter(|f| ctx.cumulative_pass_nr() <= f.frame + 1) {
+    // Nor does anything outside the art (the footer): there it would smear the art's edge over the bar.
+    if let Some(f) = frost.filter(|f| ctx.cumulative_pass_nr() <= f.frame + 1 && f.band.intersects(rect.shrink(1.0))) {
         let map = |p: egui::Pos2| {
             let t = (p - f.band.min) / f.band.size();
             f.uv.min + t * f.uv.size()
