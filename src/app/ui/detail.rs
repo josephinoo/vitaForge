@@ -29,6 +29,7 @@ pub(crate) fn detail_screen(
     data_language: usize,
     data_step: crate::input::DataStep,
     uninstall_prompt: bool,
+    prompt_confirm_focused: bool,
     report_notice: Option<&str>,
     apps: &[crate::data::AppEntry],
     dep_job: Option<(&str, &crate::install::Progress)>,
@@ -180,11 +181,11 @@ pub(crate) fn detail_screen(
                             );
                             ui.add_space(18.0);
                             ui.horizontal(|ui| {
-                                if prompt_chip(ui, Glyph::Cross, lang.uninstall_btn(), true) {
+                                if prompt_chip(ui, Glyph::Cross, lang.uninstall_btn(), prompt_confirm_focused) {
                                     commands.push(AppCommand::ConfirmUninstall);
                                 }
                                 ui.add_space(10.0);
-                                if prompt_chip(ui, Glyph::Circle, lang.cancel_btn(), false) {
+                                if prompt_chip(ui, Glyph::Circle, lang.cancel_btn(), !prompt_confirm_focused) {
                                     commands.push(AppCommand::CancelUninstall);
                                 }
                             });
@@ -2129,7 +2130,13 @@ pub(crate) fn prompt_chip(ui: &mut egui::Ui, glyph: Glyph, label: &str, primary:
     response.clicked()
 }
 
-pub(crate) fn clash_modal(ctx: &egui::Context, lang: Language, installed: &str, commands: &mut Vec<AppCommand>) {
+pub(crate) fn clash_modal(
+    ctx: &egui::Context,
+    lang: Language,
+    installed: &str,
+    confirm_focused: bool,
+    commands: &mut Vec<AppCommand>,
+) {
     paint_modal_scrim(ctx);
     egui::Area::new(egui::Id::new("clash_prompt"))
         .anchor(egui::Align2::CENTER_CENTER, modal_center_offset(ctx))
@@ -2148,11 +2155,11 @@ pub(crate) fn clash_modal(ctx: &egui::Context, lang: Language, installed: &str, 
                     ui.add(egui::Label::new(egui::RichText::new(body).size(FONT_BODY).color(pal().text_dim)).wrap());
                     ui.add_space(18.0);
                     ui.horizontal(|ui| {
-                        if prompt_chip(ui, Glyph::Cross, &lang.tr("clash-confirm"), true) {
+                        if prompt_chip(ui, Glyph::Cross, &lang.tr("clash-confirm"), confirm_focused) {
                             commands.push(AppCommand::ConfirmClash);
                         }
                         ui.add_space(10.0);
-                        if prompt_chip(ui, Glyph::Circle, lang.cancel_btn(), false) {
+                        if prompt_chip(ui, Glyph::Circle, lang.cancel_btn(), !confirm_focused) {
                             commands.push(AppCommand::CancelClash);
                         }
                     });
@@ -2239,6 +2246,7 @@ mod tests {
                 0,
                 crate::input::DataStep::Choice,
                 true,
+                false,
                 None,
                 &[],
                 None,
@@ -2290,7 +2298,7 @@ mod tests {
             let _ = ctx.run(input, |ctx| {
                 for command in super::detail_screen(
                     ctx, &icons, &installed, super::Language::English, &entry, None, false, false, offset, &[], true, None,
-                    false, None, false, 0, crate::input::DataStep::Choice, false, None, &[], None,
+                    false, None, false, 0, crate::input::DataStep::Choice, false, false, None, &[], None,
                     super::DetailFocus::Primary, false, None, 0, None, false,
                 ) {
                     if let crate::input::AppCommand::SetDetailScroll(y) = command {
@@ -2345,6 +2353,7 @@ mod tests {
                     false,
                     0,
                     crate::input::DataStep::Choice,
+                    false,
                     false,
                     None,
                     &[],

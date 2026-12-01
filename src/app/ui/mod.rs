@@ -73,6 +73,7 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
             data_step,
             uninstall_prompt,
             clash_prompt,
+            prompt_confirm_focused,
             detail_focus,
             verified_tab,
             previous,
@@ -101,6 +102,7 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
                 *data_language,
                 *data_step,
                 *uninstall_prompt,
+                *prompt_confirm_focused,
                 app.report_notice.as_deref(),
                 &previous.apps,
                 app.install
@@ -115,7 +117,7 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
                 app.is_dimmed(),
             );
             if let Some(other) = clash_prompt {
-                detail::clash_modal(ctx, app.lang, other, &mut commands);
+                detail::clash_modal(ctx, app.lang, other, *prompt_confirm_focused, &mut commands);
             }
             commands
         }
@@ -364,6 +366,10 @@ fn catalog_view(
         catalog.tab,
         catalog.shows_sidebar(),
         catalog.focus_pane == crate::app::FocusPane::Sidebar,
+        match catalog.focus_pane {
+            crate::app::FocusPane::HomeLead(lead) => Some(lead),
+            _ => None,
+        },
         catalog.sidebar_cursor,
         &update_all,
         matches!(app.state, crate::app::AppState::Settings { .. }),
@@ -397,6 +403,7 @@ fn catalog_screen(
     tab: StoreTab,
     show_sidebar: bool,
     sidebar_focus: bool,
+    home_focus: Option<crate::app::HomeLeadFocus>,
     sidebar_cursor: usize,
     update_all: &UpdateAllUi,
     settings_open: bool,
@@ -469,6 +476,7 @@ fn catalog_screen(
         // The deeper top margin is the status line's room; the header gives the same height back.
         .frame(egui::Frame::NONE.inner_margin(egui::Margin { left: SCREEN_MARGIN as i8, right: SCREEN_MARGIN as i8, top: 14, bottom: 6 }))
         .show(ctx, |ui| {
+            #[cfg(not(target_os = "vita"))]
             paint_background(ui.painter(), ui.clip_rect());
             if home {
                 self::home::home_glow(ui, apps, filtered_indices);
@@ -492,7 +500,7 @@ fn catalog_screen(
                 update_all,
                 &mut commands,
             );
-            ui.add_space(6.0);
+            ui.add_space(18.0);
 
             ui.horizontal_top(|ui| {
                 if show_sidebar {
@@ -605,7 +613,15 @@ fn catalog_screen(
                         };
                         let lead = home
                             .then(|| {
-                                self::home::home_lead(lang, icons, installed, apps, filtered_indices, banner_label)
+                                self::home::home_lead(
+                                    lang,
+                                    icons,
+                                    installed,
+                                    apps,
+                                    filtered_indices,
+                                    banner_label,
+                                    home_focus,
+                                )
                             })
                             .flatten();
                         catalog_grid(

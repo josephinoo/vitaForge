@@ -559,62 +559,24 @@ pub(crate) fn chevron(painter: &egui::Painter, center: egui::Pos2, open: bool) {
     painter.line_segment([mid, right], stroke);
 }
 
-pub(crate) fn install_marker(painter: &egui::Painter, rect: egui::Rect, state: InstallState) {
-    let color = match state {
+pub(crate) fn install_marker(ui: &egui::Ui, rect: egui::Rect, state: InstallState) {
+    let (color, icon) = match state {
         InstallState::Absent => return,
-        InstallState::Installed => pal().success,
-        InstallState::Outdated => pal().warning,
+        InstallState::Installed => (pal().success, crate::app::ui::chrome_icons::ChromeIcon::Check),
+        InstallState::Outdated => (pal().warning, crate::app::ui::chrome_icons::ChromeIcon::UpdateAvailable),
     };
-    let size = 16.0;
+    let size = 18.0;
     let marker = egui::Rect::from_min_size(
         egui::pos2(rect.right() - size - 4.0, rect.top() + 4.0),
         egui::vec2(size, size),
     );
-    let center = marker.center();
-    painter.rect_filled(marker, RADIUS_XS, color);
-    let stroke = egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(0x12, 0x13, 0x14));
-    match state {
-        InstallState::Installed => {
-            painter.line_segment(
-                [
-                    center + egui::vec2(-3.5, 0.0),
-                    center + egui::vec2(-1.0, 2.8),
-                ],
-                stroke,
-            );
-            painter.line_segment(
-                [
-                    center + egui::vec2(-1.0, 2.8),
-                    center + egui::vec2(3.8, -2.8),
-                ],
-                stroke,
-            );
-        }
-        InstallState::Outdated => {
-            painter.line_segment(
-                [
-                    center + egui::vec2(0.0, 3.5),
-                    center + egui::vec2(0.0, -3.5),
-                ],
-                stroke,
-            );
-            painter.line_segment(
-                [
-                    center + egui::vec2(-3.0, -0.6),
-                    center + egui::vec2(0.0, -3.8),
-                ],
-                stroke,
-            );
-            painter.line_segment(
-                [
-                    center + egui::vec2(3.0, -0.6),
-                    center + egui::vec2(0.0, -3.8),
-                ],
-                stroke,
-            );
-        }
-        InstallState::Absent => {}
-    }
+    ui.painter().rect_filled(marker, RADIUS_XS, color);
+    crate::app::ui::chrome_icons::paint(
+        ui,
+        icon,
+        marker.shrink(2.0),
+        egui::Color32::BLACK,
+    );
 }
 
 pub(crate) fn category_badge(ui: &mut egui::Ui, category: Category) {

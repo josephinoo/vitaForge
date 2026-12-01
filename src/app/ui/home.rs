@@ -1,5 +1,6 @@
 //! Home: a rotating featured card (and pending updates) that scrolls away above the grid.
 
+use crate::app::HomeLeadFocus;
 use crate::app::i18n::Language;
 use crate::app::icons::IconCache;
 use crate::app::ui::chrome_icons::{self, ChromeIcon};
@@ -8,8 +9,15 @@ use crate::app::ui::theme::*;
 use crate::data::AppEntry;
 use crate::input::{AppCommand, StoreTab};
 use crate::install::installed::InstalledIndex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-const BANNER: f32 = 124.0;
+static CURRENT_HOME_SLIDE: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn current_slide() -> usize {
+    CURRENT_HOME_SLIDE.load(Ordering::Relaxed)
+}
+
+const BANNER: f32 = 154.0;
 const SLIDES: usize = 5;
 const SLIDE_SECS: f64 = 6.0;
 const FADE_SECS: f64 = 0.6;
@@ -38,6 +46,7 @@ pub(crate) fn home_lead<'a>(
     apps: &'a [AppEntry],
     filtered: &'a [usize],
     section: &'a str,
+    home_focus: Option<HomeLeadFocus>,
 ) -> Option<GridLead<'a>> {
     filtered.first().and_then(|&i| apps.get(i))?;
     let (on_console, updates) = installed.counts();
@@ -46,7 +55,7 @@ pub(crate) fn home_lead<'a>(
         let area = ui.max_rect();
         let side = SIDE_WIDTH + GRID_COL_SPACING;
         let card = egui::Rect::from_min_size(area.min, egui::vec2(area.width() - side - SCROLLBAR_RESERVE, BANNER));
-        banner(ui, lang, icons, apps, filtered, card, commands);
+        banner(ui, lang, icons, apps, filtered, card, home_focus == Some(HomeLeadFocus::Banner), commands);
 
         // Beside the banner: what is pending on top, what is on the console below.
         let column = egui::Rect::from_min_size(
@@ -57,7 +66,16 @@ pub(crate) fn home_lead<'a>(
         let library = if updates > 0 {
             let top = egui::Rect::from_min_size(column.min, egui::vec2(SIDE_WIDTH, half));
             let label = lang.status_updates(updates);
-            if tile(ui, "home_updates", top, ChromeIcon::UpdateAvailable, pal().warning, &label, None) {
+            if tile(
+                ui,
+                "home_updates",
+                top,
+                ChromeIcon::UpdateAvailable,
+                pal().warning,
+                &label,
+                None,
+                home_focus == Some(HomeLeadFocus::Updates),
+            ) {
                 commands.push(AppCommand::SetStoreTab(StoreTab::Updates));
             }
             egui::Rect::from_min_max(egui::pos2(column.left(), top.bottom() + SIDE_GAP), column.max)
@@ -65,7 +83,16 @@ pub(crate) fn home_lead<'a>(
             column
         };
         let label = lang.status_installed(on_console);
-        if tile(ui, "home_library", library, ChromeIcon::Installed, pal().success, &label, storage) {
+        if tile(
+            ui,
+            "home_library",
+            library,
+            ChromeIcon::Installed,
+            pal().success,
+            &label,
+            storage,
+            home_focus == Some(HomeLeadFocus::Library),
+        ) {
             commands.push(AppCommand::SetStoreTab(StoreTab::Library));
         }
 
@@ -87,11 +114,20 @@ fn tile(
     color: egui::Color32,
     label: &str,
     storage: Option<(u64, u64)>,
+    focused: bool,
 ) -> bool {
     let response = ui.interact(rect, ui.id().with(id), egui::Sense::click());
     let rect = rect.shrink(if response.is_pointer_button_down_on() { PRESS_SHRINK } else { 0.0 });
-    let fill = if response.hovered() { pal().bg_card_hover } else { pal().bg_card };
+    let fill = if focused || response.hovered() { pal().bg_card_hover } else { pal().bg_card };
     ui.painter().rect_filled(rect, RADIUS_LG, fill);
+    if focused {
+        ui.painter().rect_stroke(
+            rect,
+            RADIUS_LG,
+            egui::Stroke::new(2.0_f32, pal().accent),
+            egui::StrokeKind::Inside,
+        );
+    }
     let storage = storage.filter(|&(_, total)| total > 0);
     // Icon and label sit centred, higher up when the storage lines go under them.
     let middle = if storage.is_some() { rect.center().y - 12.0 } else { rect.center().y };
@@ -143,10 +179,12 @@ fn banner(
     apps: &[AppEntry],
     filtered: &[usize],
     rect: egui::Rect,
+    focused: bool,
     commands: &mut Vec<AppCommand>,
 ) {
     let count = filtered.len().min(SLIDES);
     let (index, fade, progress) = slide_at(ui.input(|i| i.time), count);
+    CURRENT_HOME_SLIDE.store(index, Ordering::Relaxed);
     let slide = |i: usize| filtered.get(i).and_then(|&app| apps.get(app));
     let Some(entry) = slide(index) else {
         return;
@@ -197,6 +235,14 @@ fn banner(
             let filled = egui::Rect::from_min_size(dot.min, egui::vec2(dot.width() * progress, dot.height()));
             ui.painter().rect_filled(filled, 1.5, egui::Color32::WHITE);
         }
+    }
+    if focused {
+        ui.painter().rect_stroke(
+            rect,
+            RADIUS_LG,
+            egui::Stroke::new(2.0_f32, pal().accent),
+            egui::StrokeKind::Inside,
+        );
     }
     if response.clicked() {
         commands.push(AppCommand::SelectApp { index });

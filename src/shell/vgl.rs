@@ -38,6 +38,10 @@ pub const GL_STENCIL_BUFFER_BIT: GLenum = 0x0000_0400;
 pub const GL_COLOR_BUFFER_BIT: GLenum = 0x0000_4000;
 
 pub const GL_TRIANGLES: GLenum = 0x0004;
+pub const GL_TRIANGLE_STRIP: GLenum = 0x0005;
+pub const GL_FRAMEBUFFER: GLenum = 0x8D40;
+pub const GL_COLOR_ATTACHMENT0: GLenum = 0x8CE0;
+pub const GL_FRAMEBUFFER_COMPLETE: GLenum = 0x8CD5;
 
 pub const GL_BLEND: GLenum = 0x0BE2;
 pub const GL_SCISSOR_TEST: GLenum = 0x0C11;
@@ -145,6 +149,21 @@ unsafe extern "C" {
     pub fn glUniform1i(location: GLint, v0: GLint);
     pub fn glUniform1f(location: GLint, v0: GLfloat);
     pub fn glUniform2f(location: GLint, v0: GLfloat, v1: GLfloat);
+    pub fn glUniform4f(location: GLint, v0: GLfloat, v1: GLfloat, v2: GLfloat, v3: GLfloat);
+
+    pub fn glGenFramebuffers(n: GLsizei, framebuffers: *mut GLuint);
+    pub fn glDeleteFramebuffers(n: GLsizei, framebuffers: *const GLuint);
+    pub fn glBindFramebuffer(target: GLenum, framebuffer: GLuint);
+    pub fn glFramebufferTexture2D(
+        target: GLenum,
+        attachment: GLenum,
+        textarget: GLenum,
+        texture: GLuint,
+        level: GLint,
+    );
+    pub fn glCheckFramebufferStatus(target: GLenum) -> GLenum;
+
+    pub fn glDrawArrays(mode: GLenum, first: GLint, count: GLsizei);
 
     pub fn glGenBuffers(n: GLsizei, buffers: *mut GLuint);
     pub fn glDeleteBuffers(n: GLsizei, buffers: *const GLuint);

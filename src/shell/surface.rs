@@ -14,6 +14,7 @@ pub struct VitaSurface {
     window: Window,
     egui_painter: crate::shell::gl_egui_painter::GlEguiPainter,
     has_common_dialog: bool,
+    started_at: std::time::Instant,
 }
 
 #[cfg(not(target_os = "vita"))]
@@ -70,6 +71,7 @@ impl VitaSurface {
             window,
             egui_painter,
             has_common_dialog: false,
+            started_at: std::time::Instant::now(),
         })
     }
 
@@ -82,7 +84,13 @@ impl VitaSurface {
     }
 
     pub fn draw_scene(&mut self) {
-        self.egui_painter.clear();
+        let p = crate::app::ui::theme::pal();
+        let to_rgb = |c: egui::Color32| [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0];
+        self.egui_painter.draw_background(
+            self.started_at.elapsed().as_secs_f32(),
+            to_rgb(p.bg_deep),
+            to_rgb(p.accent),
+        );
     }
 
     pub fn pending_texture_uploads(&self) -> usize {

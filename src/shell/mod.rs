@@ -14,6 +14,8 @@ unsafe extern "C" {}
 #[cfg(target_os = "vita")]
 mod vgl;
 #[cfg(target_os = "vita")]
+mod gl_fx;
+#[cfg(target_os = "vita")]
 pub(crate) mod vgl_splash_stub;
 #[cfg(target_os = "vita")]
 mod gl_egui_painter;

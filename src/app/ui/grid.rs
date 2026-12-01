@@ -333,7 +333,7 @@ pub(crate) fn cover_card(
         egui::Stroke::new(1.0_f32, pal().separator),
         egui::StrokeKind::Inside,
     );
-    install_marker(ui.painter(), image_rect, installed.state(entry));
+    install_marker(ui, image_rect, installed.state(entry));
     tile_label_below(ui, label_rect, &entry.name, focus_t > 0.5);
     if detail {
         let line = format!("{} · {}", entry.platform.label(), entry.size_label());
@@ -385,16 +385,17 @@ pub(crate) fn catalog_grid(
         (available - GRID_COL_SPACING * (columns as f32 - 1.0)) / columns as f32;
     let card_width = max_card_w.max(1.0);
     let natural_card_height = (card_width / COVER_ASPECT).max(1.0) + label_extra;
-    // The catalog presents two complete rows; under a lead block the covers keep their shape and just scroll.
+    // Two complete rows fit in the viewport everywhere (including Home when scrolled past the lead).
+    let two_row_max = ((free_h - GRID_BOTTOM_PAD - GRID_ROW_SPACING) / 2.0)
+        .max(label_extra + 1.0)
+        .min(natural_card_height);
     let card_height = if lead.is_some() {
-        natural_card_height.min(free_h - lead_height).max(label_extra + 1.0)
+        two_row_max.min(free_h - lead_height).max(label_extra + 1.0)
     } else {
-        ((free_h - GRID_BOTTOM_PAD - GRID_ROW_SPACING) / 2.0)
-            .max(label_extra + 1.0)
-            .min(natural_card_height)
+        two_row_max
     };
     let row_height = card_height + GRID_ROW_SPACING;
-    let viewport_h = if lead.is_some() { free_h } else { (row_height * 2.0).min(free_h) };
+    let viewport_h = (row_height * 2.0).min(free_h);
     let gaps = (columns as f32 - 1.0).max(1.0);
     let leftover =
         (available - card_width * columns as f32 - GRID_COL_SPACING * gaps).max(0.0);
@@ -419,8 +420,8 @@ pub(crate) fn catalog_grid(
             let row = cursor / columns;
             let row_top = origin + lead_height + row as f32 * row_height;
 
-            // The first row brings the lead block back into view.
-            let target_top = if row == 0 { origin } else { row_top };
+            // The first row brings the lead block back into view; others keep top breathing room.
+            let target_top = if row == 0 { origin } else { (row_top - 8.0).max(origin) };
             let row_rect = egui::Rect::from_x_y_ranges(
                 ui.max_rect().x_range(),
                 target_top..=(row_top + row_height),
