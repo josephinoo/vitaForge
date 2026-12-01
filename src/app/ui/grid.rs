@@ -258,6 +258,25 @@ pub(crate) fn tile_platform_badge(
     }
 }
 
+const FOCUS_LIFT: f32 = 3.0;
+const ENTER_SECS: f32 = 0.28;
+const ENTER_STAGGER: f32 = 0.035;
+const ENTER_RISE: f32 = 18.0;
+
+/// Seconds since this grid came on screen; it restarts after a tab or filter change.
+fn grid_age(ctx: &egui::Context, restart: bool) -> f32 {
+    let id = egui::Id::new("grid_enter");
+    let now = ctx.input(|i| i.time);
+    let (start, seen) = ctx.data(|d| d.get_temp::<(f64, f64)>(id)).unwrap_or((now, now));
+    let start = if restart || now - seen > 0.25 { now } else { start };
+    ctx.data_mut(|d| d.insert_temp(id, (start, now)));
+    (now - start) as f32
+}
+
+fn detail_height(detail: bool) -> f32 {
+    if detail { 14.0 } else { 0.0 }
+}
+
 pub(crate) fn cover_card(
     ui: &mut egui::Ui,
     icons: &IconCache,
@@ -266,6 +285,7 @@ pub(crate) fn cover_card(
     card_width: f32,
     card_height: f32,
     focused: bool,
+    detail: bool,
 ) -> CardResponse {
     let (full_rect, response) =
         ui.allocate_exact_size(egui::vec2(card_width, card_height), egui::Sense::click());
@@ -284,15 +304,19 @@ pub(crate) fn cover_card(
         rect.left_top(),
         egui::vec2(
             rect.width(),
-            (rect.height() - TILE_LABEL_HEIGHT - TILE_LABEL_GAP).max(0.0),
+            (rect.height() - TILE_LABEL_HEIGHT - TILE_LABEL_GAP - detail_height(detail)).max(0.0),
         ),
     );
+    // The focused cover lifts out of the row.
+    let image_rect = image_rect.expand(FOCUS_LIFT * focus_t);
     let label_rect = egui::Rect::from_min_max(
         egui::pos2(rect.left(), image_rect.bottom() + TILE_LABEL_GAP),
-        rect.right_bottom(),
+        egui::pos2(rect.right(), rect.bottom() - detail_height(detail)),
     );
     if focus_t > 0.01 {
-        let glow = pal().focus_glow.gamma_multiply(focus_t);
+        // The halo breathes so the cursor is easy to find.
+        let breath = 0.5 + 0.5 * (ui.input(|i| i.time) * 3.0).sin() as f32;
+        let glow = egui::Color32::WHITE.gamma_multiply((0.14 + 0.16 * breath) * focus_t);
         ui.painter().rect_stroke(
             image_rect.expand(2.0 * focus_t),
             CARD_RADIUS + 2.0 * focus_t,
@@ -311,8 +335,15 @@ pub(crate) fn cover_card(
     );
     install_marker(ui.painter(), image_rect, installed.state(entry));
     tile_label_below(ui, label_rect, &entry.name, focus_t > 0.5);
+    if detail {
+        let line = format!("{} · {}", entry.platform.label(), entry.size_label());
+        let mut job = egui::text::LayoutJob::simple_singleline(line, font(FONT_MICRO), pal().text_faint);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(label_rect.width());
+        let galley = ui.fonts(|f| f.layout_job(job));
+        ui.painter().galley(label_rect.left_bottom() - egui::vec2(0.0, 2.0), galley, pal().text_faint);
+    }
     if focus_t > 0.01 {
-        let stroke = pal().accent_soft.gamma_multiply(0.35 + 0.65 * focus_t);
+        let stroke = egui::Color32::WHITE.gamma_multiply(0.35 + 0.65 * focus_t);
         ui.painter().rect_stroke(
             image_rect,
             CARD_RADIUS,
@@ -325,60 +356,13 @@ pub(crate) fn cover_card(
     }
 }
 
-pub(crate) fn featured_card(
-    ui: &mut egui::Ui,
-    icons: &IconCache,
-    entry: &crate::data::AppEntry,
-    label: &str,
-) -> bool {
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 56.0), egui::Sense::click());
-    ui.painter().rect_filled(rect, CARD_RADIUS, pal().bg_card);
-    ui.painter().rect_stroke(
-        rect,
-        CARD_RADIUS,
-        egui::Stroke::new(1.0_f32, pal().separator),
-        egui::StrokeKind::Inside,
-    );
-    let art = egui::Rect::from_min_max(
-        egui::pos2(rect.right() - rect.width() * 0.24, rect.top()),
-        rect.right_bottom(),
-    );
-    draw_cover(ui, icons, art, entry);
-    let label_galley = ui.fonts(|f| f.layout_no_wrap(label.to_owned(), font(FONT_MICRO), pal().accent_soft));
-    let label_pos = rect.left_top() + egui::vec2(14.0, 8.0);
-    let title_x = (label_pos.x + label_galley.size().x + 12.0).max(rect.left() + 110.0);
-    let max_text_w = (art.left() - 10.0 - title_x).max(0.0);
-    ui.painter().galley(label_pos, label_galley, pal().accent_soft);
-    let mut title_job = egui::text::LayoutJob::simple_singleline(
-        entry.name.clone(),
-        font(FONT_TITLE),
-        pal().text,
-    );
-    title_job.wrap = egui::text::TextWrapping {
-        max_width: max_text_w,
-        max_rows: 1,
-        break_anywhere: false,
-        overflow_character: Some('…'),
-    };
-    let title_galley = ui.fonts(|f| f.layout_job(title_job));
-    ui.painter().galley(egui::pos2(title_x, rect.top() + 8.0), title_galley, pal().text);
-    let mut sub_job = egui::text::LayoutJob::simple_singleline(
-        format!("{} · {}", entry.platform.label(), entry.author),
-        font(FONT_SMALL),
-        pal().text_dim,
-    );
-    sub_job.wrap = egui::text::TextWrapping {
-        max_width: max_text_w,
-        max_rows: 1,
-        break_anywhere: false,
-        overflow_character: Some('…'),
-    };
-    let sub_galley = ui.fonts(|f| f.layout_job(sub_job));
-    ui.painter().galley(egui::pos2(title_x, rect.top() + 30.0), sub_galley, pal().text_dim);
-    response.clicked()
+/// A block that scrolls away above the first row.
+pub(crate) struct GridLead<'a> {
+    pub height: f32,
+    pub paint: Box<dyn FnOnce(&mut egui::Ui, &mut Vec<AppCommand>) + 'a>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn catalog_grid(
     ui: &mut egui::Ui,
     icons: &IconCache,
@@ -390,26 +374,34 @@ pub(crate) fn catalog_grid(
     scroll_reset: bool,
     commands: &mut Vec<AppCommand>,
     columns: usize,
+    lead: Option<GridLead<'_>>,
 ) {
+    let lead_height = lead.as_ref().map_or(0.0, |lead| lead.height);
     let free_h = (ui.available_height() - GRID_BOTTOM_PAD).max(80.0);
     let available = (ui.available_width() - SCROLLBAR_RESERVE).max(0.0);
-    let label_extra = TILE_LABEL_HEIGHT + TILE_LABEL_GAP;
+    let detail = lead.is_some();
+    let label_extra = TILE_LABEL_HEIGHT + TILE_LABEL_GAP + detail_height(detail);
     let max_card_w =
         (available - GRID_COL_SPACING * (columns as f32 - 1.0)) / columns as f32;
     let card_width = max_card_w.max(1.0);
     let natural_card_height = (card_width / COVER_ASPECT).max(1.0) + label_extra;
-    // The catalog always presents two complete rows.
-    let card_height = ((free_h - GRID_BOTTOM_PAD - GRID_ROW_SPACING) / 2.0)
-        .max(label_extra + 1.0)
-        .min(natural_card_height);
+    // The catalog presents two complete rows; under a lead block the covers keep their shape and just scroll.
+    let card_height = if lead.is_some() {
+        natural_card_height.min(free_h - lead_height).max(label_extra + 1.0)
+    } else {
+        ((free_h - GRID_BOTTOM_PAD - GRID_ROW_SPACING) / 2.0)
+            .max(label_extra + 1.0)
+            .min(natural_card_height)
+    };
     let row_height = card_height + GRID_ROW_SPACING;
-    let viewport_h = (row_height * 2.0).min(free_h);
+    let viewport_h = if lead.is_some() { free_h } else { (row_height * 2.0).min(free_h) };
     let gaps = (columns as f32 - 1.0).max(1.0);
     let leftover =
         (available - card_width * columns as f32 - GRID_COL_SPACING * gaps).max(0.0);
     let col_spacing = GRID_COL_SPACING;
     let row_inset = leftover * 0.5;
     let total_rows = filtered_indices.len().div_ceil(columns);
+    let age = grid_age(ui.ctx(), scroll_reset);
     let mut scroll_area = egui::ScrollArea::vertical()
         .id_salt("catalog_grid")
         .max_height(viewport_h);
@@ -417,28 +409,32 @@ pub(crate) fn catalog_grid(
         scroll_area = scroll_area.vertical_scroll_offset(0.0);
     }
     scroll_area.show_viewport(ui, |ui, viewport| {
-        ui.set_height(row_height * total_rows as f32 + GRID_BOTTOM_PAD);
+        ui.set_height(lead_height + row_height * total_rows as f32 + GRID_BOTTOM_PAD);
+        let origin = ui.max_rect().top();
 
         if scroll_to_selected
             && !scroll_reset
             && let Some(cursor) = selected
         {
             let row = cursor / columns;
-            let row_top = ui.max_rect().top() + row as f32 * row_height;
+            let row_top = origin + lead_height + row as f32 * row_height;
 
-            let target_top = if row == 0 {
-                ui.max_rect().top()
-            } else {
-                row_top
-            };
+            // The first row brings the lead block back into view.
+            let target_top = if row == 0 { origin } else { row_top };
             let row_rect = egui::Rect::from_x_y_ranges(
                 ui.max_rect().x_range(),
                 target_top..=(row_top + row_height),
             );
             ui.scroll_to_rect(row_rect, None);
         }
-        let grid_min = viewport.min.y.max(0.0);
-        let grid_max = viewport.max.y.max(0.0);
+        if let Some(lead) = lead
+            && viewport.min.y < lead.height
+        {
+            let rect = egui::Rect::from_min_size(ui.max_rect().min, egui::vec2(ui.max_rect().width(), lead.height));
+            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect), |ui| (lead.paint)(ui, commands));
+        }
+        let grid_min = (viewport.min.y - lead_height).max(0.0);
+        let grid_max = (viewport.max.y - lead_height).max(0.0);
         let mut min_row = (grid_min / row_height).floor() as usize;
         let mut max_row = (grid_max / row_height).ceil() as usize;
         if max_row > total_rows {
@@ -446,8 +442,8 @@ pub(crate) fn catalog_grid(
             max_row = total_rows;
             min_row = total_rows.saturating_sub(diff);
         }
-        let y_min = ui.max_rect().top() + min_row as f32 * row_height;
-        let y_max = ui.max_rect().top() + max_row as f32 * row_height;
+        let y_min = origin + lead_height + min_row as f32 * row_height;
+        let y_max = origin + lead_height + max_row as f32 * row_height;
         let grid_rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), y_min..=y_max);
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(grid_rect), |ui| {
             ui.skip_ahead_auto_ids(min_row);
@@ -473,9 +469,17 @@ pub(crate) fn catalog_grid(
                             art_wakeup =
                                 Some(art_wakeup.map_or(delay, |soonest| soonest.min(delay)));
                         }
+                        // Covers rise into place one after another, top left first.
+                        let delay = ((grid_row - min_row) * 2 + column) as f32 * ENTER_STAGGER;
+                        let t = ((age - delay) / ENTER_SECS).clamp(0.0, 1.0);
+                        let eased = 1.0 - (1.0 - t).powi(3);
                         let card = ui
                             .push_id((entry.platform.label(), entry.id.as_str()), |ui| {
-                                cover_card(
+                                ui.multiply_opacity(eased);
+                                let rise = egui::emath::TSTransform::from_translation(egui::vec2(0.0, ENTER_RISE * (1.0 - eased)));
+                                let layer = ui.layer_id();
+                                let first_shape = ui.ctx().graphics(|g| g.get(layer).map(|list| list.next_idx()));
+                                let card = cover_card(
                                     ui,
                                     icons,
                                     installed,
@@ -483,7 +487,18 @@ pub(crate) fn catalog_grid(
                                     card_width,
                                     card_height,
                                     selected == Some(item_index),
-                                )
+                                    detail,
+                                );
+                                if eased < 1.0
+                                    && let Some(from) = first_shape
+                                {
+                                    ui.ctx().graphics_mut(|g| {
+                                        let list = g.entry(layer);
+                                        let to = list.next_idx();
+                                        list.transform_range(from, to, rise);
+                                    });
+                                }
+                                card
                             })
                             .inner;
                         if card.clicked {

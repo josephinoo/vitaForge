@@ -14,8 +14,6 @@ pub(crate) enum StatusNote {
         installed: usize,
         updates: usize,
         storage: Option<(f64, f64)>,
-        battery: Option<u8>,
-        clock: String,
     },
 }
 
@@ -33,14 +31,10 @@ pub(crate) fn status_note(installed: &InstalledIndex, icons: &IconCache) -> Stat
         let gb = |bytes: u64| bytes as f64 / (1024.0 * 1024.0 * 1024.0);
         (gb(used), gb(total))
     });
-    let battery = crate::app::sysinfo::battery_percent();
-    let clock = crate::app::sysinfo::clock_hhmm();
     StatusNote::Overview {
         installed: installed_count,
         updates: outdated_count,
         storage,
-        battery,
-        clock,
     }
 }
 
@@ -64,8 +58,6 @@ fn status_note_widget(ui: &mut egui::Ui, lang: Language, note: StatusNote, reser
             installed,
             updates,
             storage,
-            battery,
-            clock,
         } => {
             if updates > 0 {
                 let label = lang.status_updates(updates);
@@ -80,27 +72,6 @@ fn status_note_widget(ui: &mut egui::Ui, lang: Language, note: StatusNote, reser
                 ) {
                     clicked = Some(StoreTab::Updates);
                 }
-            }
-            if let Some(pct) = battery {
-                let color = if pct <= 15 {
-                    pal().danger
-                } else if pct <= 25 {
-                    pal().warning
-                } else {
-                    pal().text_dim
-                };
-                status_chip_battery(ui, pct, color, reserve);
-            }
-            if !clock.is_empty() && clock != "--:--" {
-                let _ = status_chip_inline(
-                    ui,
-                    "status_chip_clock",
-                    &clock,
-                    ChromeIcon::Recent,
-                    pal().text_dim,
-                    reserve,
-                    false,
-                );
             }
             let installed_label = lang.status_installed(installed);
             if status_chip_inline(
@@ -175,40 +146,6 @@ fn status_chip_inline(
         color,
     );
     clicked
-}
-
-fn status_chip_battery(ui: &mut egui::Ui, percent: u8, color: egui::Color32, reserve: f32) {
-    let text = format!("{percent}%");
-    let galley = ui.fonts(|fonts| fonts.layout_no_wrap(text, font(FONT_MICRO), color));
-    let size = egui::vec2(galley.size().x + 34.0, 26.0);
-    if size.x > ui.available_width() - reserve {
-        return;
-    }
-    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-    ui.painter()
-        .rect_filled(rect, 13.0, color.gamma_multiply(0.13));
-    ui.painter().rect_stroke(
-        rect,
-        13.0,
-        egui::Stroke::new(1.0_f32, color.gamma_multiply(0.34)),
-        egui::StrokeKind::Inside,
-    );
-    let bw = 13.0_f32;
-    let bh = 8.0_f32;
-    let bcenter = egui::pos2(rect.left() + 14.0, rect.center().y);
-    let body = egui::Rect::from_center_size(bcenter - egui::vec2(1.0, 0.0), egui::vec2(bw, bh));
-    ui.painter().rect_stroke(body, 1.5, egui::Stroke::new(1.0_f32, color), egui::StrokeKind::Inside);
-    let tip = egui::Rect::from_min_size(egui::pos2(body.right(), body.center().y - 1.5), egui::vec2(1.5, 3.0));
-    ui.painter().rect_filled(tip, 0.5, color);
-    let fill_w = ((bw - 3.0) * (percent as f32 / 100.0)).clamp(1.0, bw - 3.0);
-    let fill = egui::Rect::from_min_size(body.min + egui::vec2(1.5, 1.5), egui::vec2(fill_w, bh - 3.0));
-    ui.painter().rect_filled(fill, 0.5, color);
-
-    ui.painter().galley(
-        egui::pos2(rect.left() + 25.0, rect.center().y - galley.size().y * 0.5),
-        galley,
-        color,
-    );
 }
 
 pub(crate) fn button_hints(

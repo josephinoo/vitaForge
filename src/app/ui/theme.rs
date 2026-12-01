@@ -754,7 +754,7 @@ pub const SCREEN_MARGIN: f32 = 14.0;
 pub const SIDEBAR_WIDTH: f32 = 146.0;
 pub const SIDEBAR_GAP: f32 = 14.0;
 pub const SIDEBAR_ROW_HEIGHT: f32 = 34.0;
-pub const HEADER_HEIGHT: f32 = 52.0;
+pub const HEADER_HEIGHT: f32 = 44.0;
 pub const TAB_PILL_HEIGHT: f32 = 34.0;
 pub const FOCUS_STROKE: f32 = 2.5;
 pub const SCROLLBAR_RESERVE: f32 = 6.0;
@@ -926,6 +926,43 @@ pub fn paint_hero(ui: &egui::Ui, icons: &IconCache, entry: &crate::data::AppEntr
     let bottom = egui::Rect::from_min_max(egui::pos2(band.left(), band.center().y), band.right_bottom());
     gradient(bottom, [egui::Color32::TRANSPARENT, egui::Color32::TRANSPARENT, shade(0.95), shade(0.95)]);
     false
+}
+
+/// A faint wash of the selected cover's own colors behind the page: the art at a few pixels,
+/// stretched with linear filtering, fading out downwards.
+pub fn selection_glow(ui: &egui::Ui, icons: &IconCache, entry: &crate::data::AppEntry) {
+    let Some(url) = crate::app::tile_art_url(entry) else {
+        return;
+    };
+    let Some(texture) = icons.get_sized(ui.ctx(), url, FROST_SIDE) else {
+        return;
+    };
+    // Each new selection fades in from the plain background.
+    let id = egui::Id::new("selection_glow");
+    let now = ui.input(|i| i.time);
+    let key = egui::Id::new(url);
+    let since = ui
+        .ctx()
+        .data(|d| d.get_temp::<(egui::Id, f64)>(id))
+        .filter(|(shown, _)| *shown == key)
+        .map_or(now, |(_, since)| since);
+    ui.ctx().data_mut(|d| d.insert_temp(id, (key, since)));
+    let fade = ((now - since) / 0.5).min(1.0) as f32;
+    let tint = egui::Color32::WHITE.gamma_multiply(0.32 * fade);
+    let screen = ui.clip_rect();
+    let low = screen.top() + screen.height() * 0.85;
+    let mut mesh = egui::Mesh::with_texture(texture.id());
+    for (pos, uv, color) in [
+        (screen.left_top(), egui::pos2(0.0, 0.0), tint),
+        (screen.right_top(), egui::pos2(1.0, 0.0), tint),
+        (egui::pos2(screen.right(), low), egui::pos2(1.0, 1.0), egui::Color32::TRANSPARENT),
+        (egui::pos2(screen.left(), low), egui::pos2(0.0, 1.0), egui::Color32::TRANSPARENT),
+    ] {
+        mesh.vertices.push(egui::epaint::Vertex { pos, uv, color });
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    ui.painter().add(egui::Shape::mesh(mesh));
 }
 
 pub fn category_color(category: Category) -> egui::Color32 {

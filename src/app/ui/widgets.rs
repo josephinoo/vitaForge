@@ -455,7 +455,9 @@ pub(crate) fn top_nav_button(
         .ctx()
         .animate_bool_with_time(ui.id().with(("nav", label)), active, 0.14);
     if active_t > 0.01 {
-        let fill = pal().primary.gamma_multiply(0.62 + 0.38 * active_t);
+        // Home rests over game art, so its pill stays neutral.
+        let base = if icon == chrome_icons::ChromeIcon::Home { pal().bg_card_hover } else { pal().primary };
+        let fill = base.gamma_multiply(0.62 + 0.38 * active_t);
         ui.painter().rect_filled(rect, radius, fill);
     } else if response.hovered() {
         ui.painter().rect_filled(rect, radius, pal().bg_card_hover);

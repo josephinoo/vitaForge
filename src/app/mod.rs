@@ -453,7 +453,11 @@ impl CatalogState {
     }
 
     pub fn shows_sidebar(&self) -> bool {
-        self.tab == StoreTab::Categories
+        self.tab == StoreTab::Categories && !self.is_home()
+    }
+
+    pub fn is_home(&self) -> bool {
+        self.tab == StoreTab::Categories && self.content_type_group == ContentTypeGroup::Home
     }
 
     pub fn sync_sidebar_cursor(&mut self) {
@@ -565,6 +569,10 @@ impl CatalogState {
             self.category_filter = None;
         }
         if group == ContentTypeGroup::Home {
+            // Home is always everything, newest first: no filter picked elsewhere follows you here.
+            self.category_filter = None;
+            self.genre_filter = None;
+            self.favorites_filter = false;
             self.sort_order = SortOrder::Recent;
             self.sort_direction = SortDirection::Desc;
             self.resort();
@@ -2537,6 +2545,9 @@ impl App {
             AppCommand::FlipSortDirection if matches!(&self.state, AppState::Catalog(c) if c.tab == StoreTab::Roms) => {
                 self.open_filter_picker(PickerTarget::RomRegion);
             }
+            // Home has no filters or sorting of its own.
+            AppCommand::CycleCategoryFilter | AppCommand::FlipSortDirection
+                if matches!(&self.state, AppState::Catalog(c) if c.is_home()) => {}
             AppCommand::CycleCategoryFilter => {
                 if matches!(self.state, AppState::Detail { .. }) {
                     return self.handle_command(AppCommand::SecondaryAction);
@@ -4434,4 +4445,21 @@ fn close_settings_sub(nav: &mut ui::settings::SettingsNav) {
     }
     nav.sub = None;
     nav.moving = false;
+}
+
+#[cfg(test)]
+mod home_tests {
+    use super::*;
+
+    #[test]
+    fn home_drops_filters_picked_elsewhere() {
+        let mut state = CatalogState::empty();
+        state.category_filter = Some(data::Category::Utility);
+        state.genre_filter = Some("Racing".to_owned());
+        state.favorites_filter = true;
+        state.sort_order = SortOrder::Name;
+        state.set_content_type_group(ContentTypeGroup::Home);
+        assert_eq!((state.category_filter, state.genre_filter, state.favorites_filter), (None, None, false));
+        assert_eq!(state.sort_order, SortOrder::Recent);
+    }
 }

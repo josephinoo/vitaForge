@@ -160,6 +160,7 @@ pub(crate) fn roms_view(
                         false,
                         &mut picked,
                         GRID_COLUMNS,
+                        None,
                     );
                 });
                 commands.extend(picked.into_iter().filter_map(|command| match command {
