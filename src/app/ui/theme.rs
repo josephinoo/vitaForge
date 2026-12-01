@@ -928,13 +928,15 @@ pub fn paint_hero(ui: &egui::Ui, icons: &IconCache, entry: &crate::data::AppEntr
     false
 }
 
-/// A faint wash of the selected cover's own colors behind the page: the art at a few pixels,
-/// stretched with linear filtering, fading out downwards.
+/// So few pixels that only colors survive: no logo shape can be made out.
+const GLOW_SIDE: u32 = 3;
+
+/// A faint wash of the selected cover's own colors behind the page, fading out downwards.
 pub fn selection_glow(ui: &egui::Ui, icons: &IconCache, entry: &crate::data::AppEntry) {
     let Some(url) = crate::app::tile_art_url(entry) else {
         return;
     };
-    let Some(texture) = icons.get_sized(ui.ctx(), url, FROST_SIDE) else {
+    let Some(texture) = icons.get_sized(ui.ctx(), url, GLOW_SIDE) else {
         return;
     };
     // Each new selection fades in from the plain background.
@@ -948,15 +950,15 @@ pub fn selection_glow(ui: &egui::Ui, icons: &IconCache, entry: &crate::data::App
         .map_or(now, |(_, since)| since);
     ui.ctx().data_mut(|d| d.insert_temp(id, (key, since)));
     let fade = ((now - since) / 0.5).min(1.0) as f32;
-    let tint = egui::Color32::WHITE.gamma_multiply(0.32 * fade);
+    let tint = egui::Color32::WHITE.gamma_multiply(0.50 * fade);
     let screen = ui.clip_rect();
     let low = screen.top() + screen.height() * 0.85;
     let mut mesh = egui::Mesh::with_texture(texture.id());
     for (pos, uv, color) in [
-        (screen.left_top(), egui::pos2(0.0, 0.0), tint),
-        (screen.right_top(), egui::pos2(1.0, 0.0), tint),
-        (egui::pos2(screen.right(), low), egui::pos2(1.0, 1.0), egui::Color32::TRANSPARENT),
-        (egui::pos2(screen.left(), low), egui::pos2(0.0, 1.0), egui::Color32::TRANSPARENT),
+        (screen.left_top(), egui::pos2(1.0 / 6.0, 1.0 / 6.0), tint),
+        (screen.right_top(), egui::pos2(5.0 / 6.0, 1.0 / 6.0), tint),
+        (egui::pos2(screen.right(), low), egui::pos2(5.0 / 6.0, 5.0 / 6.0), egui::Color32::TRANSPARENT),
+        (egui::pos2(screen.left(), low), egui::pos2(1.0 / 6.0, 5.0 / 6.0), egui::Color32::TRANSPARENT),
     ] {
         mesh.vertices.push(egui::epaint::Vertex { pos, uv, color });
     }
