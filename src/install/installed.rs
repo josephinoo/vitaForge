@@ -380,7 +380,7 @@ impl InstalledIndex {
         let missing = || std::io::Error::from(std::io::ErrorKind::NotFound);
         let wanted = Wanted::from_entry(entry).ok_or_else(missing)?;
         let dir = locate(&wanted).ok_or_else(missing)?;
-        stamp_pending_install(&wanted.key, &wanted.hash, &wanted.catalog_version, None);
+        stamp_pending_install(&wanted.key, &wanted.hash, &wanted.hash2, &wanted.catalog_version, None);
         for (name, hash) in [("hash.vdb", &wanted.hash), ("aux_hash.vdb", &wanted.hash2)] {
             if hash.len() == HASH_LEN {
                 std::fs::write(dir.join(name), hash.to_lowercase())?;
@@ -654,14 +654,8 @@ fn scan(
             super::sfo::read_app_ver(&app_dir.join(sfo_name)),
         );
         let effective_version = resolved_version.as_deref();
-        let already_current = effective_version.is_some_and(|installed| {
-            entries
-                .iter()
-                .all(|entry| version_is_at_least(installed, &entry.catalog_version))
-        });
-        let state = if already_current {
-            InstallState::Installed
-        } else {
+        // Like VitaDB-Downloader the catalog digest decides; versions are only the fallback.
+        let state = {
             let hash_entries: Vec<&Wanted> = entries
                 .iter()
                 .copied()
@@ -773,9 +767,6 @@ fn comparable_parts(installed: &str, catalog: &str) -> Option<(Vec<u64>, Vec<u64
 }
 pub fn version_is_older(installed: &str, catalog: &str) -> bool {
     comparable_parts(installed, catalog).is_some_and(|(a, b)| a < b)
-}
-fn version_is_at_least(installed: &str, catalog: &str) -> bool {
-    comparable_parts(installed, catalog).is_some_and(|(a, b)| a >= b)
 }
 fn locate(entry: &Wanted) -> Option<PathBuf> {
     for root in entry.roots() {
@@ -1035,7 +1026,7 @@ pub(super) fn md5_file(path: &Path) -> Option<String> {
 mod tests {
     use super::{
         HASH_CACHE_DIR, InstallState, compare, count_states, format_ymd, hash_file_path,
-        hash_state, md5_file, read_hash_file, resolve_version, version_is_at_least,
+        hash_state, md5_file, read_hash_file, resolve_version,
         version_is_older,
     };
     use std::collections::HashMap;
@@ -1048,10 +1039,8 @@ mod tests {
         // SFO padded tenths ("01.10" for 1.1) must not outrank the stamp or a 1.2 catalog entry
         assert_eq!(pick("v.1.1", "01.10").as_deref(), Some("v.1.1"));
         assert!(version_is_older("01.10", "v.1.2"));
-        assert!(!version_is_at_least("01.10", "v.1.2"));
         // vita-mksfoex default "01.00" must not override a 0.x stamp or block a 0.x update
         assert_eq!(pick("0.2", "01.00").as_deref(), Some("0.2"));
-        assert!(!version_is_at_least("01.00", "0.3"));
         // different segment counts are never compared
         assert_eq!(pick("0.1.4", "01.05").as_deref(), Some("0.1.4"));
         assert_eq!(resolve_version(None, Some("01.00".into())).as_deref(), Some("01.00"));
