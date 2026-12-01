@@ -17,7 +17,7 @@ pub(crate) fn current_slide() -> usize {
     CURRENT_HOME_SLIDE.load(Ordering::Relaxed)
 }
 
-const BANNER: f32 = 154.0;
+const BANNER: f32 = 124.0;
 const SLIDES: usize = 5;
 const SLIDE_SECS: f64 = 6.0;
 const FADE_SECS: f64 = 0.6;

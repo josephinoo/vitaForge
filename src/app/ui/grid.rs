@@ -385,15 +385,10 @@ pub(crate) fn catalog_grid(
         (available - GRID_COL_SPACING * (columns as f32 - 1.0)) / columns as f32;
     let card_width = max_card_w.max(1.0);
     let natural_card_height = (card_width / COVER_ASPECT).max(1.0) + label_extra;
-    // Two complete rows fit in the viewport everywhere (including Home when scrolled past the lead).
-    let two_row_max = ((free_h - GRID_BOTTOM_PAD - GRID_ROW_SPACING) / 2.0)
+    // Two complete rows fit in the viewport everywhere; on Home, lead_height (160) <= row_height.
+    let card_height = ((free_h - GRID_ROW_SPACING * 2.0) / 2.0)
         .max(label_extra + 1.0)
         .min(natural_card_height);
-    let card_height = if lead.is_some() {
-        two_row_max.min(free_h - lead_height).max(label_extra + 1.0)
-    } else {
-        two_row_max
-    };
     let row_height = card_height + GRID_ROW_SPACING;
     let viewport_h = (row_height * 2.0).min(free_h);
     let gaps = (columns as f32 - 1.0).max(1.0);
@@ -420,13 +415,17 @@ pub(crate) fn catalog_grid(
             let row = cursor / columns;
             let row_top = origin + lead_height + row as f32 * row_height;
 
-            // The first row brings the lead block back into view; others keep top breathing room.
-            let target_top = if row == 0 { origin } else { (row_top - 8.0).max(origin) };
-            let row_rect = egui::Rect::from_x_y_ranges(
-                ui.max_rect().x_range(),
-                target_top..=(row_top + row_height),
-            );
-            ui.scroll_to_rect(row_rect, None);
+            if row == 0 {
+                // Always snap all the way to the top so the Home banner is never clipped.
+                let top_rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), origin..=(origin + 1.0));
+                ui.scroll_to_rect(top_rect, Some(egui::Align::TOP));
+            } else {
+                let row_rect = egui::Rect::from_x_y_ranges(
+                    ui.max_rect().x_range(),
+                    row_top..=(row_top + row_height),
+                );
+                ui.scroll_to_rect(row_rect, None);
+            }
         }
         if let Some(lead) = lead
             && viewport.min.y < lead.height
