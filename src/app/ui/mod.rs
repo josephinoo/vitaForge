@@ -4,6 +4,7 @@ pub mod detail;
 pub mod footer;
 pub mod grid;
 pub mod header;
+pub mod home;
 pub mod loading;
 pub mod roms;
 pub mod settings;
@@ -22,7 +23,7 @@ use crate::install::installed::InstalledIndex;
 
 use self::detail::detail_screen;
 use self::footer::{button_hints, status_note};
-use self::grid::{catalog_grid, featured_card};
+use self::grid::catalog_grid;
 use self::header::catalog_header;
 use self::loading::loading_screen;
 use self::settings::{settings_page, SettingsView};
@@ -72,6 +73,7 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
             data_step,
             uninstall_prompt,
             clash_prompt,
+            prompt_confirm_focused,
             detail_focus,
             verified_tab,
             previous,
@@ -100,6 +102,7 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
                 *data_language,
                 *data_step,
                 *uninstall_prompt,
+                *prompt_confirm_focused,
                 app.report_notice.as_deref(),
                 &previous.apps,
                 app.install
@@ -114,7 +117,7 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
                 app.is_dimmed(),
             );
             if let Some(other) = clash_prompt {
-                detail::clash_modal(ctx, app.lang, other, &mut commands);
+                detail::clash_modal(ctx, app.lang, other, *prompt_confirm_focused, &mut commands);
             }
             commands
         }
@@ -363,6 +366,10 @@ fn catalog_view(
         catalog.tab,
         catalog.shows_sidebar(),
         catalog.focus_pane == crate::app::FocusPane::Sidebar,
+        match catalog.focus_pane {
+            crate::app::FocusPane::HomeLead(lead) => Some(lead),
+            _ => None,
+        },
         catalog.sidebar_cursor,
         &update_all,
         matches!(app.state, crate::app::AppState::Settings { .. }),
@@ -396,6 +403,7 @@ fn catalog_screen(
     tab: StoreTab,
     show_sidebar: bool,
     sidebar_focus: bool,
+    home_focus: Option<crate::app::HomeLeadFocus>,
     sidebar_cursor: usize,
     update_all: &UpdateAllUi,
     settings_open: bool,
@@ -408,6 +416,7 @@ fn catalog_screen(
         UpdateAllUi::Available(count) if tab == StoreTab::Updates => lang.update_all(*count),
         _ => String::new(),
     };
+    let home = tab == StoreTab::Categories && content_type_group == ContentTypeGroup::Home;
     // ○ only does something here when there is a sidebar focus, search or filter to leave.
     let can_go_back = sidebar_focus
         || search_active
@@ -449,23 +458,37 @@ fn catalog_screen(
             (Glyph::Start, lang.btn_settings()),
         ]
     };
+    if !picking && !self_update_prompt && !settings_open && home {
+        hints.retain(|(glyph, _)| !matches!(glyph, Glyph::Triangle | Glyph::Square));
+    }
     if !picking && !self_update_prompt && !settings_open && !can_go_back {
         hints.retain(|(glyph, _)| *glyph != Glyph::Circle);
     }
-    commands.extend(button_hints(
-        ctx,
-        lang,
-        &hints,
-        Some(status_note(installed, icons)),
-    ));
+    // Browsing gets the whole screen; the hint bar only explains the screens that take it over.
+    if picking || self_update_prompt || settings_open {
+        commands.extend(button_hints(ctx, lang, &hints, Some(status_note(installed, icons))));
+    }
     // Settings fills the space above the footer itself; the catalog body would only sit under it.
     if settings_open {
         return commands;
     }
     egui::CentralPanel::default()
-        .frame(egui::Frame::NONE.inner_margin(egui::vec2(SCREEN_MARGIN, 6.0)))
+        // The deeper top margin is the status line's room; the header gives the same height back.
+        .frame(egui::Frame::NONE.inner_margin(egui::Margin { left: SCREEN_MARGIN as i8, right: SCREEN_MARGIN as i8, top: 14, bottom: 6 }))
         .show(ctx, |ui| {
+            #[cfg(not(target_os = "vita"))]
             paint_background(ui.painter(), ui.clip_rect());
+            if home {
+                self::home::home_glow(ui, apps, filtered_indices);
+            } else if tab == StoreTab::Categories
+                && let Some(entry) = filtered_indices.get(selected.unwrap_or(0)).and_then(|&i| apps.get(i))
+            {
+                selection_glow(ui, icons, entry);
+            } else if tab == StoreTab::Roms
+                && let Some(entry) = self::roms::selected_tile(&roms_view_data, search_query)
+            {
+                selection_glow(ui, icons, entry);
+            }
 
             catalog_header(
                 ui,
@@ -477,7 +500,7 @@ fn catalog_screen(
                 update_all,
                 &mut commands,
             );
-            ui.add_space(6.0);
+            ui.add_space(18.0);
 
             ui.horizontal_top(|ui| {
                 if show_sidebar {
@@ -522,15 +545,14 @@ fn catalog_screen(
                         });
                         ui.add_space(4.0);
                     }
-                    if tab == StoreTab::Categories
-                        && content_type_group == ContentTypeGroup::Games
-                    {
+                    if tab == StoreTab::Categories && !home {
                         ui.horizontal(|ui| {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if let Some(picked) =
-                                        genre_dropdown(ui, lang, genre_counts, genre_filter)
+                                    if content_type_group == ContentTypeGroup::Games
+                                        && let Some(picked) =
+                                            genre_dropdown(ui, lang, genre_counts, genre_filter)
                                     {
                                         commands.push(AppCommand::SetGenreFilter(picked));
                                     }
@@ -589,16 +611,19 @@ fn catalog_screen(
                                 SortOrder::Size | SortOrder::Name => lang.category_label(None),
                             }
                         };
-                        if tab == StoreTab::Categories
-                            && content_type_group == ContentTypeGroup::Home
-                            && let Some((&real_index, _)) = filtered_indices.split_first()
-                            && let Some(entry) = apps.get(real_index)
-                        {
-                            if featured_card(ui, icons, entry, banner_label) {
-                                commands.push(AppCommand::SelectApp { index: 0 });
-                            }
-                            ui.add_space(10.0);
-                        }
+                        let lead = home
+                            .then(|| {
+                                self::home::home_lead(
+                                    lang,
+                                    icons,
+                                    installed,
+                                    apps,
+                                    filtered_indices,
+                                    banner_label,
+                                    home_focus,
+                                )
+                            })
+                            .flatten();
                         catalog_grid(
                             ui,
                             icons,
@@ -610,6 +635,7 @@ fn catalog_screen(
                             scroll_reset,
                             &mut commands,
                             content_type_group.grid_columns(),
+                            lead,
                         );
                     }
                 });

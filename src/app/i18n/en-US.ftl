@@ -462,3 +462,5 @@ mark-updated = Mark as updated
 clash-title = Same title ID
 clash-body = "{ $name }" is installed with this title ID. Installing replaces it.
 clash-confirm = Replace
+weekdays-short = Sun Mon Tue Wed Thu Fri Sat
+months-short = Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec

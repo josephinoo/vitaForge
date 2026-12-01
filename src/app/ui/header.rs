@@ -14,6 +14,7 @@ pub(crate) fn catalog_header(
     update_all: &crate::app::ui::UpdateAllUi,
     commands: &mut Vec<AppCommand>,
 ) {
+    status_bar(ui.ctx(), lang);
     let show_search_field = search_active || !search_query.trim().is_empty();
     let auth = crate::data::auth::current();
 
@@ -22,6 +23,11 @@ pub(crate) fn catalog_header(
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
+
+            // One glass pill holds the tabs; its size is only known after they are laid out.
+            let tray = ui.painter().add(egui::Shape::Noop);
+            ui.add_space(4.0);
+            let tabs_left = ui.cursor().left() - 4.0;
 
             for group in ContentTypeGroup::ALL {
                 let active = tab == StoreTab::Categories && content_type_group == group;
@@ -43,6 +49,16 @@ pub(crate) fn catalog_header(
             ) {
                 commands.push(AppCommand::SetStoreTab(StoreTab::Roms));
             }
+
+            let center = ui.max_rect().center().y;
+            let tray_rect = egui::Rect::from_min_max(
+                egui::pos2(tabs_left, center - TAB_PILL_HEIGHT / 2.0 - 4.0),
+                egui::pos2(ui.cursor().left(), center + TAB_PILL_HEIGHT / 2.0 + 4.0),
+            );
+            ui.painter().set(
+                tray,
+                egui::Shape::rect_filled(tray_rect, tray_rect.height() / 2.0, glass(pal().bg_card)),
+            );
 
             // Reached with L/R (or the footer chips): shown while active so L/R never lands on an invisible stop.
             if let crate::app::ui::UpdateAllUi::Running(label) = update_all {
@@ -125,4 +141,40 @@ pub(crate) fn catalog_header(
             });
         },
     );
+}
+
+/// The console's own status line: tiny "Fri, 28 Nov  14:32" and battery in the top right corner.
+fn status_bar(ctx: &egui::Context, lang: Language) {
+    let painter = ctx.layer_painter(egui::LayerId::background());
+    let screen = ctx.screen_rect();
+    let middle = screen.top() + 8.0;
+    let mut right = screen.right() - SCREEN_MARGIN;
+    if let Some(percent) = crate::app::sysinfo::battery_percent() {
+        let color = if crate::app::sysinfo::battery_charging() {
+            pal().success
+        } else if percent <= 15 {
+            pal().danger
+        } else {
+            pal().text
+        };
+        let body = egui::Rect::from_min_size(egui::pos2(right - 18.0, middle - 4.5), egui::vec2(16.0, 9.0));
+        painter.rect_stroke(body, 2.0, egui::Stroke::new(1.0_f32, color), egui::StrokeKind::Inside);
+        let tip = egui::Rect::from_min_size(egui::pos2(body.right() + 0.5, middle - 2.0), egui::vec2(1.5, 4.0));
+        painter.rect_filled(tip, 0.5, color);
+        let full = body.shrink(2.0);
+        let level = egui::vec2((full.width() * f32::from(percent) / 100.0).max(1.0), full.height());
+        painter.rect_filled(egui::Rect::from_min_size(full.min, level), 0.5, color);
+        right = body.left() - 6.0;
+    }
+    let mut stamp = crate::app::sysinfo::clock_hhmm();
+    if let Some((weekday, day, month)) = crate::app::sysinfo::local_date() {
+        let days = lang.tr("weekdays-short");
+        let months = lang.tr("months-short");
+        if let (Some(weekday), Some(month)) =
+            (days.split(' ').nth(weekday), months.split(' ').nth(usize::from(month) - 1))
+        {
+            stamp = format!("{weekday}, {day} {month}  {stamp}");
+        }
+    }
+    painter.text(egui::pos2(right, middle), egui::Align2::RIGHT_CENTER, stamp, font(11.0), pal().text);
 }

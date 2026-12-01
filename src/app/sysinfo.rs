@@ -52,6 +52,27 @@ pub fn clock_hhmm() -> String {
     format!("{:02}:{:02}", mins / 60, mins % 60)
 }
 
+/// 0 = Sunday (Sakamoto's method).
+fn weekday(year: u16, month: u16, day: u16) -> usize {
+    const SHIFT: [u16; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let y = year - u16::from(month < 3);
+    usize::from((y + y / 4 - y / 100 + y / 400 + SHIFT[usize::from(month - 1) % 12] + day) % 7)
+}
+
+/// Local date as (weekday with 0 = Sunday, day of month, month 1..=12); the console only.
+pub fn local_date() -> Option<(usize, u16, u16)> {
+    #[cfg(target_os = "vita")]
+    {
+        let dt = vita_local_datetime()?;
+        if !(1..=12).contains(&dt.month) {
+            return None;
+        }
+        Some((weekday(dt.year, dt.month, dt.day), dt.day, dt.month))
+    }
+    #[cfg(not(target_os = "vita"))]
+    None
+}
+
 struct BatteryCache {
     at: Instant,
     percent: Option<u8>,
@@ -143,6 +164,13 @@ fn storage_uncached(_dev: &str) -> Option<(u64, u64)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn weekdays_match_the_calendar() {
+        assert_eq!(super::weekday(2025, 11, 28), 5);
+        assert_eq!(super::weekday(2026, 12, 1), 2);
+        assert_eq!(super::weekday(2024, 2, 29), 4);
+        assert_eq!(super::weekday(2023, 1, 1), 0);
+    }
     #[test]
     fn log_stamp_is_a_full_date() {
         let stamp = super::log_stamp();

@@ -41,11 +41,19 @@ fn precache_catalog_urls(catalog: &CatalogState) -> Vec<String> {
         .collect()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HomeLeadFocus {
+    Banner,
+    Updates,
+    Library,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum FocusPane {
     #[default]
     Grid,
     Sidebar,
+    HomeLead(HomeLeadFocus),
 }
 
 pub struct CatalogState {
@@ -76,6 +84,7 @@ pub struct CatalogState {
     pub scroll_category_into_view: bool,
     pub focus_pane: FocusPane,
     pub sidebar_cursor: usize,
+    section_selected: [usize; ContentTypeGroup::ALL.len()],
 }
 impl CatalogState {
     fn new(apps: Vec<AppEntry>) -> Self {
@@ -107,12 +116,14 @@ impl CatalogState {
             scroll_category_into_view: false,
             focus_pane: FocusPane::Grid,
             sidebar_cursor: 0,
+            section_selected: [0; ContentTypeGroup::ALL.len()],
         };
         if state.content_type_group == ContentTypeGroup::Home {
             state.sort_order = SortOrder::Recent;
             state.sort_direction = SortDirection::Desc;
         }
         state.resort();
+        state.selection_active = !state.filtered_indices.is_empty();
         state.sync_sidebar_cursor();
         state
     }
@@ -144,6 +155,7 @@ impl CatalogState {
             scroll_category_into_view: false,
             focus_pane: FocusPane::Grid,
             sidebar_cursor: 0,
+            section_selected: [0; ContentTypeGroup::ALL.len()],
         }
     }
     /// Adds a page of themes without touching the rest of the catalog. Returns the ones actually new.
@@ -157,8 +169,8 @@ impl CatalogState {
         self.apps.extend(fresh.iter().cloned());
         self.sorted_indices = self.sort_order_indices();
         self.recompute_dropdown_counts();
-        // Only the browsing tab shows this list; Library and Updates keep their own installed-only filter.
-        if self.tab == StoreTab::Categories {
+        // Only the Themes view displays themes; other groups (including Home) exclude them.
+        if self.tab == StoreTab::Categories && self.content_type_group == ContentTypeGroup::Themes {
             self.refresh_filter_preserving_selection();
         }
         fresh
@@ -328,6 +340,7 @@ impl CatalogState {
         self.refresh_filter();
     }
     fn refresh_filter_preserving_selection(&mut self) {
+        let old_selected = self.selected;
         let selected_id = self
             .selection_active
             .then(|| self.filtered_indices.get(self.selected).copied())
@@ -340,7 +353,9 @@ impl CatalogState {
                 self.selected = pos;
                 self.selection_active = true;
                 self.scroll_reset = false;
-                self.scroll_to_selected = true;
+                if pos != old_selected && self.focus_pane == FocusPane::Grid {
+                    self.scroll_to_selected = true;
+                }
             }
         }
     }
@@ -453,7 +468,11 @@ impl CatalogState {
     }
 
     pub fn shows_sidebar(&self) -> bool {
-        self.tab == StoreTab::Categories
+        self.tab == StoreTab::Categories && !self.is_home()
+    }
+
+    pub fn is_home(&self) -> bool {
+        self.tab == StoreTab::Categories && self.content_type_group == ContentTypeGroup::Home
     }
 
     pub fn sync_sidebar_cursor(&mut self) {
@@ -558,6 +577,9 @@ impl CatalogState {
     }
 
     fn set_content_type_group(&mut self, group: ContentTypeGroup) {
+        if let Some(old_idx) = ContentTypeGroup::ALL.iter().position(|&g| g == self.content_type_group) {
+            self.section_selected[old_idx] = self.selected;
+        }
         self.content_type_group = group;
         if let Some(cat) = self.category_filter
             && !group.contains(cat)
@@ -565,14 +587,29 @@ impl CatalogState {
             self.category_filter = None;
         }
         if group == ContentTypeGroup::Home {
+            // Home is always everything, newest first: no filter picked elsewhere follows you here.
+            self.category_filter = None;
+            self.genre_filter = None;
+            self.favorites_filter = false;
             self.sort_order = SortOrder::Recent;
             self.sort_direction = SortDirection::Desc;
             self.resort();
         } else {
             self.recompute_group_counts();
         }
-        self.scroll_reset = true;
         self.refresh_filter();
+        if !self.filtered_indices.is_empty() {
+            let saved = ContentTypeGroup::ALL
+                .iter()
+                .position(|&g| g == group)
+                .map_or(0, |i| self.section_selected[i]);
+            self.selected = saved.min(self.filtered_indices.len() - 1);
+            self.selection_active = true;
+            self.scroll_reset = self.selected == 0;
+            self.scroll_to_selected = self.selected > 0;
+        } else {
+            self.scroll_reset = true;
+        }
         self.sync_sidebar_cursor();
         self.focus_pane = FocusPane::Grid;
     }
@@ -744,6 +781,8 @@ pub enum AppState {
         uninstall_prompt: bool,
         /// Name of the installed app this install would overwrite.
         clash_prompt: Option<String>,
+        /// Focus inside destructive confirmation modals: `false` = Cancel (safe default), `true` = Confirm.
+        prompt_confirm_focused: bool,
         detail_focus: DetailFocus,
         verified_tab: bool,
     },
@@ -2424,6 +2463,12 @@ impl App {
                         }
                         return Ok(());
                     }
+                    if matches!(catalog.focus_pane, FocusPane::HomeLead(_)) {
+                        catalog.focus_pane = FocusPane::Grid;
+                        catalog.selection_active = !catalog.filtered_indices.is_empty();
+                        self.audio.play(crate::audio::Sfx::Navigate);
+                        return Ok(());
+                    }
                     if catalog.focus_pane == FocusPane::Sidebar {
                         if catalog.leave_sidebar() {
                             self.audio.play(crate::audio::Sfx::Navigate);
@@ -2448,6 +2493,13 @@ impl App {
                     }
                     if catalog.tab == StoreTab::Categories {
                         return Ok(());
+                    }
+                    // Library and Updates are reached from Home, so ○ leads back there.
+                    if matches!(catalog.tab, StoreTab::Library | StoreTab::Updates)
+                        && catalog.search_query.is_empty()
+                        && !catalog.search_requested
+                    {
+                        return self.handle_command(AppCommand::SetContentTypeGroup(ContentTypeGroup::Home));
                     }
                 }
                 self.back_to_catalog();
@@ -2537,6 +2589,14 @@ impl App {
             AppCommand::FlipSortDirection if matches!(&self.state, AppState::Catalog(c) if c.tab == StoreTab::Roms) => {
                 self.open_filter_picker(PickerTarget::RomRegion);
             }
+            // Home has no filters or sorting: Square opens Search so it's reachable without touch.
+            AppCommand::FlipSortDirection
+                if matches!(&self.state, AppState::Catalog(c) if c.is_home()) =>
+            {
+                return self.handle_command(AppCommand::RequestSearch);
+            }
+            AppCommand::CycleCategoryFilter
+                if matches!(&self.state, AppState::Catalog(c) if c.is_home()) => {}
             AppCommand::CycleCategoryFilter => {
                 if matches!(self.state, AppState::Detail { .. }) {
                     return self.handle_command(AppCommand::SecondaryAction);
@@ -2647,11 +2707,12 @@ impl App {
             AppCommand::UninstallCurrent => {
                 let busy = self.install_busy() || self.uninstall_rx.is_some();
                 let installed = &self.installed;
-                if let AppState::Detail { app, uninstall_prompt, lightbox: None, .. } = &mut self.state
+                if let AppState::Detail { app, uninstall_prompt, prompt_confirm_focused, lightbox: None, .. } = &mut self.state
                     && !busy
                     && detail_actions::tertiary(app, installed.state(app)).is_some()
                 {
                     *uninstall_prompt = true;
+                    *prompt_confirm_focused = false;
                     self.audio.play(crate::audio::Sfx::ShowModal);
                 }
             }
@@ -2812,6 +2873,21 @@ impl App {
                     self.audio.play(crate::audio::Sfx::Activation);
                 }
             }
+            AppCommand::Input(direction @ (InputCommand::MoveLeft | InputCommand::MoveRight))
+                if matches!(
+                    &self.state,
+                    AppState::Detail { uninstall_prompt: true, .. }
+                        | AppState::Detail { clash_prompt: Some(_), .. }
+                ) =>
+            {
+                if let AppState::Detail { prompt_confirm_focused, .. } = &mut self.state {
+                    let next = direction == InputCommand::MoveLeft;
+                    if *prompt_confirm_focused != next {
+                        *prompt_confirm_focused = next;
+                        self.audio.play(crate::audio::Sfx::Navigate);
+                    }
+                }
+            }
             AppCommand::Input(direction @ (InputCommand::MoveUp | InputCommand::MoveDown))
                 if matches!(
                     &self.state,
@@ -2880,11 +2956,19 @@ impl App {
                         DataStep::Method => AppCommand::InstallAppOnly,
                     });
                 }
-                if matches!(self.state, AppState::Detail { uninstall_prompt: true, .. }) {
-                    return self.handle_command(AppCommand::ConfirmUninstall);
+                if let AppState::Detail { uninstall_prompt: true, prompt_confirm_focused, .. } = &self.state {
+                    return self.handle_command(if *prompt_confirm_focused {
+                        AppCommand::ConfirmUninstall
+                    } else {
+                        AppCommand::CancelUninstall
+                    });
                 }
-                if matches!(self.state, AppState::Detail { clash_prompt: Some(_), .. }) {
-                    return self.handle_command(AppCommand::ConfirmClash);
+                if let AppState::Detail { clash_prompt: Some(_), prompt_confirm_focused, .. } = &self.state {
+                    return self.handle_command(if *prompt_confirm_focused {
+                        AppCommand::ConfirmClash
+                    } else {
+                        AppCommand::CancelClash
+                    });
                 }
                 if let AppState::Detail { lightbox: None, app, detail_focus, previous, comments, verified_tab, .. } = &self.state {
                     match *detail_focus {
@@ -2940,6 +3024,22 @@ impl App {
                             };
                         }
                     }
+                }
+                if let AppState::Catalog(catalog) = &self.state
+                    && let FocusPane::HomeLead(lead) = catalog.focus_pane
+                {
+                    return match lead {
+                        HomeLeadFocus::Banner => {
+                            if !catalog.filtered_indices.is_empty() {
+                                let idx = crate::app::ui::home::current_slide()
+                                    .min(catalog.filtered_indices.len() - 1);
+                                self.open_app(idx);
+                            }
+                            Ok(())
+                        }
+                        HomeLeadFocus::Updates => self.handle_command(AppCommand::SetStoreTab(StoreTab::Updates)),
+                        HomeLeadFocus::Library => self.handle_command(AppCommand::SetStoreTab(StoreTab::Library)),
+                    };
                 }
                 if let AppState::Catalog(catalog) = &mut self.state {
                     if catalog.focus_pane == FocusPane::Sidebar {
@@ -3008,32 +3108,25 @@ impl App {
                 let AppState::Catalog(catalog) = &self.state else { return Ok(()) };
                 let groups = ContentTypeGroup::ALL;
                 let roms_slot = groups.len();
-                let library_slot = groups.len() + 1;
-                let updates_slot = groups.len() + 2;
+                // Library and Updates are outside the ring: from them L/R walks on from Home.
                 let current = match catalog.tab {
                     StoreTab::Categories => groups.iter().position(|&g| g == catalog.content_type_group).unwrap_or(0),
                     StoreTab::Roms => roms_slot,
-                    StoreTab::Library => library_slot,
-                    StoreTab::Updates => updates_slot,
+                    StoreTab::Library | StoreTab::Updates => 0,
                 };
-                let next = ring_step(current, groups.len() + 3, step == InputCommand::CategoryNext);
-                let command = if let Some(&group) = groups.get(next) {
-                    AppCommand::SetContentTypeGroup(group)
-                } else if next == roms_slot {
-                    AppCommand::SetStoreTab(StoreTab::Roms)
-                } else if next == library_slot {
-                    AppCommand::SetStoreTab(StoreTab::Library)
-                } else {
-                    AppCommand::SetStoreTab(StoreTab::Updates)
+                let next = ring_step(current, groups.len() + 1, step == InputCommand::CategoryNext);
+                let command = match groups.get(next) {
+                    Some(&group) => AppCommand::SetContentTypeGroup(group),
+                    None => AppCommand::SetStoreTab(StoreTab::Roms),
                 };
                 self.handle_command(command)?;
-                // Moving by buttons must leave something highlighted.
+                // Moving by buttons must leave something highlighted, preserving per-section memory.
                 if let AppState::Catalog(catalog) = &mut self.state {
                     if catalog.filtered_indices.is_empty() {
                         catalog.enter_sidebar();
                     } else {
                         catalog.selection_active = true;
-                        catalog.selected = 0;
+                        catalog.selected = catalog.selected.min(catalog.filtered_indices.len() - 1);
                     }
                 }
             }
@@ -3108,6 +3201,37 @@ impl App {
                         return Ok(());
                     }
                     AppState::Catalog(catalog) => {
+                        if let FocusPane::HomeLead(lead) = catalog.focus_pane {
+                            let has_updates = self.installed.counts().1 > 0;
+                            let next = match (lead, direction) {
+                                (HomeLeadFocus::Banner, InputCommand::MoveRight) => Some(FocusPane::HomeLead(
+                                    if has_updates { HomeLeadFocus::Updates } else { HomeLeadFocus::Library },
+                                )),
+                                (HomeLeadFocus::Updates, InputCommand::MoveLeft)
+                                | (HomeLeadFocus::Library, InputCommand::MoveLeft) => {
+                                    Some(FocusPane::HomeLead(HomeLeadFocus::Banner))
+                                }
+                                (HomeLeadFocus::Updates, InputCommand::MoveDown) => {
+                                    Some(FocusPane::HomeLead(HomeLeadFocus::Library))
+                                }
+                                (HomeLeadFocus::Library, InputCommand::MoveUp) if has_updates => {
+                                    Some(FocusPane::HomeLead(HomeLeadFocus::Updates))
+                                }
+                                (HomeLeadFocus::Banner | HomeLeadFocus::Library, InputCommand::MoveDown)
+                                    if !catalog.filtered_indices.is_empty() =>
+                                {
+                                    catalog.selection_active = true;
+                                    catalog.scroll_to_selected = true;
+                                    Some(FocusPane::Grid)
+                                }
+                                _ => None,
+                            };
+                            if let Some(pane) = next {
+                                catalog.focus_pane = pane;
+                                self.audio.play(crate::audio::Sfx::Navigate);
+                            }
+                            return Ok(());
+                        }
                         if catalog.focus_pane == FocusPane::Sidebar
                             && catalog.shows_sidebar()
                         {
@@ -3135,6 +3259,22 @@ impl App {
 
                         let grid_columns = catalog.content_type_group.grid_columns();
                         let columns = grid_columns as isize;
+                        if catalog.is_home()
+                            && matches!(direction, InputCommand::MoveUp)
+                            && !catalog.filtered_indices.is_empty()
+                            && (!catalog.selection_active || catalog.selected < grid_columns)
+                        {
+                            let col = catalog.selected % grid_columns;
+                            let lead = if col + 1 == grid_columns {
+                                HomeLeadFocus::Library
+                            } else {
+                                HomeLeadFocus::Banner
+                            };
+                            catalog.focus_pane = FocusPane::HomeLead(lead);
+                            catalog.scroll_reset = true;
+                            self.audio.play(crate::audio::Sfx::Navigate);
+                            return Ok(());
+                        }
                         let at_left_edge = !catalog.selection_active
                             || catalog.selected % grid_columns == 0;
                         if (catalog.filtered_indices.is_empty()
@@ -3433,11 +3573,12 @@ impl App {
                 }
             }
             AppCommand::InstallCurrent => {
-                if let AppState::Detail { app, previous, data_prompt: false, clash_prompt, .. } = &mut self.state
+                if let AppState::Detail { app, previous, data_prompt: false, clash_prompt, prompt_confirm_focused, .. } = &mut self.state
                     && !self.install.as_ref().is_some_and(|job| !job.progress.is_finished())
                     && let Some(other) = self.installed.title_clash(app, &previous.apps)
                 {
                     *clash_prompt = Some(other);
+                    *prompt_confirm_focused = false;
                     self.audio.play(crate::audio::Sfx::ShowModal);
                     return Ok(());
                 }
@@ -3957,6 +4098,7 @@ impl App {
             data_step: DataStep::Choice,
             uninstall_prompt: false,
             clash_prompt: None,
+            prompt_confirm_focused: false,
             lightbox: None,
             detail_focus: DetailFocus::Primary,
             verified_tab: false,
@@ -4014,6 +4156,7 @@ impl App {
             data_step: DataStep::Choice,
             uninstall_prompt: false,
             clash_prompt: None,
+            prompt_confirm_focused: false,
             lightbox: None,
             detail_focus: DetailFocus::Primary,
             verified_tab: false,
@@ -4434,4 +4577,21 @@ fn close_settings_sub(nav: &mut ui::settings::SettingsNav) {
     }
     nav.sub = None;
     nav.moving = false;
+}
+
+#[cfg(test)]
+mod home_tests {
+    use super::*;
+
+    #[test]
+    fn home_drops_filters_picked_elsewhere() {
+        let mut state = CatalogState::empty();
+        state.category_filter = Some(data::Category::Utility);
+        state.genre_filter = Some("Racing".to_owned());
+        state.favorites_filter = true;
+        state.sort_order = SortOrder::Name;
+        state.set_content_type_group(ContentTypeGroup::Home);
+        assert_eq!((state.category_filter, state.genre_filter, state.favorites_filter), (None, None, false));
+        assert_eq!(state.sort_order, SortOrder::Recent);
+    }
 }

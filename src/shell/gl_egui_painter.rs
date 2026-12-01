@@ -78,6 +78,7 @@ pub struct GlEguiPainter {
     screen_w: u32,
     screen_h: u32,
     initialized: bool,
+    fx: Option<super::gl_fx::GlFx>,
 }
 
 struct GlEguiTexture {
@@ -133,6 +134,7 @@ impl GlEguiPainter {
             screen_w: 0,
             screen_h: 0,
             initialized: false,
+            fx: None,
         }
     }
 
@@ -183,6 +185,7 @@ impl GlEguiPainter {
                 white.as_ptr() as *const _,
             );
         }
+        self.fx = super::gl_fx::GlFx::try_init(screen_w, screen_h);
         self.initialized = true;
         Ok(())
     }
@@ -220,6 +223,26 @@ impl GlEguiPainter {
             glClearColor(0.0, 0.0, 0.0, 1.0);
             glClear(GL_COLOR_BUFFER_BIT);
         }
+    }
+
+    /// Draws the GPU animated dithered background when Cg shaders are available, falling back to `clear()`.
+    pub fn draw_background(&self, time_secs: f32, base_rgb: [f32; 3], accent_rgb: [f32; 3]) {
+        if !self.initialized {
+            return;
+        }
+        if let Some(fx) = &self.fx {
+            fx.draw_background(self.screen_w, self.screen_h, time_secs, base_rgb, accent_rgb);
+        } else {
+            unsafe {
+                glClearColor(base_rgb[0], base_rgb[1], base_rgb[2], 1.0);
+                glClear(GL_COLOR_BUFFER_BIT);
+            }
+        }
+    }
+
+    /// Runs a 2-pass quarter-resolution Kawase blur on `src_tex` for modal/header glassmorphism.
+    pub fn blur_texture(&self, src_tex: GLuint) -> Option<GLuint> {
+        self.fx.as_ref().map(|fx| fx.blur_texture(src_tex, self.screen_w, self.screen_h))
     }
 
     pub fn paint(
