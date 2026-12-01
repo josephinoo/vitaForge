@@ -25,6 +25,24 @@ pub struct RomsView<'a> {
     pub sidebar_cursor: usize,
 }
 
+/// Positions of the entries that pass the search and both filters.
+fn visible(view: &RomsView<'_>, search_query: &str) -> Vec<usize> {
+    let needle = search_query.trim().to_lowercase();
+    view.entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.matches(&needle, view.genre_filter, view.region_filter))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// The tile under the cursor, for the page's color wash.
+pub(crate) fn selected_tile<'a>(view: &RomsView<'a>, search_query: &str) -> Option<&'a crate::data::AppEntry> {
+    let filtered = visible(view, search_query);
+    let index = *filtered.get(view.selected.min(filtered.len().checked_sub(1)?))?;
+    view.tiles.get(index)
+}
+
 pub(crate) fn roms_view(
     ui: &mut egui::Ui,
     lang: Language,
@@ -123,14 +141,7 @@ pub(crate) fn roms_view(
                     return;
                 }
 
-                let needle = search_query.trim().to_lowercase();
-                let filtered: Vec<usize> = view
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| e.matches(&needle, view.genre_filter, view.region_filter))
-                    .map(|(i, _)| i)
-                    .collect();
+                let filtered = visible(&view, search_query);
 
                 if filtered.is_empty() {
                     ui.add_space(18.0);

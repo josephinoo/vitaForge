@@ -2457,6 +2457,13 @@ impl App {
                     if catalog.tab == StoreTab::Categories {
                         return Ok(());
                     }
+                    // Library and Updates are reached from Home, so ○ leads back there.
+                    if matches!(catalog.tab, StoreTab::Library | StoreTab::Updates)
+                        && catalog.search_query.is_empty()
+                        && !catalog.search_requested
+                    {
+                        return self.handle_command(AppCommand::SetContentTypeGroup(ContentTypeGroup::Home));
+                    }
                 }
                 self.back_to_catalog();
             }
@@ -3019,23 +3026,16 @@ impl App {
                 let AppState::Catalog(catalog) = &self.state else { return Ok(()) };
                 let groups = ContentTypeGroup::ALL;
                 let roms_slot = groups.len();
-                let library_slot = groups.len() + 1;
-                let updates_slot = groups.len() + 2;
+                // Library and Updates are outside the ring: from them L/R walks on from Home.
                 let current = match catalog.tab {
                     StoreTab::Categories => groups.iter().position(|&g| g == catalog.content_type_group).unwrap_or(0),
                     StoreTab::Roms => roms_slot,
-                    StoreTab::Library => library_slot,
-                    StoreTab::Updates => updates_slot,
+                    StoreTab::Library | StoreTab::Updates => 0,
                 };
-                let next = ring_step(current, groups.len() + 3, step == InputCommand::CategoryNext);
-                let command = if let Some(&group) = groups.get(next) {
-                    AppCommand::SetContentTypeGroup(group)
-                } else if next == roms_slot {
-                    AppCommand::SetStoreTab(StoreTab::Roms)
-                } else if next == library_slot {
-                    AppCommand::SetStoreTab(StoreTab::Library)
-                } else {
-                    AppCommand::SetStoreTab(StoreTab::Updates)
+                let next = ring_step(current, groups.len() + 1, step == InputCommand::CategoryNext);
+                let command = match groups.get(next) {
+                    Some(&group) => AppCommand::SetContentTypeGroup(group),
+                    None => AppCommand::SetStoreTab(StoreTab::Roms),
                 };
                 self.handle_command(command)?;
                 // Moving by buttons must leave something highlighted.

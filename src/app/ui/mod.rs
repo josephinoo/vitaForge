@@ -476,6 +476,10 @@ fn catalog_screen(
                 && let Some(entry) = filtered_indices.get(selected.unwrap_or(0)).and_then(|&i| apps.get(i))
             {
                 selection_glow(ui, icons, entry);
+            } else if tab == StoreTab::Roms
+                && let Some(entry) = self::roms::selected_tile(&roms_view_data, search_query)
+            {
+                selection_glow(ui, icons, entry);
             }
 
             catalog_header(
