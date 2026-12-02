@@ -46,6 +46,7 @@ pub enum HomeLeadFocus {
     Banner,
     Updates,
     Library,
+    Downloads,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -878,6 +879,7 @@ pub struct App {
     pub report_notice: Option<String>,
     /// Focused item while the report picker is open: a category, then Cancel, then Submit.
     pub report_modal: Option<usize>,
+    pub downloads_modal: bool,
     pub filter_picker: Option<FilterPicker>,
     /// The checked category.
     pub report_choice: usize,
@@ -1169,6 +1171,7 @@ impl App {
             uninstall_rx: None,
             report_notice: None,
             report_modal: None,
+            downloads_modal: false,
             filter_picker: None,
             report_choice: 0,
             report_entry: false,
@@ -1683,6 +1686,9 @@ impl App {
                     Ok(())
                 }
                 SubPage::Config => Ok(()),
+                SubPage::Downloads => {
+                    return Ok(());
+                }
                 SubPage::Backups => {
                     self.tai_restore(index);
                     Ok(())
@@ -1741,6 +1747,29 @@ impl App {
                     let notice = self.lang.tr("tai-migrated");
                     self.tai_finish(result, notice);
                 }
+                return Ok(());
+            }
+            Some(Row::BgDownloadMode) => {
+                let next = crate::data::settings::load().bg_download_mode.cycle();
+                crate::data::settings::set_bg_download_mode(next);
+                return Ok(());
+            }
+            Some(Row::BgDownloadPlugin) => {
+                use crate::install::bg_plugin::{self, PluginStatus};
+                let result = match bg_plugin::status() {
+                    PluginStatus::Active | PluginStatus::NeedsReboot => bg_plugin::uninstall(),
+                    PluginStatus::NotInstalled | PluginStatus::UpdateAvailable => bg_plugin::install_or_update(),
+                };
+                let notice = match &result {
+                    Ok(()) => "Background plugin updated — reboot to apply".to_owned(),
+                    Err(err) => format!("{err:#}"),
+                };
+                self.tai_finish(result, notice);
+                return Ok(());
+            }
+            Some(Row::BgDownloadsManager) => {
+                nav.sub = Some(SubPage::Downloads);
+                nav.sub_index = 0;
                 return Ok(());
             }
             Some(Row::Reboot) => {
@@ -2381,6 +2410,24 @@ impl App {
         }
         if self.verify_modal.is_some() {
             self.handle_verify_modal(command);
+            return Ok(());
+        }
+        if self.downloads_modal {
+            match command {
+                AppCommand::CloseDownloads
+                | AppCommand::Input(InputCommand::Back) => {
+                    self.downloads_modal = false;
+                    self.audio.play(crate::audio::Sfx::HideModal);
+                }
+                AppCommand::Input(
+                    InputCommand::MoveUp
+                    | InputCommand::MoveDown
+                    | InputCommand::MoveLeft
+                    | InputCommand::MoveRight
+                    | InputCommand::Confirm,
+                ) => {}
+                _ => {}
+            }
             return Ok(());
         }
         if let Some(selected) = self.report_modal {
@@ -3039,6 +3086,7 @@ impl App {
                         }
                         HomeLeadFocus::Updates => self.handle_command(AppCommand::SetStoreTab(StoreTab::Updates)),
                         HomeLeadFocus::Library => self.handle_command(AppCommand::SetStoreTab(StoreTab::Library)),
+                        HomeLeadFocus::Downloads => self.handle_command(AppCommand::OpenDownloads),
                     };
                 }
                 if let AppState::Catalog(catalog) = &mut self.state {
@@ -3208,7 +3256,8 @@ impl App {
                                     if has_updates { HomeLeadFocus::Updates } else { HomeLeadFocus::Library },
                                 )),
                                 (HomeLeadFocus::Updates, InputCommand::MoveLeft)
-                                | (HomeLeadFocus::Library, InputCommand::MoveLeft) => {
+                                | (HomeLeadFocus::Library, InputCommand::MoveLeft)
+                                | (HomeLeadFocus::Downloads, InputCommand::MoveLeft) => {
                                     Some(FocusPane::HomeLead(HomeLeadFocus::Banner))
                                 }
                                 (HomeLeadFocus::Updates, InputCommand::MoveDown) => {
@@ -3217,7 +3266,13 @@ impl App {
                                 (HomeLeadFocus::Library, InputCommand::MoveUp) if has_updates => {
                                     Some(FocusPane::HomeLead(HomeLeadFocus::Updates))
                                 }
-                                (HomeLeadFocus::Banner | HomeLeadFocus::Library, InputCommand::MoveDown)
+                                (HomeLeadFocus::Library, InputCommand::MoveDown) => {
+                                    Some(FocusPane::HomeLead(HomeLeadFocus::Downloads))
+                                }
+                                (HomeLeadFocus::Downloads, InputCommand::MoveUp) => {
+                                    Some(FocusPane::HomeLead(HomeLeadFocus::Library))
+                                }
+                                (HomeLeadFocus::Banner | HomeLeadFocus::Downloads, InputCommand::MoveDown)
                                     if !catalog.filtered_indices.is_empty() =>
                                 {
                                     catalog.selection_active = true;
@@ -3266,7 +3321,7 @@ impl App {
                         {
                             let col = catalog.selected % grid_columns;
                             let lead = if col + 1 == grid_columns {
-                                HomeLeadFocus::Library
+                                HomeLeadFocus::Downloads
                             } else {
                                 HomeLeadFocus::Banner
                             };
@@ -3646,6 +3701,17 @@ impl App {
                 {
                     job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
+            }
+            AppCommand::OpenDownloads => {
+                if self.navigation_locked() {
+                    return Ok(());
+                }
+                self.downloads_modal = true;
+                self.audio.play(crate::audio::Sfx::MenuFlyIn);
+            }
+            AppCommand::CloseDownloads => {
+                self.downloads_modal = false;
+                self.audio.play(crate::audio::Sfx::HideModal);
             }
             AppCommand::OpenSettings => {
                 if self.navigation_locked() {

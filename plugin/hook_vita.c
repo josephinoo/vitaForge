@@ -2,6 +2,7 @@
  * moves the finished file to the job's dest and reports success.
  * Offsets per SceShell module NID are the ones PSVitaHub ships (3.60-3.73). */
 #include "bgproxy.h"
+#include "notify_vita.h"
 #include "plat.h"
 #include "proxy_vita.h"
 #include <psp2/kernel/modulemgr.h>
@@ -14,14 +15,17 @@ static char qdir_[128];
 
 static int export_file(uint32_t *data)
 {
-	int res = TAI_CONTINUE(int, ref, data);
-	if (res >= 0 || !data || !data[0]) return res;
-	uint32_t id = *(uint32_t *)data[0];
-	char dir[] = "ux0:bgdl/t/00000000";
-	for (int i = 0; i < 8; i++) dir[sizeof(dir) - 2 - i] = "0123456789abcdef"[(id >> (4 * i)) & 15];
-	int ours = bg_claim(qdir_, dir);
-	plat_log(ours ? "export claimed" : "export passthrough", res);
-	return ours ? 0 : res;
+	if (data && data[0]) {
+		uint32_t id = *(uint32_t *)data[0];
+		char dir[] = "ux0:bgdl/t/00000000";
+		for (int i = 0; i < 8; i++) dir[sizeof(dir) - 2 - i] = "0123456789abcdef"[(id >> (4 * i)) & 15];
+		if (bg_claim(qdir_, dir)) {
+			notify_mark_claimed();
+			plat_log("export claimed", id);
+			return 0;
+		}
+	}
+	return TAI_CONTINUE(int, ref, data);
 }
 
 static uint32_t offset_for(uint32_t nid)

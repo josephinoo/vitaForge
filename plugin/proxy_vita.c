@@ -9,15 +9,14 @@
 #include <psp2/net/net.h>
 #include <string.h>
 
-/* shortcut: 2 connections at once (one transfer + one probe), more get refused and retried by the shell */
-#define SLOTS 2
+/* 4 connections at once (concurrent Data + VPK transfers and probes) */
+#define SLOTS 4
 typedef struct {
-	volatile int busy;
 	int sock;
-	char req[2048], job[4096], url[1024], dest[512], head[512];
+	char req[2048], job[4096], url[2048], dest[512], head[512];
 	unsigned char io[32 * 1024];
 } slot_t;
-static slot_t slots[SLOTS];
+static volatile int active_slots;
 static char qdir_[128];
 
 static int send_all(int s, const void *p, int n)
@@ -74,7 +73,8 @@ static int client_thread(SceSize args, void *argp)
 	slot_t *s = *(slot_t **)argp;
 	serve(s);
 	sceNetSocketClose(s->sock);
-	s->busy = 0;
+	plat_free(s);
+	active_slots--;
 	return sceKernelExitDeleteThread(0);
 }
 
@@ -94,13 +94,20 @@ static int listen_thread(SceSize args, void *argp)
 	for (;;) {
 		int c = sceNetAccept(ls, NULL, NULL);
 		if (c < 0) { sceKernelDelayThread(1000 * 1000); continue; }
-		slot_t *s = NULL;
-		for (int i = 0; i < SLOTS; i++) if (!slots[i].busy) { s = &slots[i]; break; }
-		SceUID t = s ? sceKernelCreateThread("vitaforge_prx_c", client_thread, 0x10000100, 0x8000, 0, 0, NULL) : -1;
-		if (t < 0) { sceNetSocketClose(c); continue; }
-		s->busy = 1;
+		if (active_slots >= SLOTS) { sceNetSocketClose(c); continue; }
+		slot_t *s = (slot_t *)plat_alloc(sizeof(slot_t));
+		if (!s) { sceNetSocketClose(c); continue; }
+		memset(s, 0, sizeof(*s));
+		SceUID t = sceKernelCreateThread("vitaforge_prx_c", client_thread, 0x10000100, 0x8000, 0, 0, NULL);
+		if (t < 0) { plat_free(s); sceNetSocketClose(c); continue; }
+		active_slots++;
 		s->sock = c;
-		if (sceKernelStartThread(t, sizeof(s), &s) < 0) { sceKernelDeleteThread(t); sceNetSocketClose(c); s->busy = 0; }
+		if (sceKernelStartThread(t, sizeof(s), &s) < 0) {
+			sceKernelDeleteThread(t);
+			plat_free(s);
+			sceNetSocketClose(c);
+			active_slots--;
+		}
 	}
 }
 

@@ -1003,7 +1003,16 @@ pub(crate) fn install_progress_modal_opt(
                             if let Some(fraction) = job.fraction() {
                                 ui.add(egui::ProgressBar::new(fraction).desired_width(360.0).fill(pal().accent));
                             } else {
-                                ui.add(egui::Spinner::new().size(20.0).color(pal().accent));
+                                let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(360.0, 8.0), egui::Sense::hover());
+                                ui.painter().rect_filled(bar_rect, 4.0, pal().separator);
+                                let t = ui.input(|i| i.time) as f32;
+                                let phase = (t * 0.85).fract();
+                                let ease = phase * phase * (3.0 - 2.0 * phase);
+                                let pill_w = bar_rect.width() * 0.32;
+                                let x0 = bar_rect.left() + (bar_rect.width() - pill_w) * ease;
+                                let pill = egui::Rect::from_min_size(egui::pos2(x0, bar_rect.top()), egui::vec2(pill_w, bar_rect.height()));
+                                ui.painter().rect_filled(pill, 4.0, pal().accent);
+                                ui.ctx().request_repaint();
                             }
                             ui.add_space(8.0);
                         }

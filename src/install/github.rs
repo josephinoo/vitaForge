@@ -14,9 +14,12 @@ struct Release {
 struct Asset {
     name: String,
     browser_download_url: String,
+    #[serde(default)]
+    size: u64,
 }
 pub struct LatestRelease {
     pub vpk_url: String,
+    pub vpk_size: u64,
     pub tag: String,
 }
 fn parse_owner_repo(url: &str) -> Option<(String, String)> {
@@ -55,6 +58,7 @@ pub async fn latest_release(repo_url: &str) -> Option<LatestRelease> {
     let api = format!("{}/repos/{owner}/{repo}/releases/latest", github_api_url());
     let response = crate::net::client()
         .get(&api)
+        .timeout(std::time::Duration::from_secs(4))
         .header("User-Agent", crate::net::USER_AGENT)
         .send()
         .await
@@ -79,6 +83,7 @@ pub async fn latest_release(repo_url: &str) -> Option<LatestRelease> {
         .find(|asset| asset.name.to_lowercase().ends_with(".vpk"))?;
     Some(LatestRelease {
         vpk_url: asset.browser_download_url,
+        vpk_size: asset.size,
         tag: release.tag_name,
     })
 }

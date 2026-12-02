@@ -185,7 +185,9 @@ impl GlEguiPainter {
                 white.as_ptr() as *const _,
             );
         }
-        self.fx = super::gl_fx::GlFx::try_init(screen_w, screen_h);
+        // shortcut: runtime Cg compilation via libshacccg/vitashark aborts with C2-12828-1 on real Vita
+        // under our 192 MiB newlib heap; upgrade to precompiled GXP binaries (like VERTEX_SHADER/FRAGMENT_SHADER).
+        self.fx = None;
         self.initialized = true;
         Ok(())
     }

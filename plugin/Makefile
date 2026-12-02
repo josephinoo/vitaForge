@@ -8,7 +8,7 @@ test:
 	@mkdir -p $(B)
 	$(CC) $(CFLAGS) -o $(B)/unit test/unit.c jobs.c md5.c zipx.c plat_posix.c $(LDLIBS)
 	$(CC) $(CFLAGS) -o $(B)/zipx_cli test/zipx_cli.c zipx.c plat_posix.c $(LDLIBS)
-	$(CC) $(CFLAGS) -o $(B)/worker_cli test/worker_cli.c worker.c jobs.c md5.c zipx.c dl_host.c plat_posix.c $(LDLIBS)
+	$(CC) $(CFLAGS) -o $(B)/worker_cli test/worker_cli.c worker.c jobs.c md5.c zipx.c dl_host.c vpk_host.c notify_host.c plat_posix.c $(LDLIBS)
 	$(CC) $(CFLAGS) -o $(B)/bgproxy test/bgproxy.c bgproxy.c jobs.c plat_posix.c
 	@mkdir -p $(B)/bg && $(B)/bgproxy $(B)/bg/
 	@mkdir -p $(B)/scratch && $(B)/unit $(B)/scratch

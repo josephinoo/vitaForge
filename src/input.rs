@@ -185,6 +185,8 @@ pub enum AppCommand {
     /// Leaves the language step and continues with the chosen data.
     ConfirmDataLanguage,
     OpenSettings,
+    OpenDownloads,
+    CloseDownloads,
     CloseSettings,
     /// Settings rail: jump to section i.
     SettingsSection(usize),

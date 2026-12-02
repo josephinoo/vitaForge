@@ -7,6 +7,7 @@
 #include <psp2/io/stat.h>
 #include <psp2/rtc.h>
 #include "worker.h"
+#include "notify_vita.h"
 #include "proxy_vita.h"
 #ifdef WITH_QM /* Quick Menu row: off by default, it hung the shell at boot once */
 #include "qmr/qm_reborn.h"
@@ -58,6 +59,7 @@ static int worker_thread(SceSize args, void *argp)
 	sceIoMkdir(DIR_, 0777);
 	sceIoMkdir(DIR_ "/bg", 0777);
 	log_line("START", 0);
+	notify_init();
 	/* "hook" exists only while the native bar can really deliver; VitaForge checks it */
 	sceIoRemove(QDIR "hook");
 	if (proxy_start(QDIR) >= 0 && hook_start(QDIR)) {
@@ -102,7 +104,7 @@ int module_start(SceSize args, const void *argp)
 #ifdef WITH_QM
 	register_row();
 #endif
-	SceUID t = sceKernelCreateThread("vitaforge_bg", worker_thread, 0x10000100, 0x10000, 0, 0, NULL);
+	SceUID t = sceKernelCreateThread("vitaforge_bg", worker_thread, 0x10000100, 0x8000, 0, 0, NULL);
 	if (t >= 0)
 		sceKernelStartThread(t, 0, NULL);
 	return SCE_KERNEL_START_SUCCESS;
@@ -111,6 +113,7 @@ int module_start(SceSize args, const void *argp)
 int module_stop(SceSize args, const void *argp)
 {
 	hook_stop();
+	notify_stop();
 #ifdef WITH_QM
 	QuickMenuRebornUnregisterWidget(STATUS_ID);
 	QuickMenuRebornUnregisterWidget(LABEL_ID);

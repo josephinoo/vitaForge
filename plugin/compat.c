@@ -12,6 +12,9 @@ int strcmp(const char *a, const char *b) { return sceClibStrcmp(a, b); }
 int strncmp(const char *a, const char *b, size_t n) { return sceClibStrncmp(a, b, n); }
 char *strncpy(char *d, const char *s, size_t n) { return sceClibStrncpy(d, s, n); }
 char *strcpy(char *d, const char *s) { return sceClibStrncpy(d, s, strlen(s) + 1); }
+char *strchr(const char *s, int c) { return sceClibStrchr(s, c); }
+char *strrchr(const char *s, int c) { return sceClibStrrchr(s, c); }
+char *strstr(const char *h, const char *n) { return sceClibStrstr(h, n); }
 
 /* zlib's default zcalloc/zcfree reference these; zipx always passes its own
  * allocator, so they are never called. They only satisfy the linker. */

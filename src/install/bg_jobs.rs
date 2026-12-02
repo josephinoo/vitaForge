@@ -1,5 +1,4 @@
 //! Queue shared with the shell plugin (`plugin/`), which downloads and extracts
-#![allow(dead_code)] // not wired into the install flow until the plugin is proven on hardware
 //! while VitaForge is closed. Same file protocol as `plugin/jobs.h`:
 //!   <id>.job    written here, never modified afterwards
 //!   <id>.state  written by the plugin (atomic tmp + rename)
@@ -19,8 +18,10 @@ const ALIVE_SECS: u64 = 30;
 pub enum Kind {
     /// zip saved at `dest`, extracted into `extract_to`, then deleted
     Data,
-    /// file kept at `dest`; VitaForge installs it when reopened
+    /// VPK downloaded and promoted directly to LiveArea by the plugin
     Vpk,
+    /// VPK downloaded and kept at `dest`; user installs it from VitaForge's Downloads Manager
+    VpkOnly,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,7 +145,11 @@ fn enqueue_with(dir: &Path, job: &Job, native: bool) -> Result<String> {
         one_line(&job.extract_to)?,
         one_line(&job.name)?,
         one_line(&job.md5)?,
-        if job.kind == Kind::Data { "data" } else { "vpk" },
+        match job.kind {
+            Kind::Data => "data",
+            Kind::Vpk => "vpk",
+            Kind::VpkOnly => "vpk_only",
+        },
         job.size,
         u8::from(job.overwrite),
         id,
@@ -162,7 +167,11 @@ pub fn read_job(dir: &Path, id: &str) -> Option<Job> {
         extract_to: get(&text, "extract_to").unwrap_or("").to_string(),
         name: get(&text, "name").unwrap_or("").to_string(),
         md5: get(&text, "md5").unwrap_or("").to_string(),
-        kind: if get(&text, "kind") == Some("vpk") { Kind::Vpk } else { Kind::Data },
+        kind: match get(&text, "kind") {
+            Some("vpk") => Kind::Vpk,
+            Some("vpk_only") => Kind::VpkOnly,
+            _ => Kind::Data,
+        },
         size: num(&text, "size"),
         overwrite: get(&text, "overwrite") == Some("1"),
     })
@@ -210,6 +219,113 @@ pub fn plugin_alive(dir: &Path, now_unix: u64) -> bool {
         .ok()
         .and_then(|t| t.trim().parse::<u64>().ok())
         .is_some_and(|beat| now_unix.saturating_sub(beat) <= ALIVE_SECS && beat <= now_unix + ALIVE_SECS)
+}
+
+/// Snapshot of a native Sony LiveArea BGDL entry read from `ux0:bgdl/t/<folder>/d0.pdb`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeBgdlEntry {
+    pub folder: String,
+    pub title: String,
+    pub downloaded: u64,
+    pub total: u64,
+    pub status_code: u32,
+}
+
+/// Parses Sony's `d0.pdb` TLV binary metadata (keys: 0x68 status, 0x69 title,
+/// 0xCB fallback filename, 0xCE total, 0xD0 downloaded).
+pub fn parse_bgdl_pdb(bytes: &[u8], folder: &str) -> Option<NativeBgdlEntry> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let mut entry = NativeBgdlEntry {
+        folder: folder.to_owned(),
+        title: String::new(),
+        downloaded: 0,
+        total: 0,
+        status_code: 0,
+    };
+    let mut fallback = String::new();
+    let mut pos = 4usize; // skip 4-byte PDB header
+    while pos + 12 <= bytes.len() {
+        let key = u32::from_le_bytes(bytes[pos..pos + 4].try_into().ok()?);
+        let sz = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?) as usize;
+        let cap = u32::from_le_bytes(bytes[pos + 8..pos + 12].try_into().ok()?) as usize;
+        pos += 12;
+        if cap > bytes.len() - pos || sz > cap {
+            break;
+        }
+        let val = &bytes[pos..pos + sz];
+        match key {
+            0x0000_0068 if sz >= 4 => {
+                entry.status_code = u32::from_le_bytes(val[..4].try_into().ok()?);
+            }
+            0x0000_0069 if sz > 0 => {
+                let end = val.iter().position(|&b| b == 0).unwrap_or(val.len());
+                entry.title = String::from_utf8_lossy(&val[..end]).trim().to_owned();
+            }
+            0x0000_00CB if sz > 0 => {
+                let end = val.iter().position(|&b| b == 0).unwrap_or(val.len());
+                fallback = String::from_utf8_lossy(&val[..end]).trim().to_owned();
+            }
+            0x0000_00CE if sz >= 8 => {
+                entry.total = u64::from_le_bytes(val[..8].try_into().ok()?);
+            }
+            0x0000_00D0 if sz >= 8 => {
+                entry.downloaded = u64::from_le_bytes(val[..8].try_into().ok()?);
+            }
+            _ => {}
+        }
+        pos += cap;
+    }
+    if entry.title.is_empty() {
+        entry.title = fallback;
+    }
+    if entry.title.is_empty() && entry.total == 0 {
+        return None;
+    }
+    Some(entry)
+}
+
+/// Lists active/pending native BGDL entries under `bgdl_root` (typically `ux0:bgdl/t`).
+pub fn list_native_bgdl(bgdl_root: &Path) -> Vec<NativeBgdlEntry> {
+    let Ok(rd) = std::fs::read_dir(bgdl_root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for ent in rd.flatten() {
+        let folder = ent.file_name().to_string_lossy().into_owned();
+        if let Ok(bytes) = std::fs::read(ent.path().join("d0.pdb")) {
+            if let Some(parsed) = parse_bgdl_pdb(&bytes, &folder) {
+                out.push(parsed);
+            }
+        }
+    }
+    out
+}
+
+/// Removes finished (completed/failed/cancelled) job & state files from the queue dir.
+pub fn clear_finished(dir: &Path) -> usize {
+    let mut removed = 0;
+    for id in list(dir) {
+        if read_state(dir, &id).is_some_and(|s| s.status.is_final()) {
+            discard(dir, &id);
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Removes failed native BGDL folders (`status_code == 0x8000_0000` or error bit set) from `ux0:bgdl/t`.
+pub fn cleanup_failed_bgdl(bgdl_root: &Path) -> usize {
+    let mut removed = 0;
+    for entry in list_native_bgdl(bgdl_root) {
+        if (entry.status_code & 0x8000_0000) != 0 {
+            if std::fs::remove_dir_all(bgdl_root.join(&entry.folder)).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
 }
 
 #[cfg(test)]
@@ -327,5 +443,28 @@ mod tests {
         std::fs::write(dir.join("a.state"), "status=queued\n").unwrap();
         assert_eq!(list(&dir), vec!["ff", "10", "a", "9"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_sony_d0_pdb_tlv() {
+        let mut pdb = vec![0u8; 4]; // 4-byte PDB header
+        let mut push = |key: u32, val: &[u8], cap: usize| {
+            pdb.extend_from_slice(&key.to_le_bytes());
+            pdb.extend_from_slice(&(val.len() as u32).to_le_bytes());
+            pdb.extend_from_slice(&(cap as u32).to_le_bytes());
+            pdb.extend_from_slice(val);
+            pdb.resize(pdb.len() + (cap - val.len()), 0);
+        };
+        push(0x68, &0x0000_0001u32.to_le_bytes(), 4);
+        push(0x69, b"AirVita\0", 64);
+        push(0xCE, &2_345_901u64.to_le_bytes(), 8);
+        push(0xD0, &1_000_000u64.to_le_bytes(), 8);
+
+        let parsed = parse_bgdl_pdb(&pdb, "00000008").unwrap();
+        assert_eq!(parsed.folder, "00000008");
+        assert_eq!(parsed.title, "AirVita");
+        assert_eq!(parsed.total, 2_345_901);
+        assert_eq!(parsed.downloaded, 1_000_000);
+        assert_eq!(parsed.status_code, 1);
     }
 }

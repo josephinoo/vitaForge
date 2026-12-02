@@ -10,8 +10,7 @@ use std::sync::OnceLock;
 use vitasdk_sys::*;
 pub const BGDL_TYPE_PSP: u32 = 0x00;
 /// Media type used to smuggle homebrew through SceDownload (see docs/plans/bgdl-homebrew.md).
-#[cfg(target_os = "vita")]
-const BGDL_TYPE_PHOTO: u32 = 0x01;
+pub const BGDL_TYPE_PHOTO: u32 = 0x01;
 #[allow(dead_code)]
 pub const BGDL_TYPE_PSM: u32 = 0x06;
 pub const BGDL_TYPE_GAME: u32 = 0x16;

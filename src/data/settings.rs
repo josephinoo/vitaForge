@@ -52,6 +52,33 @@ impl PspStorage {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundDownloadMode {
+    Off,
+    DownloadOnly,
+    #[default]
+    DownloadAndInstall,
+}
+
+impl BackgroundDownloadMode {
+    pub const fn cycle(self) -> Self {
+        match self {
+            Self::DownloadAndInstall => Self::DownloadOnly,
+            Self::DownloadOnly => Self::Off,
+            Self::Off => Self::DownloadAndInstall,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::DownloadAndInstall => "Download & Install",
+            Self::DownloadOnly => "Download Only",
+            Self::Off => "Off (In-App)",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default)]
@@ -75,6 +102,8 @@ pub struct Settings {
     pub psp_install_target: PspInstallTarget,
     #[serde(default)]
     pub psp_storage: PspStorage,
+    #[serde(default)]
+    pub bg_download_mode: BackgroundDownloadMode,
 }
 
 const fn default_install_notifications() -> bool { true }
@@ -94,6 +123,7 @@ impl Default for Settings {
             roms_dirs: Default::default(),
             psp_install_target: PspInstallTarget::default(),
             psp_storage: PspStorage::default(),
+            bg_download_mode: BackgroundDownloadMode::default(),
         }
     }
 }
@@ -107,6 +137,12 @@ pub fn set_psp_install_target(target: PspInstallTarget) {
 pub fn set_psp_storage(storage: PspStorage) {
     let mut settings = load();
     settings.psp_storage = storage;
+    save(&settings);
+}
+
+pub fn set_bg_download_mode(mode: BackgroundDownloadMode) {
+    let mut settings = load();
+    settings.bg_download_mode = mode;
     save(&settings);
 }
 

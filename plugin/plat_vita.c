@@ -4,6 +4,7 @@
 #include <psp2/io/dirent.h>
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
+#include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/rtc.h>
 #include <string.h>
@@ -99,25 +100,43 @@ int plat_list(const char *dir, void (*cb)(const char *, void *), void *u)
 	return 0;
 }
 
-/* Tiny arena for zlib (two blocks per stream, freed together): bump allocator
- * that resets when everything is freed. No heap exists in a plugin. */
-static unsigned char arena[96 * 1024] __attribute__((aligned(8)));
-static size_t arena_off;
-static int arena_live;
+/* Page-aligned dynamic allocator via SceSysmem so .bss stays tiny at SceShell boot. */
+typedef struct {
+	SceUID uid;
+	uint32_t magic;
+	uint32_t pad[2];
+} vf_mem_hdr_t;
+
+#define VF_MEM_MAGIC 0x56464D42u
 
 void *plat_alloc(size_t n)
 {
-	n = (n + 7) & ~(size_t)7;
-	if (arena_off + n > sizeof(arena)) return NULL;
-	void *p = arena + arena_off;
-	arena_off += n;
-	arena_live++;
-	return p;
+	if (n == 0) n = 16;
+	size_t aligned = (sizeof(vf_mem_hdr_t) + n + 0xFFFu) & ~(size_t)0xFFFu;
+	SceUID uid = sceKernelAllocMemBlock("vf_bg_mem", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, aligned, NULL);
+	if (uid < 0) return NULL;
+	void *base = NULL;
+	if (sceKernelGetMemBlockBase(uid, &base) < 0 || !base) {
+		sceKernelFreeMemBlock(uid);
+		return NULL;
+	}
+	vf_mem_hdr_t *hdr = (vf_mem_hdr_t *)base;
+	hdr->uid = uid;
+	hdr->magic = VF_MEM_MAGIC;
+	hdr->pad[0] = 0;
+	hdr->pad[1] = 0;
+	return (void *)(hdr + 1);
 }
+
 void plat_free(void *p)
 {
 	if (!p) return;
-	if (--arena_live == 0) arena_off = 0;
+	vf_mem_hdr_t *hdr = ((vf_mem_hdr_t *)p) - 1;
+	if (hdr->magic == VF_MEM_MAGIC) {
+		SceUID uid = hdr->uid;
+		hdr->magic = 0;
+		sceKernelFreeMemBlock(uid);
+	}
 }
 
 void plat_log(const char *tag, int64_t v)

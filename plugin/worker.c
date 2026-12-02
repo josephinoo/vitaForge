@@ -5,6 +5,8 @@
 #include "jobs.h"
 #include "md5.h"
 #include "plat.h"
+#include "notify_vita.h"
+#include "vpk_vita.h"
 #include "zipx.h"
 #include <string.h>
 
@@ -111,17 +113,20 @@ static const char *zerr(int rc)
 
 static int verify_md5(const char *path)
 {
-	static unsigned char buf[16384];
+	enum { MD5_BUF = 16384 };
+	unsigned char *buf = (unsigned char *)plat_alloc(MD5_BUF);
+	if (!buf) return -1;
 	char hex[33];
 	md5_t m;
 	int fd = plat_open(path, PLAT_R);
-	if (fd < 0) return -1;
+	if (fd < 0) { plat_free(buf); return -1; }
 	md5_init(&m);
-	for (int n; (n = plat_read(fd, buf, sizeof(buf))) > 0;) {
+	for (int n; (n = plat_read(fd, buf, MD5_BUF)) > 0;) {
 		md5_update(&m, buf, (size_t)n);
-		if (cancel_requested()) { plat_close(fd); return 2; }
+		if (cancel_requested()) { plat_close(fd); plat_free(buf); return 2; }
 	}
 	plat_close(fd);
+	plat_free(buf);
 	md5_hex(&m, hex);
 	for (int i = 0; i < 32; i++) /* case-insensitive compare */
 		if ((hex[i] | 0x20) != (C.job.md5[i] | 0x20)) return 1;
@@ -167,10 +172,17 @@ static void run(void)
 		set(JS_EXTRACTING, NULL);
 		int rc = zipx_extract(C.job.dest, C.job.extract_to, C.job.overwrite, ex_cb, NULL);
 		if (rc == ZIPX_E_CANCEL) goto interrupted;
-		if (rc) { set(JS_FAILED, zerr(rc)); return; }
+		if (rc) { set(JS_FAILED, zerr(rc)); notify_send(C.job.name, zerr(rc)); return; }
+		plat_remove(C.job.dest);
+	} else if (!strcmp(C.job.kind, "vpk")) {
+		set(JS_EXTRACTING, NULL);
+		int rc = vpk_install(C.job.dest, ex_cb, NULL);
+		if (rc == ZIPX_E_CANCEL) goto interrupted;
+		if (rc) { set(JS_FAILED, "vpk install failed"); notify_send(C.job.name, "Install failed"); return; }
 		plat_remove(C.job.dest);
 	}
 	set(JS_COMPLETED, NULL);
+	notify_send(C.job.name, !strcmp(C.job.kind, "vpk_only") ? "Ready to install" : "Installed");
 	return;
 
 interrupted:

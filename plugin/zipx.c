@@ -6,7 +6,6 @@
 #include <zlib.h>
 
 #define CHUNK 32768
-static unsigned char in_buf[CHUNK], out_buf[CHUNK];
 static char name_buf[1024], path_buf[PLAT_PATH_MAX];
 
 static uint32_t u16(const unsigned char *p) { return p[0] | p[1] << 8; }
@@ -88,9 +87,15 @@ static int read_entry(int fd, int64_t off, entry_t *e)
 /* Finds the central directory: offset and entry count. */
 static int find_cd(int fd, int64_t fsize, int64_t *cd_off, uint64_t *count)
 {
-	static unsigned char tail[65536 + 22 + 64];
-	int64_t span = fsize < (int64_t)sizeof(tail) ? fsize : (int64_t)sizeof(tail);
-	if (span < 22 || read_at(fd, fsize - span, tail, (uint32_t)span)) return ZIPX_E_FORMAT;
+	enum { TAIL_CAP = 65536 + 22 + 64 };
+	unsigned char *tail = (unsigned char *)plat_alloc(TAIL_CAP);
+	if (!tail) return ZIPX_E_IO;
+	int64_t span = fsize < (int64_t)TAIL_CAP ? fsize : (int64_t)TAIL_CAP;
+	if (span < 22 || read_at(fd, fsize - span, tail, (uint32_t)span)) {
+		plat_free(tail);
+		return ZIPX_E_FORMAT;
+	}
+	int rc = ZIPX_E_FORMAT;
 	for (int64_t i = span - 22; i >= 0; i--) {
 		if (u32(tail + i) != 0x06054b50) continue;
 		*count = u16(tail + i + 10);
@@ -98,14 +103,16 @@ static int find_cd(int fd, int64_t fsize, int64_t *cd_off, uint64_t *count)
 		if (*count == 0xFFFF || *cd_off == 0xFFFFFFFFu) { /* ZIP64 */
 			unsigned char loc[20], z[56];
 			int64_t eocd_abs = fsize - span + i;
-			if (eocd_abs < 20 || read_at(fd, eocd_abs - 20, loc, 20) || u32(loc) != 0x07064b50) return ZIPX_E_FORMAT;
-			if (read_at(fd, (int64_t)u64(loc + 8), z, 56) || u32(z) != 0x06064b50) return ZIPX_E_FORMAT;
+			if (eocd_abs < 20 || read_at(fd, eocd_abs - 20, loc, 20) || u32(loc) != 0x07064b50) break;
+			if (read_at(fd, (int64_t)u64(loc + 8), z, 56) || u32(z) != 0x06064b50) break;
 			*count = u64(z + 32);
 			*cd_off = (int64_t)u64(z + 48);
 		}
-		return ZIPX_OK;
+		rc = ZIPX_OK;
+		break;
 	}
-	return ZIPX_E_FORMAT;
+	plat_free(tail);
+	return rc;
 }
 
 static int join(const char *dir, const char *name, const char *suffix)
@@ -149,6 +156,15 @@ static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
 
 	int out = plat_open(part_path, PLAT_W);
 	if (out < 0) return ZIPX_E_IO;
+	unsigned char *in_buf = (unsigned char *)plat_alloc(CHUNK);
+	unsigned char *out_buf = (unsigned char *)plat_alloc(CHUNK);
+	if (!in_buf || !out_buf) {
+		plat_free(in_buf);
+		plat_free(out_buf);
+		plat_close(out);
+		plat_remove(part_path);
+		return ZIPX_E_IO;
+	}
 	int rc = ZIPX_OK;
 	uint32_t crc = (uint32_t)crc32(0L, Z_NULL, 0);
 	uint64_t left = e->csize, wrote = 0;
@@ -158,9 +174,21 @@ static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
 	if (e->method == 8) {
 		zs.zalloc = zalloc_cb;
 		zs.zfree = zfree_cb;
-		if (inflateInit2(&zs, -15) != Z_OK) { plat_close(out); return ZIPX_E_IO; }
+		if (inflateInit2(&zs, -15) != Z_OK) {
+			plat_free(in_buf);
+			plat_free(out_buf);
+			plat_close(out);
+			plat_remove(part_path);
+			return ZIPX_E_IO;
+		}
 		zinit = 1;
-	} else if (e->method != 0) { plat_close(out); plat_remove(part_path); return ZIPX_E_FORMAT; }
+	} else if (e->method != 0) {
+		plat_free(in_buf);
+		plat_free(out_buf);
+		plat_close(out);
+		plat_remove(part_path);
+		return ZIPX_E_FORMAT;
+	}
 
 	int stream_end = 0;
 	while (rc == ZIPX_OK && !stream_end && (left > 0 || (e->method == 8 && zs.avail_in))) {
@@ -196,6 +224,8 @@ static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
 		if (rc == ZIPX_OK && cb && cb(*done + wrote, total, user)) rc = ZIPX_E_CANCEL;
 	}
 	if (zinit) inflateEnd(&zs);
+	plat_free(in_buf);
+	plat_free(out_buf);
 	plat_close(out);
 	if (rc == ZIPX_OK && (wrote != e->usize || crc != e->crc)) rc = ZIPX_E_CRC;
 	if (rc != ZIPX_OK) { plat_remove(part_path); return rc; }

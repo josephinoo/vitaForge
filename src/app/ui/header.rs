@@ -14,7 +14,7 @@ pub(crate) fn catalog_header(
     update_all: &crate::app::ui::UpdateAllUi,
     commands: &mut Vec<AppCommand>,
 ) {
-    status_bar(ui.ctx(), lang);
+    status_bar(ui.ctx(), lang, update_all);
     let show_search_field = search_active || !search_query.trim().is_empty();
     let auth = crate::data::auth::current();
 
@@ -59,17 +59,6 @@ pub(crate) fn catalog_header(
                 tray,
                 egui::Shape::rect_filled(tray_rect, tray_rect.height() / 2.0, glass(pal().bg_card)),
             );
-
-            // Reached with L/R (or the footer chips): shown while active so L/R never lands on an invisible stop.
-            if let crate::app::ui::UpdateAllUi::Running(label) = update_all {
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(format!("{} {label}", lang.update()))
-                        .size(FONT_SMALL)
-                        .strong()
-                        .color(pal().warning),
-                );
-            }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
@@ -143,11 +132,23 @@ pub(crate) fn catalog_header(
     );
 }
 
-/// The console's own status line: tiny "Fri, 28 Nov  14:32" and battery in the top right corner.
-fn status_bar(ctx: &egui::Context, lang: Language) {
+/// The console's own status line: tiny "Fri, 28 Nov  14:32" and battery in the top right corner,
+/// plus the active "Update All" progress indicator on the top left.
+fn status_bar(ctx: &egui::Context, lang: Language, update_all: &crate::app::ui::UpdateAllUi) {
     let painter = ctx.layer_painter(egui::LayerId::background());
     let screen = ctx.screen_rect();
     let middle = screen.top() + 8.0;
+    if let crate::app::ui::UpdateAllUi::Running(label) = update_all {
+        let left = screen.left() + SCREEN_MARGIN;
+        painter.circle_filled(egui::pos2(left + 3.0, middle), 3.0, pal().warning);
+        painter.text(
+            egui::pos2(left + 10.0, middle),
+            egui::Align2::LEFT_CENTER,
+            format!("{} {label}", lang.update()),
+            font(11.0),
+            pal().warning,
+        );
+    }
     let mut right = screen.right() - SCREEN_MARGIN;
     if let Some(percent) = crate::app::sysinfo::battery_percent() {
         let color = if crate::app::sysinfo::battery_charging() {

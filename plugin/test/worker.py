@@ -78,9 +78,9 @@ check("pause: stays paused", run(q)[0] == 0 and state(q, "j6")["status"] == "pau
 open(q + "j6.ctl", "w").write("resume")
 run(q); check("resume: completes", state(q, "j6")["status"] == "completed" and os.path.exists(w + "/out/a.txt"))
 
-# 7. vpk kind keeps the file
+# 7. vpk kind installs via promoter and removes the temporary vpk
 q, w = new_case(); job(q, w, "j7", "file://" + good, kind="vpk")
-run(q); check("vpk: completed, file kept, not extracted", state(q, "j7")["status"] == "completed" and os.path.exists(w + "/j7.zip") and not os.path.exists(w + "/out"))
+run(q); check("vpk: completed and temp file removed", state(q, "j7")["status"] == "completed" and not os.path.exists(w + "/j7.zip"))
 
 # 8. resume a partial download from the .part file
 q, w = new_case(); job(q, w, "j8", "file://" + good, md5=good_md5); os.makedirs(w, exist_ok=True)

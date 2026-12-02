@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := vpk
-.PHONY: fonts vpk ftp eboot upload-vpk run-vita vpk2 vitagl-nosplash
+.PHONY: fonts plugin vpk ftp eboot upload-vpk run-vita vpk2 vitagl-nosplash
 # Without this the build never sees SERVER_URL and silently falls back to the
 # default catalog url baked into the source.
 -include .env
@@ -38,7 +38,11 @@ vpk2:
 # SST is Sony's: unpacked from a local zip into the ignored static/fonts, never committed.
 fonts:
 	@if [ -f assets/fonts/sst.zip ]; then unzip -oq assets/fonts/sst.zip SSTRg.TTF SSTLight.TTF -d static/fonts; fi
-vpk: fonts
+plugin:
+	PATH="$(VITASDK)/bin:$$PATH" plugin/build.sh
+	mkdir -p static/plugins
+	cp target/plugin/vitaforge_bg.suprx static/plugins/vitaforge_bg.suprx
+vpk: fonts plugin
 	RUSTFLAGS="$(RUSTFLAGS)" $(CARGO_VITA) build vpk --release
 ftp: vpk
 ifndef VITA_IP
