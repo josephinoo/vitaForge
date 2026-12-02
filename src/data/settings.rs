@@ -144,6 +144,25 @@ pub fn set_bg_download_mode(mode: BackgroundDownloadMode) {
     let mut settings = load();
     settings.bg_download_mode = mode;
     save(&settings);
+    BG_MODE.store(mode as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// u8::MAX = not read yet.
+static BG_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+
+/// The saved mode without touching the disk after the first call (Settings draws it every frame).
+pub fn bg_download_mode() -> BackgroundDownloadMode {
+    use std::sync::atomic::Ordering::Relaxed;
+    match BG_MODE.load(Relaxed) {
+        0 => BackgroundDownloadMode::Off,
+        1 => BackgroundDownloadMode::DownloadOnly,
+        2 => BackgroundDownloadMode::DownloadAndInstall,
+        _ => {
+            let mode = load().bg_download_mode;
+            BG_MODE.store(mode as u8, Relaxed);
+            mode
+        }
+    }
 }
 
 pub fn set_language(language: crate::app::i18n::Language) {

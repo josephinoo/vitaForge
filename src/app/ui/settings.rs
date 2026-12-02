@@ -567,7 +567,7 @@ fn content(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCommand
                 })
             }
             Row::BgDownloadMode => {
-                let mode = crate::data::settings::load().bg_download_mode;
+                let mode = crate::data::settings::bg_download_mode();
                 setting_row(
                     ui,
                     ChromeIcon::Downloads,

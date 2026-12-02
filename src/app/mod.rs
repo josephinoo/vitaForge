@@ -1764,6 +1764,7 @@ impl App {
                     }
                     PluginStatus::NotInstalled | PluginStatus::UpdateAvailable => {
                         let result = bg_plugin::install_or_update();
+                        bg_plugin::invalidate();
                         let notice = match &result {
                             Ok(()) => "Background plugin updated — reboot to apply".to_owned(),
                             Err(err) => format!("{err:#}"),

@@ -3,6 +3,7 @@
 use super::{bg_jobs, tai};
 use anyhow::{Context, Result, bail};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const BUNDLED_PATH: &str = "app0:plugins/vitaforge_bg.suprx";
 pub const INSTALLED_PATH: &str = "ur0:tai/vitaforge_bg.suprx";
@@ -20,7 +21,38 @@ pub enum PluginStatus {
     NotInstalled,
 }
 
+/// Cached plugin state for the UI. The real check reads two ~128 KB files and pings the loopback
+/// proxy (up to 800 ms), so it runs on a worker thread every 3 s; callers never block.
 pub fn status() -> PluginStatus {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    static CACHE: OnceLock<Mutex<(Option<Instant>, PluginStatus, bool)>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| {
+        // first guess without I/O beyond one stat; the worker corrects it within a frame or two
+        let guess = if Path::new(INSTALLED_PATH).exists() { PluginStatus::NeedsReboot } else { PluginStatus::NotInstalled };
+        Mutex::new((None, guess, false))
+    });
+    let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let stale = c.0.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)) || INVALIDATED.swap(false, Ordering::Relaxed);
+    if stale && !c.2 {
+        c.2 = true;
+        std::thread::spawn(move || {
+            let fresh = compute();
+            let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+            *c = (Some(Instant::now()), fresh, false);
+        });
+    }
+    c.1
+}
+
+static INVALIDATED: AtomicBool = AtomicBool::new(false);
+
+/// Re-check on the next `status()` call (after installing or updating).
+pub fn invalidate() {
+    INVALIDATED.store(true, Ordering::Relaxed);
+}
+
+fn compute() -> PluginStatus {
     let queue_dir = Path::new(bg_jobs::QUEUE_DIR);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

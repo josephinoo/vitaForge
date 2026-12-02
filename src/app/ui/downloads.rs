@@ -324,7 +324,7 @@ fn eta(secs: u64) -> String {
 fn row_card(ui: &mut egui::Ui, row: &BgDownloadRow, focused: bool) -> bool {
     let width = ui.available_width();
     let has_bar = row.fraction.is_some() && row.tone != Tone::Bad;
-    let height = if has_bar { 62.0 } else { 46.0 };
+    let height = if has_bar { 52.0 } else { 40.0 };
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
     let painter = ui.painter_at(rect.expand(2.0));
     let color = tone_color(row.tone);
@@ -346,8 +346,8 @@ fn row_card(ui: &mut egui::Ui, row: &BgDownloadRow, focused: bool) -> bool {
     // phase pill, right-aligned on the title line
     let pill = painter.layout_no_wrap(row.phase.clone(), font(FONT_MICRO), color);
     let pill_rect = egui::Rect::from_min_size(
-        egui::pos2(right - pill.size().x - 16.0, rect.top() + 9.0),
-        egui::vec2(pill.size().x + 16.0, 20.0),
+        egui::pos2(right - pill.size().x - 14.0, rect.top() + 6.0),
+        egui::vec2(pill.size().x + 14.0, 18.0),
     );
     painter.rect_filled(pill_rect, 10.0, color.gamma_multiply(0.18));
     painter.galley(pill_rect.center() - pill.size() * 0.5, pill, color);
@@ -360,7 +360,7 @@ fn row_card(ui: &mut egui::Ui, row: &BgDownloadRow, focused: bool) -> bool {
         title_w,
     );
     // single line: clip anything that wraps
-    let title_clip = egui::Rect::from_min_size(egui::pos2(left, rect.top() + 8.0), egui::vec2(title_w, 20.0));
+    let title_clip = egui::Rect::from_min_size(egui::pos2(left, rect.top() + 6.0), egui::vec2(title_w, 19.0));
     ui.painter_at(title_clip).galley(title_clip.min, title, pal().text);
 
     let mut info = Vec::new();
@@ -380,7 +380,7 @@ fn row_card(ui: &mut egui::Ui, row: &BgDownloadRow, focused: bool) -> bool {
     if let Some(path) = &row.ready_vpk {
         info.push(path.clone());
     }
-    let info_y = if has_bar { rect.top() + 33.0 } else { rect.top() + 30.0 };
+    let info_y = if has_bar { rect.top() + 26.0 } else { rect.top() + 24.0 };
     let info_clip = egui::Rect::from_min_max(egui::pos2(left, info_y), egui::pos2(right, info_y + 16.0));
     ui.painter_at(info_clip).text(
         info_clip.left_top(),
@@ -390,7 +390,7 @@ fn row_card(ui: &mut egui::Ui, row: &BgDownloadRow, focused: bool) -> bool {
         if row.tone == Tone::Bad { pal().danger } else { pal().text_dim },
     );
     if let (true, Some(f)) = (has_bar, row.fraction) {
-        let track = egui::Rect::from_min_max(egui::pos2(left, rect.bottom() - 12.0), egui::pos2(right, rect.bottom() - 7.0));
+        let track = egui::Rect::from_min_max(egui::pos2(left, rect.bottom() - 9.0), egui::pos2(right, rect.bottom() - 5.0));
         painter.rect_filled(track, 2.5, pal().text.gamma_multiply(0.10));
         if f > 0.0 {
             let mut fill = track;
@@ -419,7 +419,7 @@ fn section_label(section: Section) -> (&'static str, egui::Color32) {
 
 /// The list with section headers; `cursor` = focused row (None in Settings). Pushes taps as focus commands.
 fn render_list(ui: &mut egui::Ui, rows: &[BgDownloadRow], cursor: Option<usize>, commands: &mut Vec<crate::input::AppCommand>) {
-    ui.spacing_mut().item_spacing.y = 6.0;
+    ui.spacing_mut().item_spacing.y = 4.0;
     let mut last = None;
     for (i, row) in rows.iter().enumerate() {
         if last != Some(row.section) {
@@ -438,11 +438,11 @@ fn render_list(ui: &mut egui::Ui, rows: &[BgDownloadRow], cursor: Option<usize>,
 }
 
 fn empty_state(ui: &mut egui::Ui) {
-    ui.add_space(28.0);
+    ui.add_space(14.0);
     ui.vertical_centered(|ui| {
-        let (r, _) = ui.allocate_exact_size(egui::Vec2::splat(34.0), egui::Sense::hover());
+        let (r, _) = ui.allocate_exact_size(egui::Vec2::splat(26.0), egui::Sense::hover());
         chrome_icons::paint(ui, ChromeIcon::Downloads, r, pal().text_faint);
-        ui.add_space(8.0);
+        ui.add_space(4.0);
         ui.label(egui::RichText::new("No background downloads").size(FONT_BODY).color(pal().text_dim));
         ui.label(
             egui::RichText::new("Downloads keep running here even after you close VitaForge.")
@@ -450,7 +450,7 @@ fn empty_state(ui: &mut egui::Ui) {
                 .color(pal().text_faint),
         );
     });
-    ui.add_space(28.0);
+    ui.add_space(14.0);
 }
 
 fn plugin_badge(ui: &mut egui::Ui) {
@@ -511,17 +511,17 @@ pub fn modal(ctx: &egui::Context, cursor: usize, commands: &mut Vec<crate::input
                 .fill(glass_modal(pal().bg_card))
                 .stroke(egui::Stroke::new(1.5_f32, pal().accent_soft))
                 .corner_radius(RADIUS_LG)
-                .inner_margin(egui::vec2(18.0, 14.0))
+                .inner_margin(egui::vec2(14.0, 10.0))
                 .show(ui, |ui| {
-                    ui.set_width(600.0);
+                    ui.set_width(560.0);
                     // header: icon, title, live summary, plugin state
                     ui.horizontal(|ui| {
-                        let (icon_rect, _) = ui.allocate_exact_size(egui::Vec2::splat(22.0), egui::Sense::hover());
+                        let (icon_rect, _) = ui.allocate_exact_size(egui::Vec2::splat(18.0), egui::Sense::hover());
                         chrome_icons::paint(ui, ChromeIcon::Downloads, icon_rect, pal().accent);
                         ui.add_space(4.0);
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 0.0;
-                            ui.label(egui::RichText::new("Downloads").size(FONT_TITLE).strong().color(pal().text));
+                            ui.label(egui::RichText::new("Downloads").size(FONT_LARGE).strong().color(pal().text));
                             let active = rows.iter().filter(|r| r.section == Section::Active).count();
                             let queued = rows.iter().filter(|r| r.section == Section::Queued).count();
                             let speed: u64 = rows.iter().filter_map(|r| r.speed).sum();
@@ -533,9 +533,9 @@ pub fn modal(ctx: &egui::Context, cursor: usize, commands: &mut Vec<crate::input
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), plugin_badge);
                     });
-                    ui.add_space(10.0);
+                    ui.add_space(6.0);
                     egui::ScrollArea::vertical()
-                        .max_height(300.0)
+                        .max_height(200.0)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             if rows.is_empty() {
@@ -544,7 +544,7 @@ pub fn modal(ctx: &egui::Context, cursor: usize, commands: &mut Vec<crate::input
                                 render_list(ui, &rows, Some(cursor), commands);
                             }
                         });
-                    ui.add_space(10.0);
+                    ui.add_space(8.0);
                     // actions: only the ones that apply to the focused row
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;

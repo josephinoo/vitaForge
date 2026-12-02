@@ -131,6 +131,43 @@ static int sock_write_cb(void* ctx, const unsigned char* buf, size_t len) {
     return n;
 }
 
+static const char* find_ci(const char* hay, const char* needle);
+
+/* A header line the response parser reads (case-insensitive name match). */
+static int is_needed_header(const char* line, size_t n) {
+    static const char* const keep[] = { "location:", "content-length:", "content-range:", "transfer-encoding:" };
+    for (size_t k = 0; k < sizeof(keep) / sizeof(keep[0]); ++k) {
+        size_t kl = strlen(keep[k]), i = 0;
+        while (i < kl && i < n && (line[i] | 0x20) == keep[k][i]) ++i;
+        if (i == kl) return 1;
+    }
+    return 0;
+}
+
+/* Drops complete header lines the parser never reads, keeping the status line, the four headers it
+ * looks up, and any unfinished last line. Returns the new length (== len when nothing could go). */
+static size_t keep_needed_headers(char* buf, size_t len) {
+    size_t in = 0, out = 0;
+    int first = 1;
+    while (in < len) {
+        size_t n = 0;
+        while (in + n < len && buf[in + n] != '\n') ++n;
+        if (in + n == len) break; /* unfinished line: always kept */
+        ++n;
+        int want = first || is_needed_header(buf + in, n);
+        if (want) {
+            memmove(buf + out, buf + in, n);
+            out += n;
+        }
+        first = 0;
+        in += n;
+    }
+    memmove(buf + out, buf + in, len - in);
+    out += len - in;
+    buf[out] = '\0';
+    return out;
+}
+
 static int raw_read(DaemonHttpStream* s, void* buf, size_t len) {
     if (s->prePos < s->preLen) {
         size_t avail = s->preLen - s->prePos;
@@ -482,10 +519,33 @@ DaemonHttpStream* daemon_http_open_ex(const char* url,
         char hdrBuf[4096];
         size_t hdrLen = 0;
         const char* hdrEnd = NULL;
-        while (hdrLen + 1 < sizeof(hdrBuf)) {
+        int skipping = 0; /* dropping the rest of an over-long header line we never read */
+        for (;;) {
+            if (hdrLen + 1 >= sizeof(hdrBuf)) {
+                /* GitHub redirects send ~6 KB of headers, one CSP line alone is 4.2 KB: keep only what we parse */
+                size_t kept = keep_needed_headers(hdrBuf, hdrLen);
+                if (kept == hdrLen) {
+                    size_t ls = hdrLen;
+                    while (ls > 0 && hdrBuf[ls - 1] != '\n') --ls;
+                    if (ls == 0 || is_needed_header(hdrBuf + ls, hdrLen - ls)) break;
+                    kept = ls; /* the unfinished line is one we don't need: skip to its end */
+                    skipping = 1;
+                }
+                hdrLen = kept;
+                hdrBuf[hdrLen] = '\0';
+            }
+            size_t before = hdrLen;
             int r = raw_read(s, hdrBuf + hdrLen, sizeof(hdrBuf) - 1 - hdrLen);
             if (r <= 0) break;
             hdrLen += (size_t)r;
+            if (skipping) {
+                size_t i = before;
+                while (i < hdrLen && hdrBuf[i] != '\n') ++i;
+                if (i == hdrLen) { hdrLen = before; continue; }
+                memmove(hdrBuf + before, hdrBuf + i + 1, hdrLen - i - 1);
+                hdrLen = before + (hdrLen - i - 1);
+                skipping = 0;
+            }
             hdrBuf[hdrLen] = '\0';
             hdrEnd = strstr(hdrBuf, "\r\n\r\n");
             if (hdrEnd) break;
