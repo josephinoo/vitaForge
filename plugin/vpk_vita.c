@@ -60,12 +60,9 @@ static void fpkg_hmac(const uint8_t *data, size_t len, uint8_t out[16])
 	memcpy(out, second, 16);
 }
 
-static int build_head_bin(const char *stage)
+static int build_head_bin(const char *stage, char *tid_out)
 {
 	char path[256];
-	sceClibSnprintf(path, sizeof(path), "%s/sce_sys/package/head.bin", stage);
-	if (path_exists(path)) return 0;
-
 	sceClibSnprintf(path, sizeof(path), "%s/sce_sys/param.sfo", stage);
 	SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
 	if (fd < 0) return -1;
@@ -100,6 +97,9 @@ static int build_head_bin(const char *stage)
 	plat_free(sfo);
 
 	if (strlen(title_id) != 9) return -1;
+	memcpy(tid_out, title_id, 10);
+	sceClibSnprintf(path, sizeof(path), "%s/sce_sys/package/head.bin", stage);
+	if (path_exists(path)) return 0;
 	if (!content_id[0]) {
 		sceClibSnprintf(content_id, sizeof(content_id), "EP9000-%s_00-0000000000000000", title_id);
 	}
@@ -205,7 +205,7 @@ static int promote_dir(const char *stage)
 	return ok ? 0 : -1;
 }
 
-int vpk_install(const char *vpk_path, zipx_progress cb, void *user)
+int vpk_install(const char *vpk_path, zipx_progress cb, void *user, char tid[16])
 {
 	rm_tree(VPK_STAGE, 0);
 	sceIoMkdir(VPK_STAGE, 0777);
@@ -214,7 +214,7 @@ int vpk_install(const char *vpk_path, zipx_progress cb, void *user)
 		rm_tree(VPK_STAGE, 0);
 		return rc;
 	}
-	int hb = build_head_bin(VPK_STAGE);
+	int hb = build_head_bin(VPK_STAGE, tid);
 	if (hb) {
 		plat_log("head_bin", hb);
 		rm_tree(VPK_STAGE, 0);

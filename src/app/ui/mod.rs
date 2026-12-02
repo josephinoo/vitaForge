@@ -161,7 +161,7 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
         filter_picker_modal(ctx, app, picker, &mut commands);
     }
     if app.downloads_modal {
-        downloads::modal(ctx, &mut commands);
+        downloads::modal(ctx, app.downloads_cursor, &mut commands);
     }
     app.icons.maintain(ctx);
     if app.icons.rate_limited_for().is_some() {

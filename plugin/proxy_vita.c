@@ -4,6 +4,7 @@
 #include "dl.h"
 #include "plat.h"
 #include "proxy_vita.h"
+#include "tls_http.h"
 #include <psp2/kernel/clib.h>
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/net/net.h>
@@ -42,6 +43,92 @@ static int relay(const void *data, int n, void *u)
 	return send_all(r->s->sock, data, n);
 }
 
+/* archive.org throttles each socket (~15-25 KB/s): fetch 4 x 128 KB ranges in parallel from the
+ * resolved storage node and forward them in order (PSVitaHub's IA accelerator). One job at a time. */
+#define PAR_N 4
+#define PAR_CHUNK (128 * 1024)
+static volatile int par_busy;
+static char par_url[2048];
+
+typedef struct { uint64_t start, len; unsigned char *buf; int ok; } part_t;
+
+static void range_hdr(char *out, uint64_t a, uint64_t b)
+{
+	char t[24]; int i;
+	strcpy(out, "bytes=");
+	for (int k = 0; k < 2; k++) {
+		uint64_t v = k ? b : a;
+		i = 24; t[--i] = 0;
+		do { t[--i] = (char)('0' + v % 10); v /= 10; } while (v);
+		strcpy(out + strlen(out), t + i);
+		if (!k) strcpy(out + strlen(out), "-");
+	}
+}
+
+static int part_thread(SceSize args, void *argp)
+{
+	part_t *p = *(part_t **)argp;
+	char rh[64];
+	range_hdr(rh, p->start, p->start + p->len - 1);
+	for (int attempt = 0; attempt < 3 && !p->ok; attempt++) {
+		if (attempt) sceKernelDelayThread(attempt * 500 * 1000);
+		int err = 0, code = 0;
+		uint64_t cl = 0, tl = 0;
+		DaemonHttpStream *h = daemon_http_open(par_url, "GET", rh, &err, &code, &cl, &tl);
+		if (!h) continue;
+		uint64_t got = 0;
+		while (code == 206 && got < p->len) {
+			int n = daemon_http_read(h, p->buf + got, (size_t)(p->len - got));
+			if (n <= 0) break;
+			got += (uint64_t)n;
+		}
+		daemon_http_close(h);
+		p->ok = got == p->len;
+	}
+	return sceKernelExitThread(0);
+}
+
+/* Streams [pos, end] in parallel rounds; returns where it stopped so the caller resumes 1-conn. */
+static uint64_t par_stream(const char *url, uint64_t pos, uint64_t end, relay_t *out)
+{
+	if (!sceClibStrstr(url, "archive.org") || end - pos + 1 < 4 * PAR_CHUNK || par_busy) return pos;
+	par_busy = 1;
+	int err = 0, code = 0;
+	uint64_t cl = 0, tl = 0;
+	DaemonHttpStream *h = daemon_http_open_ex(url, "HEAD", NULL, &err, &code, &cl, &tl, par_url, sizeof(par_url));
+	if (h) daemon_http_close(h);
+	unsigned char *mem = (code >= 200 && code < 400 && par_url[0]) ? (unsigned char *)plat_alloc(PAR_N * PAR_CHUNK) : NULL;
+	plat_log("par start", mem ? code : -code);
+	while (mem && pos <= end) {
+		part_t parts[PAR_N];
+		part_t *pp[PAR_N];
+		SceUID tid[PAR_N];
+		int n = 0;
+		for (uint64_t at = pos; n < PAR_N && at <= end; n++) {
+			uint64_t len = end - at + 1 < PAR_CHUNK ? end - at + 1 : PAR_CHUNK;
+			parts[n] = (part_t){ at, len, mem + n * PAR_CHUNK, 0 };
+			pp[n] = &parts[n];
+			tid[n] = sceKernelCreateThread("vitaforge_par", part_thread, 0x10000100, 0x6000, 0, 0, NULL);
+			if (tid[n] < 0) break;
+			if (sceKernelStartThread(tid[n], sizeof(pp[n]), &pp[n]) < 0) { sceKernelDeleteThread(tid[n]); break; }
+			at += len;
+		}
+		int failed = n == 0;
+		for (int i = 0; i < n; i++) { /* always reap every thread before touching the buffers again */
+			sceKernelWaitThreadEnd(tid[i], NULL, NULL);
+			sceKernelDeleteThread(tid[i]);
+			if (failed || !parts[i].ok) { failed = 1; continue; }
+			if (relay(parts[i].buf, (int)parts[i].len, out)) { pos = end + 1; failed = 1; continue; } /* client gone */
+			pos += parts[i].len;
+		}
+		if (failed) break;
+	}
+	if (mem) plat_free(mem);
+	plat_log("par stop", (int)(pos >> 10));
+	par_busy = 0;
+	return pos;
+}
+
 static void serve(slot_t *s)
 {
 	static const char nf[] = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -69,7 +156,10 @@ static void serve(slot_t *s)
 	if (r.head) { send_all(s->sock, s->head, len); return; }
 	relay_t out = { s, len, 0 };
 	uint64_t end = r.has_range && r.has_end && r.end < size ? r.end : size - 1;
-	int rc = dl_stream(s->url, r.has_range, r.start, end, s->io, sizeof(s->io), relay, &out);
+	uint64_t start = r.has_range ? r.start : 0;
+	uint64_t pos = par_stream(s->url, start, end, &out);
+	if (pos > end) return; /* done, or the client hung up */
+	int rc = dl_stream(s->url, r.has_range || pos > 0, pos, end, s->io, sizeof(s->io), relay, &out);
 	plat_log("proxy stream rc", rc);
 }
 

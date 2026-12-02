@@ -134,9 +134,11 @@ static int verify_md5(const char *path)
 }
 
 /* Returns when the job reached a terminal state, was paused, or was cancelled. */
+static const char *Q; /* queue dir of the running tick */
+
 static void run(void)
 {
-	char part[600];
+	char part[600], tid[16] = { 0 };
 	if (cat(part, sizeof(part), C.job.dest, ".part", "")) { set(JS_FAILED, "dest path too long"); return; }
 
 	/* the file may already be fully downloaded (crash between rename and state save) */
@@ -176,12 +178,13 @@ static void run(void)
 		plat_remove(C.job.dest);
 	} else if (!strcmp(C.job.kind, "vpk")) {
 		set(JS_EXTRACTING, NULL);
-		int rc = vpk_install(C.job.dest, ex_cb, NULL);
+		int rc = vpk_install(C.job.dest, ex_cb, NULL, tid);
 		if (rc == ZIPX_E_CANCEL) goto interrupted;
 		if (rc) { set(JS_FAILED, "vpk install failed"); notify_send(C.job.name, "Install failed"); return; }
 		plat_remove(C.job.dest);
 	}
 	set(JS_COMPLETED, NULL);
+	notify_completed(Q, C.id, tid);
 	notify_send(C.job.name, !strcmp(C.job.kind, "vpk_only") ? "Ready to install" : "Installed");
 	return;
 
@@ -201,6 +204,7 @@ static int load(const char *q, const char *id)
 
 int worker_tick(const char *qdir)
 {
+	Q = qdir;
 	nfound = 0;
 	if (plat_list(qdir, scan_cb, NULL)) return 0;
 	for (int i = 0; i < nfound; i++) {

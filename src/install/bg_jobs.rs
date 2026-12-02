@@ -261,6 +261,10 @@ pub struct NativeBgdlEntry {
     pub downloaded: u64,
     pub total: u64,
     pub status_code: u32,
+    /// Our job id when the file is the proxy's `<id>.jpg` (key 0xCB), for exact matching.
+    pub job_id: Option<String>,
+    /// Phase 0x6D == 3: SceDownload finished (or our plugin patched it to done).
+    pub done: bool,
 }
 
 /// Parses Sony's `d0.pdb` TLV binary metadata (keys: 0x68 status, 0x69 title,
@@ -275,6 +279,8 @@ pub fn parse_bgdl_pdb(bytes: &[u8], folder: &str) -> Option<NativeBgdlEntry> {
         downloaded: 0,
         total: 0,
         status_code: 0,
+        job_id: None,
+        done: false,
     };
     let mut fallback = String::new();
     let mut pos = 4usize; // skip 4-byte PDB header
@@ -298,6 +304,10 @@ pub fn parse_bgdl_pdb(bytes: &[u8], folder: &str) -> Option<NativeBgdlEntry> {
             0x0000_00CB if sz > 0 => {
                 let end = val.iter().position(|&b| b == 0).unwrap_or(val.len());
                 fallback = String::from_utf8_lossy(&val[..end]).trim().to_owned();
+                entry.job_id = fallback.strip_suffix(".jpg").map(str::to_owned);
+            }
+            0x0000_006D if sz >= 4 => {
+                entry.done = u32::from_le_bytes(val[..4].try_into().ok()?) == 3;
             }
             0x0000_00CE if sz >= 8 => {
                 entry.total = u64::from_le_bytes(val[..8].try_into().ok()?);
@@ -340,7 +350,9 @@ pub fn clear_finished(dir: &Path) -> usize {
     let mut removed = 0;
     for id in list(dir) {
         if read_state(dir, &id).is_some_and(|s| s.status.is_final()) {
-            discard(dir, &id);
+            for ext in ["job", "state", "folder"] {
+                let _ = std::fs::remove_file(path(dir, &id, ext));
+            }
             removed += 1;
         }
     }
@@ -480,17 +492,17 @@ mod tests {
     #[test]
     fn parses_sony_d0_pdb_tlv() {
         let mut pdb = vec![0u8; 4]; // 4-byte PDB header
-        let mut push = |key: u32, val: &[u8], cap: usize| {
+        let push = |pdb: &mut Vec<u8>, key: u32, val: &[u8], cap: usize| {
             pdb.extend_from_slice(&key.to_le_bytes());
             pdb.extend_from_slice(&(val.len() as u32).to_le_bytes());
             pdb.extend_from_slice(&(cap as u32).to_le_bytes());
             pdb.extend_from_slice(val);
             pdb.resize(pdb.len() + (cap - val.len()), 0);
         };
-        push(0x68, &0x0000_0001u32.to_le_bytes(), 4);
-        push(0x69, b"AirVita\0", 64);
-        push(0xCE, &2_345_901u64.to_le_bytes(), 8);
-        push(0xD0, &1_000_000u64.to_le_bytes(), 8);
+        push(&mut pdb, 0x68, &0x0000_0001u32.to_le_bytes(), 4);
+        push(&mut pdb, 0x69, b"AirVita\0", 64);
+        push(&mut pdb, 0xCE, &2_345_901u64.to_le_bytes(), 8);
+        push(&mut pdb, 0xD0, &1_000_000u64.to_le_bytes(), 8);
 
         let parsed = parse_bgdl_pdb(&pdb, "00000008").unwrap();
         assert_eq!(parsed.folder, "00000008");
@@ -498,5 +510,13 @@ mod tests {
         assert_eq!(parsed.total, 2_345_901);
         assert_eq!(parsed.downloaded, 1_000_000);
         assert_eq!(parsed.status_code, 1);
+        assert_eq!(parsed.job_id, None);
+        assert!(!parsed.done);
+
+        push(&mut pdb, 0xCB, b"j1712345678ab.jpg\0", 32);
+        push(&mut pdb, 0x6D, &3u32.to_le_bytes(), 4);
+        let parsed = parse_bgdl_pdb(&pdb, "00000008").unwrap();
+        assert_eq!(parsed.job_id.as_deref(), Some("j1712345678ab"));
+        assert!(parsed.done);
     }
 }

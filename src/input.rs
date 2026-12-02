@@ -187,6 +187,11 @@ pub enum AppCommand {
     OpenSettings,
     OpenDownloads,
     CloseDownloads,
+    /// Downloads modal: focus row i (touch).
+    DownloadsFocus(usize),
+    /// Downloads modal: pause/resume (false) or cancel (true) the focused row.
+    DownloadsAct(bool),
+    DownloadsClear,
     CloseSettings,
     /// Settings rail: jump to section i.
     SettingsSection(usize),

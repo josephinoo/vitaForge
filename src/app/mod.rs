@@ -880,6 +880,7 @@ pub struct App {
     /// Focused item while the report picker is open: a category, then Cancel, then Submit.
     pub report_modal: Option<usize>,
     pub downloads_modal: bool,
+    pub downloads_cursor: usize,
     pub filter_picker: Option<FilterPicker>,
     /// The checked category.
     pub report_choice: usize,
@@ -1172,6 +1173,7 @@ impl App {
             report_notice: None,
             report_modal: None,
             downloads_modal: false,
+            downloads_cursor: 0,
             filter_picker: None,
             report_choice: 0,
             report_entry: false,
@@ -2423,13 +2425,28 @@ impl App {
                     self.downloads_modal = false;
                     self.audio.play(crate::audio::Sfx::HideModal);
                 }
-                AppCommand::Input(
-                    InputCommand::MoveUp
-                    | InputCommand::MoveDown
-                    | InputCommand::MoveLeft
-                    | InputCommand::MoveRight
-                    | InputCommand::Confirm,
-                ) => {}
+                AppCommand::Input(InputCommand::MoveUp) => {
+                    self.downloads_cursor = self.downloads_cursor.saturating_sub(1);
+                    self.audio.play(crate::audio::Sfx::Navigate);
+                }
+                AppCommand::Input(InputCommand::MoveDown) => {
+                    let last = crate::app::ui::downloads::grouped().len().saturating_sub(1);
+                    self.downloads_cursor = (self.downloads_cursor + 1).min(last);
+                    self.audio.play(crate::audio::Sfx::Navigate);
+                }
+                AppCommand::DownloadsFocus(i) => self.downloads_cursor = i,
+                AppCommand::Input(InputCommand::Confirm) | AppCommand::DownloadsAct(false) => {
+                    crate::app::ui::downloads::act(self.downloads_cursor, false);
+                    self.audio.play(crate::audio::Sfx::Navigate);
+                }
+                AppCommand::FlipSortDirection | AppCommand::DownloadsAct(true) => {
+                    crate::app::ui::downloads::act(self.downloads_cursor, true);
+                    self.audio.play(crate::audio::Sfx::HideModal);
+                }
+                AppCommand::CycleCategoryFilter | AppCommand::DownloadsClear => {
+                    crate::app::ui::downloads::clear_finished();
+                    self.downloads_cursor = 0;
+                }
                 _ => {}
             }
             return Ok(());
@@ -2443,6 +2460,8 @@ impl App {
         }
         match command {
             AppCommand::PickFilter(_) | AppCommand::CloseFilterPicker => {}
+            // Only meaningful while the downloads modal is open, which handles them above.
+            AppCommand::DownloadsFocus(_) | AppCommand::DownloadsAct(_) | AppCommand::DownloadsClear => {}
             AppCommand::CloseChat
             | AppCommand::ChatActivate(_)
             | AppCommand::SubmitChatText(_)
@@ -3711,6 +3730,8 @@ impl App {
                     return Ok(());
                 }
                 self.downloads_modal = true;
+                self.downloads_cursor = 0;
+                crate::app::ui::downloads::refresh();
                 self.audio.play(crate::audio::Sfx::MenuFlyIn);
             }
             AppCommand::CloseDownloads => {

@@ -129,5 +129,11 @@ int bg_claim(const char *qdir, const char *dir)
 	if (cat3(from, sizeof(from), dir, "/", c.name)) return 0;
 	/* a short file is a broken download: leave the shell's error in place */
 	if (size && (uint64_t)plat_file_size(from) != size) return 0;
-	return plat_rename(from, dest) == 0;
+	if (plat_rename(from, dest)) return 0;
+	/* <id>.folder = "ux0:bgdl/t/xxxxxxxx": notify_completed patches that card later */
+	if (!cat3(from, sizeof(from), qdir, c.id, ".folder")) {
+		int fd = plat_open(from, PLAT_W);
+		if (fd >= 0) { plat_write(fd, dir, (uint32_t)strlen(dir)); plat_close(fd); }
+	}
+	return 1;
 }
