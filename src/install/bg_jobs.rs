@@ -130,9 +130,41 @@ pub fn discard(dir: &Path, id: &str) {
     let _ = std::fs::remove_file(path(dir, id, "job"));
 }
 
+/// Clock-independent loopback handshake to verify `vitaforge_bg.suprx` is listening.
+pub fn proxy_ping() -> bool {
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+    use std::time::Duration;
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, PROXY_PORT));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(400)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+    if stream
+        .write_all(b"GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .is_err()
+    {
+        return false;
+    }
+    let mut buf = [0u8; 256];
+    let n = stream.read(&mut buf).unwrap_or(0);
+    std::str::from_utf8(&buf[..n]).is_ok_and(|s| s.contains("X-VitaForge-BG: 1"))
+}
+
 /// The plugin runs and its export hook is installed.
 pub fn native_ready(dir: &Path, now_unix: u64) -> bool {
-    plugin_alive(dir, now_unix) && dir.join("hook").exists()
+    if !dir.join("hook").exists() {
+        return false;
+    }
+    #[cfg(target_os = "vita")]
+    {
+        proxy_ping() || plugin_alive(dir, now_unix)
+    }
+    #[cfg(not(target_os = "vita"))]
+    {
+        plugin_alive(dir, now_unix)
+    }
 }
 
 fn enqueue_with(dir: &Path, job: &Job, native: bool) -> Result<String> {

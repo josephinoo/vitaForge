@@ -1145,6 +1145,7 @@ async fn try_queue_native_bg_vita(
 ) -> Result<bool> {
     let bg_mode = crate::data::settings::load().bg_download_mode;
     if bg_mode == crate::data::settings::BackgroundDownloadMode::Off {
+        log_file("bgdl fallback: BackgroundDownloadMode is Off");
         return Ok(false);
     }
     let dir = Path::new(bg_jobs::QUEUE_DIR);
@@ -1152,6 +1153,12 @@ async fn try_queue_native_bg_vita(
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     if !bg_jobs::native_ready(dir, now) {
+        log_file(&format!(
+            "bgdl fallback: native_ready=false (hook={}, ping={}, alive={})",
+            dir.join("hook").exists(),
+            bg_jobs::proxy_ping(),
+            bg_jobs::plugin_alive(dir, now)
+        ));
         return Ok(false);
     }
     let data_probe = async {
@@ -1245,6 +1252,7 @@ pub async fn try_queue_native_bg_rom(
 ) -> Result<bool> {
     let bg_mode = crate::data::settings::load().bg_download_mode;
     if bg_mode == crate::data::settings::BackgroundDownloadMode::Off {
+        log_file("bgdl rom fallback: BackgroundDownloadMode is Off");
         return Ok(false);
     }
     let dir = Path::new(bg_jobs::QUEUE_DIR);
@@ -1252,6 +1260,12 @@ pub async fn try_queue_native_bg_rom(
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     if !bg_jobs::native_ready(dir, now) {
+        log_file(&format!(
+            "bgdl rom fallback: native_ready=false (hook={}, ping={}, alive={})",
+            dir.join("hook").exists(),
+            bg_jobs::proxy_ping(),
+            bg_jobs::plugin_alive(dir, now)
+        ));
         return Ok(false);
     }
     let icon_fut = async {

@@ -54,7 +54,7 @@ static void log_line(const char *what, unsigned n)
 
 static int worker_thread(SceSize args, void *argp)
 {
-	sceKernelDelayThread(30 * 1000 * 1000); /* let SceShell finish booting */
+	sceKernelDelayThread(15 * 1000 * 1000); /* let SceShell finish booting */
 	sceIoMkdir("ux0:data", 0777);
 	sceIoMkdir(DIR_, 0777);
 	sceIoMkdir(DIR_ "/bg", 0777);

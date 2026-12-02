@@ -53,6 +53,11 @@ static void serve(slot_t *s)
 		s->req[got] = 0;
 		if (sceClibStrstr(s->req, "\r\n\r\n")) break;
 	}
+	static const char pong[] = "HTTP/1.1 200 OK\r\nX-VitaForge-BG: 1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+	if (!strncmp(s->req, "GET /ping ", 10)) {
+		send_all(s->sock, pong, sizeof(pong) - 1);
+		return;
+	}
 	preq_t r;
 	uint64_t size;
 	if (proxy_parse(s->req, &r) || bg_peek(qdir_, r.id, s->job, sizeof(s->job), s->url, sizeof(s->url), s->dest, sizeof(s->dest), &size)) {

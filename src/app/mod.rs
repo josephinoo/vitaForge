@@ -1756,15 +1756,19 @@ impl App {
             }
             Some(Row::BgDownloadPlugin) => {
                 use crate::install::bg_plugin::{self, PluginStatus};
-                let result = match bg_plugin::status() {
-                    PluginStatus::Active | PluginStatus::NeedsReboot => bg_plugin::uninstall(),
-                    PluginStatus::NotInstalled | PluginStatus::UpdateAvailable => bg_plugin::install_or_update(),
-                };
-                let notice = match &result {
-                    Ok(()) => "Background plugin updated — reboot to apply".to_owned(),
-                    Err(err) => format!("{err:#}"),
-                };
-                self.tai_finish(result, notice);
+                match bg_plugin::status() {
+                    PluginStatus::Active | PluginStatus::NeedsReboot => {
+                        self.tai_notice = Some("Already installed — use Plugin Manager to disable".to_owned());
+                    }
+                    PluginStatus::NotInstalled | PluginStatus::UpdateAvailable => {
+                        let result = bg_plugin::install_or_update();
+                        let notice = match &result {
+                            Ok(()) => "Background plugin updated — reboot to apply".to_owned(),
+                            Err(err) => format!("{err:#}"),
+                        };
+                        self.tai_finish(result, notice);
+                    }
+                }
                 return Ok(());
             }
             Some(Row::BgDownloadsManager) => {
