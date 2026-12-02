@@ -23,6 +23,24 @@ typedef struct {
 static ctx_t C;
 static char found[64][64]; /* ids discovered in one scan (queue is small) */
 static int nfound;
+/* Jobs already completed/failed/cancelled: never touched again, so skip their file reads every tick. */
+static char done_ids[64][64];
+static int ndone, done_next;
+
+static int is_done(const char *id)
+{
+	for (int i = 0; i < ndone; i++) if (!strcmp(done_ids[i], id)) return 1;
+	return 0;
+}
+
+static void mark_done(const char *id)
+{
+	if (is_done(id)) return;
+	strncpy(done_ids[done_next], id, 63); /* ring: a forgotten id just costs one re-read */
+	done_ids[done_next][63] = 0;
+	done_next = (done_next + 1) % 64;
+	if (ndone < 64) ndone++;
+}
 
 static void scan_cb(const char *name, void *u)
 {
@@ -96,6 +114,7 @@ static int ex_cb(uint64_t done, uint64_t total, void *u)
 	C.st.extract_done = done;
 	C.st.extract_total = total;
 	save(0);
+	plat_sleep_ms(1); /* inflate is pure CPU inside SceShell: give the shell a slice */
 	return cancel_requested();
 }
 
@@ -123,6 +142,7 @@ static int verify_md5(const char *path)
 	md5_init(&m);
 	for (int n; (n = plat_read(fd, buf, MD5_BUF)) > 0;) {
 		md5_update(&m, buf, (size_t)n);
+		plat_sleep_ms(1);
 		if (cancel_requested()) { plat_close(fd); plat_free(buf); return 2; }
 	}
 	plat_close(fd);
@@ -208,7 +228,7 @@ int worker_tick(const char *qdir)
 	nfound = 0;
 	if (plat_list(qdir, scan_cb, NULL)) return 0;
 	for (int i = 0; i < nfound; i++) {
-		if (load(qdir, found[i])) continue;
+		if (is_done(found[i]) || load(qdir, found[i])) continue;
 		if (job_read(C.job_path, &C.job)) {
 			if (state_read(C.state_path, &C.st)) { /* never reported: tell VitaForge */
 				memset(&C.st, 0, sizeof(C.st));
@@ -222,7 +242,7 @@ int worker_tick(const char *qdir)
 			C.st.total = C.job.size;
 			save(1);
 		}
-		if (C.st.status == JS_COMPLETED || C.st.status == JS_FAILED || C.st.status == JS_CANCELLED) continue;
+		if (C.st.status == JS_COMPLETED || C.st.status == JS_FAILED || C.st.status == JS_CANCELLED) { mark_done(C.id); continue; }
 		poll_ctl();
 		if (C.ctl == 2) {
 			char part[600];

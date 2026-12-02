@@ -429,7 +429,7 @@ fn content(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCommand
             return;
         }
         Some(SubPage::Downloads) => {
-            crate::app::ui::downloads::render(ui);
+            crate::app::ui::downloads::render(ui, view.lang);
             return;
         }
         Some(SubPage::Backups) => {

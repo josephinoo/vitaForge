@@ -365,6 +365,7 @@ pub fn run_zip_trigger() {
         kind: Kind::Data,
         size,
         overwrite: true,
+        title_id: String::new(),
     };
     // a leftover from an earlier run would look like this download already finished
     let _ = std::fs::remove_file(&job.dest);

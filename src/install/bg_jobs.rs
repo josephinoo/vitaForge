@@ -34,6 +34,8 @@ pub struct Job {
     pub kind: Kind,
     pub size: u64,
     pub overwrite: bool,
+    /// The app this job installs (or belongs to, for data); lets the queue offer "Open". May be empty.
+    pub title_id: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,6 +127,13 @@ pub fn enqueue_native(dir: &Path, job: &Job) -> Result<(String, String)> {
     Ok((id, url))
 }
 
+/// Removes every file of job `id` (job, plugin state, native-bar folder record).
+pub fn forget(dir: &Path, id: &str) {
+    for ext in ["job", "state", "folder", "ctl"] {
+        let _ = std::fs::remove_file(path(dir, id, ext));
+    }
+}
+
 /// Forgets a job that SceDownload refused.
 pub fn discard(dir: &Path, id: &str) {
     let _ = std::fs::remove_file(path(dir, id, "job"));
@@ -171,7 +180,7 @@ fn enqueue_with(dir: &Path, job: &Job, native: bool) -> Result<String> {
     std::fs::create_dir_all(dir).with_context(|| format!("couldn't create {}", dir.display()))?;
     let id = format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis());
     let body = format!(
-        "url={}\ndest={}\nextract_to={}\nname={}\nmd5={}\nkind={}\nsize={}\noverwrite={}\ncreated={}\nbgdl={}\n",
+        "url={}\ndest={}\nextract_to={}\nname={}\nmd5={}\nkind={}\nsize={}\noverwrite={}\ncreated={}\nbgdl={}\ntitle_id={}\n",
         one_line(&job.url)?,
         one_line(&job.dest)?,
         one_line(&job.extract_to)?,
@@ -186,6 +195,7 @@ fn enqueue_with(dir: &Path, job: &Job, native: bool) -> Result<String> {
         u8::from(job.overwrite),
         id,
         u8::from(native),
+        one_line(&job.title_id)?,
     );
     write_atomic(&path(dir, &id, "job"), &body)?;
     Ok(id)
@@ -206,6 +216,7 @@ pub fn read_job(dir: &Path, id: &str) -> Option<Job> {
         },
         size: num(&text, "size"),
         overwrite: get(&text, "overwrite") == Some("1"),
+        title_id: get(&text, "title_id").unwrap_or("").to_string(),
     })
 }
 
@@ -350,9 +361,7 @@ pub fn clear_finished(dir: &Path) -> usize {
     let mut removed = 0;
     for id in list(dir) {
         if read_state(dir, &id).is_some_and(|s| s.status.is_final()) {
-            for ext in ["job", "state", "folder"] {
-                let _ = std::fs::remove_file(path(dir, &id, ext));
-            }
+            forget(dir, &id);
             removed += 1;
         }
     }
@@ -392,6 +401,7 @@ mod tests {
             kind: Kind::Data,
             size: 5_368_709_120,
             overwrite: true,
+            title_id: "PCSE00001".into(),
         }
     }
 

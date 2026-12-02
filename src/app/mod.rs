@@ -2437,8 +2437,32 @@ impl App {
                 }
                 AppCommand::DownloadsFocus(i) => self.downloads_cursor = i,
                 AppCommand::Input(InputCommand::Confirm) | AppCommand::DownloadsAct(false) => {
-                    crate::app::ui::downloads::act(self.downloads_cursor, false);
-                    self.audio.play(crate::audio::Sfx::Navigate);
+                    use crate::app::ui::downloads::{self, Primary};
+                    match downloads::primary_at(self.downloads_cursor) {
+                        Primary::Toggle => {
+                            downloads::act(self.downloads_cursor, false);
+                            self.audio.play(crate::audio::Sfx::Navigate);
+                        }
+                        Primary::Launch(tid) => match crate::install::lifecycle::launch(&tid) {
+                            Ok(()) => std::process::exit(0),
+                            Err(err) => {
+                                eprintln!("launch failed: {err:#}");
+                                crate::install::notify::send(&self.lang.notify_open_failed(&tid));
+                            }
+                        },
+                        Primary::Retry(id) => {
+                            self.audio.play(crate::audio::Sfx::Activation);
+                            let failed = self.lang.tr("dl-retry-failed");
+                            tokio::spawn(async move {
+                                if let Err(err) = crate::install::retry_native_job(id).await {
+                                    crate::install::log_file(&format!("bg retry failed: {err:#}"));
+                                    crate::install::notify::send(&failed);
+                                }
+                                downloads::refresh();
+                            });
+                        }
+                        Primary::Nothing => {}
+                    }
                 }
                 AppCommand::FlipSortDirection | AppCommand::DownloadsAct(true) => {
                     crate::app::ui::downloads::act(self.downloads_cursor, true);

@@ -103,7 +103,7 @@ static int listen_thread(SceSize args, void *argp)
 		slot_t *s = (slot_t *)plat_alloc(sizeof(slot_t));
 		if (!s) { sceNetSocketClose(c); continue; }
 		memset(s, 0, sizeof(*s));
-		SceUID t = sceKernelCreateThread("vitaforge_prx_c", client_thread, 0x10000100, 0x8000, 0, 0, NULL);
+		SceUID t = sceKernelCreateThread("vitaforge_prx_c", client_thread, BG_PRIO, 0x8000, 0, 0, NULL);
 		if (t < 0) { plat_free(s); sceNetSocketClose(c); continue; }
 		active_slots++;
 		s->sock = c;
@@ -120,6 +120,6 @@ int proxy_start(const char *qdir)
 {
 	strncpy(qdir_, qdir, sizeof(qdir_) - 1);
 	if (dl_init()) return -1;
-	SceUID t = sceKernelCreateThread("vitaforge_prx", listen_thread, 0x10000100, 0x4000, 0, 0, NULL);
+	SceUID t = sceKernelCreateThread("vitaforge_prx", listen_thread, BG_PRIO, 0x4000, 0, 0, NULL);
 	return t < 0 ? t : sceKernelStartThread(t, 0, NULL);
 }

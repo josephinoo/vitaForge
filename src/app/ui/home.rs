@@ -120,11 +120,18 @@ pub(crate) fn home_lead<'a>(
             dl_rect,
             ChromeIcon::Downloads,
             dl_color,
-            &summary.label,
+            &summary.label(lang),
             dl_bar,
             home_focus == Some(HomeLeadFocus::Downloads),
         ) {
             commands.push(AppCommand::OpenDownloads);
+        }
+        if summary.failed > 0 {
+            // failures stand out even while others download: red count badge on the tile corner
+            let n = summary.failed.min(99).to_string();
+            let c = egui::pos2(dl_rect.right() - 8.0, dl_rect.top() + 8.0);
+            ui.painter().circle_filled(c, 9.0, pal().danger);
+            ui.painter().text(c, egui::Align2::CENTER_CENTER, n, font(FONT_MICRO), egui::Color32::WHITE);
         }
 
         let y = card.bottom() + 7.0;

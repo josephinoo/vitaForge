@@ -7,6 +7,7 @@
 #include <psp2/io/stat.h>
 #include <psp2/rtc.h>
 #include "worker.h"
+#include "plat.h"
 #include "notify_vita.h"
 #include "proxy_vita.h"
 #ifdef WITH_QM /* Quick Menu row: off by default, it hung the shell at boot once */
@@ -58,6 +59,10 @@ static int worker_thread(SceSize args, void *argp)
 	sceIoMkdir("ux0:data", 0777);
 	sceIoMkdir(DIR_, 0777);
 	sceIoMkdir(DIR_ "/bg", 0777);
+	/* logs only ever append: start fresh past 256 KB so they never eat the card */
+	SceIoStat st;
+	if (sceIoGetstat(LOG, &st) >= 0 && st.st_size > 256 * 1024) sceIoRemove(LOG);
+	if (sceIoGetstat(QDIR "worker.log", &st) >= 0 && st.st_size > 256 * 1024) sceIoRemove(QDIR "worker.log");
 	log_line("START", 0);
 	notify_init();
 	/* "hook" exists only while the native bar can really deliver; VitaForge checks it */
@@ -66,10 +71,11 @@ static int worker_thread(SceSize args, void *argp)
 		SceUID fd = sceIoOpen(QDIR "hook", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
 		if (fd >= 0) sceIoClose(fd);
 	}
-	for (unsigned n = 1;; n++) {
-		worker_heartbeat(QDIR);
-		if (!worker_tick(QDIR)) sceKernelDelayThread(2 * 1000 * 1000); /* idle */
-		if (n % 30 == 0) log_line("n=", n);
+	/* idle cost per pass: one dir listing (+ reads of unfinished jobs only); heartbeat every ~10 s,
+	 * VitaForge treats it as alive for 30 s */
+	for (unsigned n = 0;; n++) {
+		if (n % 2 == 0) worker_heartbeat(QDIR);
+		if (!worker_tick(QDIR)) sceKernelDelayThread(5 * 1000 * 1000); /* idle */
 	}
 	return 0;
 }
@@ -104,7 +110,7 @@ int module_start(SceSize args, const void *argp)
 #ifdef WITH_QM
 	register_row();
 #endif
-	SceUID t = sceKernelCreateThread("vitaforge_bg", worker_thread, 0x10000100, 0x8000, 0, 0, NULL);
+	SceUID t = sceKernelCreateThread("vitaforge_bg", worker_thread, BG_PRIO, 0x8000, 0, 0, NULL);
 	if (t >= 0)
 		sceKernelStartThread(t, 0, NULL);
 	return SCE_KERNEL_START_SUCCESS;

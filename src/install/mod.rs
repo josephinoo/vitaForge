@@ -1196,6 +1196,7 @@ async fn try_queue_native_bg_vita(
             kind: bg_jobs::Kind::Data,
             size: data_size,
             overwrite: true,
+            title_id: entry.titleid.trim().to_owned(),
         })
     } else {
         None
@@ -1219,6 +1220,7 @@ async fn try_queue_native_bg_vita(
         },
         size: vpk_size,
         overwrite: true,
+        title_id: entry.titleid.trim().to_owned(),
     };
 
     let _ = std::fs::remove_file(&vpk_job.dest);
@@ -1238,6 +1240,21 @@ async fn try_queue_native_bg_vita(
     }
     log_file(&format!("Queued '{}' for native background download", entry.name));
     Ok(true)
+}
+
+/// Re-queues a failed native-bar job with the same download, then drops the old one.
+pub async fn retry_native_job(id: String) -> Result<()> {
+    let dir = Path::new(bg_jobs::QUEUE_DIR);
+    let job = bg_jobs::read_job(dir, &id).context("the download is no longer in the queue")?;
+    let _ = std::fs::remove_file(&job.dest);
+    let (new_id, local) = bg_jobs::enqueue_native(dir, &job)?;
+    if let Err(err) = queue_livearea_install(&job.name, &local, None, bgdl::BGDL_TYPE_PHOTO).await {
+        bg_jobs::discard(dir, &new_id);
+        return Err(err).context("Failed to re-queue the background download");
+    }
+    bg_jobs::forget(dir, &id);
+    log_file(&format!("Retried background download '{}'", job.name));
+    Ok(())
 }
 
 /// Routes a ROM download through Sony's native LiveArea download bar + `vitaforge_bg.suprx`.
@@ -1308,6 +1325,7 @@ pub async fn try_queue_native_bg_rom(
         kind,
         size,
         overwrite: true,
+        title_id: String::new(),
     };
     let _ = std::fs::remove_file(&job.dest);
     let (id, local) = bg_jobs::enqueue_native(dir, &job)?;

@@ -156,13 +156,16 @@ void notify_completed(const char *qdir, const char *id, const char *title_id)
 	notes[slot].at = sceKernelGetProcessTimeWide();
 }
 
-/* The note a Photos launch belongs to: its folder named in the launch string, else the newest unused one. */
+/* The note a Photos launch belongs to: its folder named in the launch string, else the newest unused
+ * one finished in the last 10 min (older ones would hijack a real screenshot notification). */
 static int note_for(const char *hint)
 {
 	int best = -1;
+	SceUInt64 now = sceKernelGetProcessTimeWide();
 	for (int i = 0; i < NOTES; i++) {
 		if (!notes[i].at) continue;
 		if (hint && sceClibStrstr(hint, notes[i].folder)) return i;
+		if (now - notes[i].at > 600ULL * 1000 * 1000) continue;
 		if (!notes[i].used && (best < 0 || notes[i].at > notes[best].at)) best = i;
 	}
 	return best;

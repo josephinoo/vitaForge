@@ -2,6 +2,7 @@
 use crate::app::ui::chrome_icons::{self, ChromeIcon};
 use crate::app::ui::theme::*;
 use crate::app::ui::widgets::Glyph;
+use crate::app::i18n::Language;
 use crate::data::cache_manager::format_bytes;
 use crate::install::bg_jobs::{self, Control, Kind, NativeBgdlEntry, Status};
 use crate::install::bg_plugin::{self, PluginStatus};
@@ -15,7 +16,24 @@ pub struct QueueSummary {
     pub active: usize,
     pub failed: usize,
     pub progress: Option<f32>,
-    pub label: String,
+}
+
+impl QueueSummary {
+    /// Home tile text, e.g. "2 active · 40%", "1 failed", "Downloads".
+    pub fn label(&self, lang: Language) -> String {
+        let n = |k: &str, v: usize| lang.tr_args(k, &[("n", &v.to_string())]);
+        let mut parts = Vec::new();
+        if self.active > 0 {
+            parts.push(n("dl-tile-active", self.active));
+            if let Some(p) = self.progress {
+                parts.push(format!("{}%", (p * 100.0) as u32));
+            }
+        }
+        if self.failed > 0 {
+            parts.push(n("dl-tile-failed", self.failed));
+        }
+        if parts.is_empty() { lang.tr("dl-title") } else { parts.join(" · ") }
+    }
 }
 
 /// Cached background queue summary for the Home tile (refreshed at most every 2s).
@@ -25,7 +43,7 @@ pub fn cached_summary() -> QueueSummary {
         Mutex::new((Instant::now() - Duration::from_secs(10), QueueSummary::default()))
     });
     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.0.elapsed() < Duration::from_secs(2) && !guard.1.label.is_empty() {
+    if guard.0.elapsed() < Duration::from_secs(2) {
         return guard.1.clone();
     }
     let rows = snapshot();
@@ -45,18 +63,7 @@ pub fn cached_summary() -> QueueSummary {
         }
     }
     let progress = (count > 0).then(|| (sum / count as f32).clamp(0.0, 1.0));
-    let label = if active > 0 {
-        if let Some(pct) = progress {
-            format!("{active} active · {}%", (pct * 100.0) as u32)
-        } else {
-            format!("{active} active")
-        }
-    } else if failed > 0 {
-        format!("{failed} failed")
-    } else {
-        "Downloads".to_owned()
-    };
-    let summary = QueueSummary { active, failed, progress, label };
+    let summary = QueueSummary { active, failed, progress };
     *guard = (Instant::now(), summary.clone());
     summary
 }
@@ -83,7 +90,8 @@ pub struct BgDownloadRow {
     key: String,
     pub id: Option<String>,
     pub title: String,
-    pub phase: String,
+    /// i18n key (`dl-phase-*`).
+    pub phase: &'static str,
     pub fraction: Option<f32>,
     pub done_bytes: u64,
     pub total_bytes: u64,
@@ -93,6 +101,8 @@ pub struct BgDownloadRow {
     pub active: bool,
     pub paused: bool,
     pub ready_vpk: Option<String>,
+    /// Installed app to open from a finished row.
+    pub launch: Option<String>,
     pub section: Section,
     pub tone: Tone,
     /// Bytes per second, smoothed; only while bytes are moving.
@@ -137,16 +147,16 @@ pub fn snapshot() -> Vec<BgDownloadRow> {
             t => t,
         };
         let (mut phase, mut section, mut tone, mut active) = match status {
-            Status::Queued => ("Queued", Section::Queued, Tone::Busy, true),
-            Status::Downloading => ("Downloading", Section::Active, Tone::Busy, true),
-            Status::Paused => ("Paused", Section::Active, Tone::Paused, true),
-            Status::Verifying => ("Verifying", Section::Active, Tone::Busy, true),
-            Status::Extracting if job.kind == Kind::Vpk => ("Installing", Section::Active, Tone::Busy, true),
-            Status::Extracting => ("Extracting", Section::Active, Tone::Busy, true),
-            Status::Completed if job.kind == Kind::VpkOnly => ("Ready to install", Section::Recent, Tone::Good, false),
-            Status::Completed => ("Installed", Section::Recent, Tone::Good, false),
-            Status::Cancelled => ("Cancelled", Section::Recent, Tone::Paused, false),
-            Status::Failed => ("Failed", Section::Recent, Tone::Bad, false),
+            Status::Queued => ("dl-phase-queued", Section::Queued, Tone::Busy, true),
+            Status::Downloading => ("dl-phase-downloading", Section::Active, Tone::Busy, true),
+            Status::Paused => ("dl-phase-paused", Section::Active, Tone::Paused, true),
+            Status::Verifying => ("dl-phase-verifying", Section::Active, Tone::Busy, true),
+            Status::Extracting if job.kind == Kind::Vpk => ("dl-phase-installing", Section::Active, Tone::Busy, true),
+            Status::Extracting => ("dl-phase-extracting", Section::Active, Tone::Busy, true),
+            Status::Completed if job.kind == Kind::VpkOnly => ("dl-phase-ready", Section::Recent, Tone::Good, false),
+            Status::Completed => ("dl-phase-installed", Section::Recent, Tone::Good, false),
+            Status::Cancelled => ("dl-phase-cancelled", Section::Recent, Tone::Paused, false),
+            Status::Failed => ("dl-phase-failed", Section::Recent, Tone::Bad, false),
         };
         let (mut done_bytes, mut total_bytes) = match status {
             Status::Extracting => (st(|s| s.extract_done), st(|s| s.extract_total)),
@@ -161,17 +171,17 @@ pub fn snapshot() -> Vec<BgDownloadRow> {
                 (done_bytes, total_bytes) = (n.downloaded, n.total);
                 section = Section::Active;
                 if n.status_code & 0x8000_0000 != 0 {
-                    (phase, section, tone, active) = ("Failed in LiveArea", Section::Recent, Tone::Bad, false);
+                    (phase, section, tone, active) = ("dl-phase-failed-livearea", Section::Recent, Tone::Bad, false);
                 } else if n.done {
-                    phase = "Finishing";
+                    phase = "dl-phase-finishing";
                     done_bytes = n.total;
                 } else {
-                    phase = "Downloading";
+                    phase = "dl-phase-downloading";
                 }
             }
         } else if status == Status::Downloading && updated > 0 && now_unix.saturating_sub(updated) > 15 {
             // LiveArea no longer has this download (cancelled or dropped from the notification tray).
-            (phase, section, tone, active) = ("Stopped in LiveArea", Section::Recent, Tone::Bad, false);
+            (phase, section, tone, active) = ("dl-phase-stopped", Section::Recent, Tone::Bad, false);
         }
 
         let fraction = match status {
@@ -183,12 +193,19 @@ pub fn snapshot() -> Vec<BgDownloadRow> {
         } else {
             String::new()
         };
+        let tid = job.title_id.trim();
+        let launch = (status == Status::Completed
+            && job.kind != Kind::VpkOnly
+            && tid.len() == 9
+            && Path::new(&format!("ux0:app/{tid}")).exists())
+        .then(|| tid.to_owned());
         rows.push(BgDownloadRow {
             key: id.clone(),
             ready_vpk: (status == Status::Completed && job.kind == Kind::VpkOnly).then(|| job.dest.clone()),
+            launch,
             id: Some(id),
             title: if job.name.is_empty() { "Background job".into() } else { job.name },
-            phase: phase.into(),
+            phase,
             fraction,
             done_bytes,
             total_bytes,
@@ -208,17 +225,17 @@ pub fn snapshot() -> Vec<BgDownloadRow> {
         }
         let failed = n.status_code & 0x8000_0000 != 0;
         let (phase, section, tone) = if failed {
-            ("Failed in LiveArea", Section::Recent, Tone::Bad)
+            ("dl-phase-failed-livearea", Section::Recent, Tone::Bad)
         } else if n.done {
-            ("Completed", Section::Recent, Tone::Good)
+            ("dl-phase-completed", Section::Recent, Tone::Good)
         } else {
-            ("Downloading", Section::Active, Tone::Busy)
+            ("dl-phase-downloading", Section::Active, Tone::Busy)
         };
         rows.push(BgDownloadRow {
             key: format!("n:{}", n.folder),
             id: None,
             title: if n.title.is_empty() { n.folder } else { n.title },
-            phase: phase.into(),
+            phase,
             fraction: (n.total > 0).then(|| (n.downloaded as f32 / n.total as f32).clamp(0.0, 1.0)),
             done_bytes: n.downloaded,
             total_bytes: n.total,
@@ -226,6 +243,7 @@ pub fn snapshot() -> Vec<BgDownloadRow> {
             active: false,
             paused: false,
             ready_vpk: None,
+            launch: None,
             section,
             tone,
             speed: None,
@@ -279,6 +297,29 @@ pub fn refresh() {
     cache().lock().unwrap_or_else(|e| e.into_inner()).at = None;
 }
 
+/// What ✕ does on a row.
+pub enum Primary {
+    /// Pause or resume (handled by `act`).
+    Toggle,
+    Launch(String),
+    Retry(String),
+    Nothing,
+}
+
+pub fn primary(row: &BgDownloadRow) -> Primary {
+    match (&row.id, &row.launch) {
+        _ if row.active => Primary::Toggle,
+        (_, Some(tid)) => Primary::Launch(tid.clone()),
+        (Some(id), None) if row.tone == Tone::Bad || row.phase == "dl-phase-cancelled" => Primary::Retry(id.clone()),
+        _ => Primary::Nothing,
+    }
+}
+
+/// ✕ on the row at `cursor`.
+pub fn primary_at(cursor: usize) -> Primary {
+    grouped().get(cursor).map_or(Primary::Nothing, primary)
+}
+
 /// Pause/resume (✕) or cancel (□) the row at `cursor`.
 pub fn act(cursor: usize, cancel: bool) {
     let rows = grouped();
@@ -311,17 +352,18 @@ fn tone_color(tone: Tone) -> egui::Color32 {
     }
 }
 
-fn eta(secs: u64) -> String {
-    match secs {
-        0..60 => format!("{secs}s left"),
-        60..3600 => format!("{}m {:02}s left", secs / 60, secs % 60),
-        _ => format!("{}h {:02}m left", secs / 3600, secs % 3600 / 60),
-    }
+fn eta(lang: Language, secs: u64) -> String {
+    let time = match secs {
+        0..60 => format!("{secs}s"),
+        60..3600 => format!("{}m {:02}s", secs / 60, secs % 60),
+        _ => format!("{}h {:02}m", secs / 3600, secs % 3600 / 60),
+    };
+    lang.tr_args("dl-left", &[("time", &time)])
 }
 
 /// One row as a card: status bar, title + phase pill, progress track, bytes · speed · ETA.
 /// Returns true when tapped.
-fn row_card(ui: &mut egui::Ui, row: &BgDownloadRow, focused: bool) -> bool {
+fn row_card(ui: &mut egui::Ui, lang: Language, row: &BgDownloadRow, focused: bool) -> bool {
     let width = ui.available_width();
     let has_bar = row.fraction.is_some() && row.tone != Tone::Bad;
     let height = if has_bar { 52.0 } else { 40.0 };
@@ -344,7 +386,7 @@ fn row_card(ui: &mut egui::Ui, row: &BgDownloadRow, focused: bool) -> bool {
     let left = rect.left() + 18.0;
     let right = rect.right() - 12.0;
     // phase pill, right-aligned on the title line
-    let pill = painter.layout_no_wrap(row.phase.clone(), font(FONT_MICRO), color);
+    let pill = painter.layout_no_wrap(lang.tr(row.phase), font(FONT_MICRO), color);
     let pill_rect = egui::Rect::from_min_size(
         egui::pos2(right - pill.size().x - 14.0, rect.top() + 6.0),
         egui::vec2(pill.size().x + 14.0, 18.0),
@@ -374,7 +416,7 @@ fn row_card(ui: &mut egui::Ui, row: &BgDownloadRow, focused: bool) -> bool {
     if let Some(speed) = row.speed {
         info.push(format!("{}/s", format_bytes(speed)));
         if row.total_bytes > row.done_bytes {
-            info.push(eta((row.total_bytes - row.done_bytes) / speed.max(1)));
+            info.push(eta(lang, (row.total_bytes - row.done_bytes) / speed.max(1)));
         }
     }
     if let Some(path) = &row.ready_vpk {
@@ -409,21 +451,21 @@ fn row_card(ui: &mut egui::Ui, row: &BgDownloadRow, focused: bool) -> bool {
     response.clicked()
 }
 
-fn section_label(section: Section) -> (&'static str, egui::Color32) {
+fn section_label(lang: Language, section: Section) -> (String, egui::Color32) {
     match section {
-        Section::Active => ("ACTIVE", pal().accent),
-        Section::Queued => ("UP NEXT", pal().warning),
-        Section::Recent => ("RECENT", pal().text_dim),
+        Section::Active => (lang.tr("dl-section-active"), pal().accent),
+        Section::Queued => (lang.tr("dl-section-queued"), pal().warning),
+        Section::Recent => (lang.tr("dl-section-recent"), pal().text_dim),
     }
 }
 
 /// The list with section headers; `cursor` = focused row (None in Settings). Pushes taps as focus commands.
-fn render_list(ui: &mut egui::Ui, rows: &[BgDownloadRow], cursor: Option<usize>, commands: &mut Vec<crate::input::AppCommand>) {
+fn render_list(ui: &mut egui::Ui, lang: Language, rows: &[BgDownloadRow], cursor: Option<usize>, commands: &mut Vec<crate::input::AppCommand>) {
     ui.spacing_mut().item_spacing.y = 4.0;
     let mut last = None;
     for (i, row) in rows.iter().enumerate() {
         if last != Some(row.section) {
-            let (label, color) = section_label(row.section);
+            let (label, color) = section_label(lang, row.section);
             let count = rows.iter().filter(|r| r.section == row.section).count();
             if last.is_some() {
                 ui.add_space(4.0);
@@ -431,21 +473,21 @@ fn render_list(ui: &mut egui::Ui, rows: &[BgDownloadRow], cursor: Option<usize>,
             ui.label(egui::RichText::new(format!("{label}  {count}")).size(FONT_MICRO).strong().color(color));
             last = Some(row.section);
         }
-        if row_card(ui, row, cursor == Some(i)) {
+        if row_card(ui, lang, row, cursor == Some(i)) {
             commands.push(crate::input::AppCommand::DownloadsFocus(i));
         }
     }
 }
 
-fn empty_state(ui: &mut egui::Ui) {
+fn empty_state(ui: &mut egui::Ui, lang: Language) {
     ui.add_space(14.0);
     ui.vertical_centered(|ui| {
         let (r, _) = ui.allocate_exact_size(egui::Vec2::splat(26.0), egui::Sense::hover());
         chrome_icons::paint(ui, ChromeIcon::Downloads, r, pal().text_faint);
         ui.add_space(4.0);
-        ui.label(egui::RichText::new("No background downloads").size(FONT_BODY).color(pal().text_dim));
+        ui.label(egui::RichText::new(lang.tr("dl-empty")).size(FONT_BODY).color(pal().text_dim));
         ui.label(
-            egui::RichText::new("Downloads keep running here even after you close VitaForge.")
+            egui::RichText::new(lang.tr("dl-empty-sub"))
                 .size(FONT_SMALL)
                 .color(pal().text_faint),
         );
@@ -453,14 +495,14 @@ fn empty_state(ui: &mut egui::Ui) {
     ui.add_space(14.0);
 }
 
-fn plugin_badge(ui: &mut egui::Ui) {
-    let (label, color) = match bg_plugin::status() {
-        PluginStatus::Active => ("Plugin active", pal().success),
-        PluginStatus::NeedsReboot => ("Reboot required", pal().warning),
-        PluginStatus::UpdateAvailable => ("Plugin update", pal().accent),
-        PluginStatus::NotInstalled => ("Plugin not installed", pal().danger),
+fn plugin_badge(ui: &mut egui::Ui, lang: Language) {
+    let (key, color) = match bg_plugin::status() {
+        PluginStatus::Active => ("dl-plugin-active", pal().success),
+        PluginStatus::NeedsReboot => ("dl-plugin-reboot", pal().warning),
+        PluginStatus::UpdateAvailable => ("dl-plugin-update", pal().accent),
+        PluginStatus::NotInstalled => ("dl-plugin-missing", pal().danger),
     };
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), font(FONT_MICRO), color);
+    let galley = ui.painter().layout_no_wrap(lang.tr(key), font(FONT_MICRO), color);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(galley.size().x + 26.0, 22.0), egui::Sense::hover());
     ui.painter().rect_filled(rect, 11.0, color.gamma_multiply(0.16));
     ui.painter().circle_filled(egui::pos2(rect.left() + 11.0, rect.center().y), 3.5, color);
@@ -468,25 +510,25 @@ fn plugin_badge(ui: &mut egui::Ui) {
 }
 
 /// Renders the Background Downloads Manager inside a Settings subpage.
-pub fn render(ui: &mut egui::Ui) {
+pub fn render(ui: &mut egui::Ui, lang: Language) {
     ui.horizontal(|ui| {
-        plugin_badge(ui);
+        plugin_badge(ui, lang);
         ui.add_space(8.0);
-        if ui.button("Clear finished").clicked() {
+        if ui.button(lang.tr("dl-clear")).clicked() {
             clear_finished();
         }
     });
     ui.add_space(8.0);
     let rows = grouped();
     if rows.is_empty() {
-        empty_state(ui);
+        empty_state(ui, lang);
     } else {
-        render_list(ui, &rows, None, &mut Vec::new());
+        render_list(ui, lang, &rows, None, &mut Vec::new());
     }
 }
 
 /// Centered glass modal: active downloads, what's up next, and recent results.
-pub fn modal(ctx: &egui::Context, cursor: usize, commands: &mut Vec<crate::input::AppCommand>) {
+pub fn modal(ctx: &egui::Context, lang: Language, cursor: usize, commands: &mut Vec<crate::input::AppCommand>) {
     use crate::app::ui::detail::prompt_chip;
     use crate::input::AppCommand;
     ctx.request_repaint_after(Duration::from_secs(1));
@@ -521,17 +563,20 @@ pub fn modal(ctx: &egui::Context, cursor: usize, commands: &mut Vec<crate::input
                         ui.add_space(4.0);
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 0.0;
-                            ui.label(egui::RichText::new("Downloads").size(FONT_LARGE).strong().color(pal().text));
+                            ui.label(egui::RichText::new(lang.tr("dl-title")).size(FONT_LARGE).strong().color(pal().text));
                             let active = rows.iter().filter(|r| r.section == Section::Active).count();
                             let queued = rows.iter().filter(|r| r.section == Section::Queued).count();
                             let speed: u64 = rows.iter().filter_map(|r| r.speed).sum();
-                            let mut sub = format!("{active} active · {queued} queued");
+                            let mut sub = lang.tr_args(
+                                "dl-summary",
+                                &[("active", &active.to_string()), ("queued", &queued.to_string())],
+                            );
                             if speed > 0 {
                                 sub += &format!(" · {}/s", format_bytes(speed));
                             }
                             ui.label(egui::RichText::new(sub).size(FONT_SMALL).color(pal().text_dim));
                         });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), plugin_badge);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| plugin_badge(ui, lang));
                     });
                     ui.add_space(6.0);
                     egui::ScrollArea::vertical()
@@ -539,34 +584,86 @@ pub fn modal(ctx: &egui::Context, cursor: usize, commands: &mut Vec<crate::input
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             if rows.is_empty() {
-                                empty_state(ui);
+                                empty_state(ui, lang);
                             } else {
-                                render_list(ui, &rows, Some(cursor), commands);
+                                render_list(ui, lang, &rows, Some(cursor), commands);
                             }
                         });
                     ui.add_space(8.0);
                     // actions: only the ones that apply to the focused row
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        if let Some(row) = rows.get(cursor).filter(|r| r.active) {
-                            if prompt_chip(ui, Glyph::Cross, if row.paused { "Resume" } else { "Pause" }, true) {
+                        if let Some(row) = rows.get(cursor) {
+                            let cross = match primary(row) {
+                                Primary::Toggle if row.paused => Some("dl-resume"),
+                                Primary::Toggle => Some("dl-pause"),
+                                Primary::Launch(_) => Some("dl-open"),
+                                Primary::Retry(_) => Some("dl-retry"),
+                                Primary::Nothing => None,
+                            };
+                            if let Some(key) = cross
+                                && prompt_chip(ui, Glyph::Cross, &lang.tr(key), true)
+                            {
                                 commands.push(AppCommand::DownloadsAct(false));
                             }
-                            if prompt_chip(ui, Glyph::Square, "Cancel", false) {
+                            if row.active && prompt_chip(ui, Glyph::Square, &lang.tr("dl-cancel"), false) {
                                 commands.push(AppCommand::DownloadsAct(true));
                             }
                         }
                         if rows.iter().any(|r| r.section == Section::Recent)
-                            && prompt_chip(ui, Glyph::Triangle, "Clear finished", false)
+                            && prompt_chip(ui, Glyph::Triangle, &lang.tr("dl-clear"), false)
                         {
                             commands.push(AppCommand::DownloadsClear);
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if prompt_chip(ui, Glyph::Circle, "Close", false) {
+                            if prompt_chip(ui, Glyph::Circle, &lang.tr("dl-close"), false) {
                                 commands.push(AppCommand::CloseDownloads);
                             }
                         });
                     });
                 });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(active: bool, tone: Tone, phase: &'static str, launch: Option<&str>) -> BgDownloadRow {
+        BgDownloadRow {
+            key: "k".into(),
+            id: Some("j1".into()),
+            title: "T".into(),
+            phase,
+            fraction: None,
+            done_bytes: 0,
+            total_bytes: 0,
+            detail: String::new(),
+            active,
+            paused: false,
+            ready_vpk: None,
+            launch: launch.map(str::to_owned),
+            section: Section::Recent,
+            tone,
+            speed: None,
+        }
+    }
+
+    #[test]
+    fn cross_does_what_the_row_needs() {
+        assert!(matches!(primary(&row(true, Tone::Busy, "dl-phase-downloading", None)), Primary::Toggle));
+        assert!(matches!(primary(&row(false, Tone::Good, "dl-phase-installed", Some("PCSE00001"))), Primary::Launch(t) if t == "PCSE00001"));
+        assert!(matches!(primary(&row(false, Tone::Bad, "dl-phase-failed", None)), Primary::Retry(id) if id == "j1"));
+        assert!(matches!(primary(&row(false, Tone::Paused, "dl-phase-cancelled", None)), Primary::Retry(_)));
+        assert!(matches!(primary(&row(false, Tone::Good, "dl-phase-ready", None)), Primary::Nothing));
+        let foreign = BgDownloadRow { id: None, ..row(false, Tone::Bad, "dl-phase-failed-livearea", None) };
+        assert!(matches!(primary(&foreign), Primary::Nothing));
+    }
+
+    #[test]
+    fn tile_label_mixes_active_and_failed() {
+        let s = QueueSummary { active: 2, failed: 1, progress: Some(0.4) };
+        assert_eq!(s.label(Language::English), "2 active · 40% · 1 failed");
+        assert_eq!(QueueSummary::default().label(Language::Spanish), "Descargas");
+    }
 }

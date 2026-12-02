@@ -27,6 +27,9 @@ void     plat_sleep_ms(uint32_t ms);
 int      plat_list(const char *dir, void (*cb)(const char *name, void *u), void *u);
 /* diagnostic breadcrumb (Vita: appends to bg/worker.log; host: no-op) */
 void     plat_log(const char *tag, int64_t value);
+/* Plugin thread priority: below SceShell's UI threads (lower number = higher priority, user range
+ * 64..191), so unzip/MD5/TLS never freeze the shell, yet above idle so games don't stall downloads. */
+#define BG_PRIO 0xA0
 void    *plat_alloc(size_t n);
 void     plat_free(void *p);
 #endif
