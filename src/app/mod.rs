@@ -2465,7 +2465,15 @@ impl App {
                     }
                 }
                 AppCommand::FlipSortDirection | AppCommand::DownloadsAct(true) => {
-                    crate::app::ui::downloads::act(self.downloads_cursor, true);
+                    use crate::app::ui::downloads;
+                    // □ cancels a running row and removes a finished/failed one
+                    if downloads::grouped().get(self.downloads_cursor).is_some_and(|r| r.active) {
+                        downloads::act(self.downloads_cursor, true);
+                    } else {
+                        downloads::remove(self.downloads_cursor);
+                        let last = downloads::grouped().len().saturating_sub(1);
+                        self.downloads_cursor = self.downloads_cursor.min(last);
+                    }
                     self.audio.play(crate::audio::Sfx::HideModal);
                 }
                 AppCommand::CycleCategoryFilter | AppCommand::DownloadsClear => {

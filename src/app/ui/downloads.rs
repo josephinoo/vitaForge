@@ -103,6 +103,8 @@ pub struct BgDownloadRow {
     pub ready_vpk: Option<String>,
     /// Installed app to open from a finished row.
     pub launch: Option<String>,
+    /// Its native card, `ux0:bgdl/t/<folder>`, when one is known.
+    pub folder: Option<String>,
     pub section: Section,
     pub tone: Tone,
     /// Bytes per second, smoothed; only while bytes are moving.
@@ -193,6 +195,7 @@ pub fn snapshot() -> Vec<BgDownloadRow> {
         } else {
             String::new()
         };
+        let folder = matched_idx.map(|idx| native[idx].folder.clone());
         let tid = job.title_id.trim();
         let launch = (status == Status::Completed
             && job.kind != Kind::VpkOnly
@@ -203,6 +206,7 @@ pub fn snapshot() -> Vec<BgDownloadRow> {
             key: id.clone(),
             ready_vpk: (status == Status::Completed && job.kind == Kind::VpkOnly).then(|| job.dest.clone()),
             launch,
+            folder,
             id: Some(id),
             title: if job.name.is_empty() { "Background job".into() } else { job.name },
             phase,
@@ -232,6 +236,7 @@ pub fn snapshot() -> Vec<BgDownloadRow> {
             ("dl-phase-downloading", Section::Active, Tone::Busy)
         };
         rows.push(BgDownloadRow {
+            folder: Some(n.folder.clone()),
             key: format!("n:{}", n.folder),
             id: None,
             title: if n.title.is_empty() { n.folder } else { n.title },
@@ -336,9 +341,33 @@ pub fn act(cursor: usize, cancel: bool) {
     refresh();
 }
 
-/// △: forgets finished jobs and the failed native cards they left behind.
+/// Removes one finished/failed row: its queue files and, if it failed, its native card.
+/// Goes by what the row shows, because a LiveArea failure never reaches the plugin's state file.
+fn remove_row(row: &BgDownloadRow) {
+    if row.active {
+        return;
+    }
+    if let Some(id) = &row.id {
+        bg_jobs::forget(Path::new(bg_jobs::QUEUE_DIR), id);
+    }
+    if let (Tone::Bad, Some(folder)) = (row.tone, &row.folder) {
+        let _ = std::fs::remove_dir_all(Path::new("ux0:bgdl/t").join(folder));
+    }
+}
+
+/// □ on a finished/failed row.
+pub fn remove(cursor: usize) {
+    if let Some(row) = grouped().get(cursor) {
+        remove_row(row);
+    }
+    refresh();
+}
+
+/// △: everything in RECENT (finished, failed, cancelled), plus leftover failed native cards.
 pub fn clear_finished() {
-    bg_jobs::clear_finished(Path::new(bg_jobs::QUEUE_DIR));
+    for row in grouped().iter().filter(|r| r.section == Section::Recent) {
+        remove_row(row);
+    }
     bg_jobs::cleanup_failed_bgdl(Path::new("ux0:bgdl/t"));
     refresh();
 }
@@ -606,7 +635,8 @@ pub fn modal(ctx: &egui::Context, lang: Language, cursor: usize, commands: &mut 
                             {
                                 commands.push(AppCommand::DownloadsAct(false));
                             }
-                            if row.active && prompt_chip(ui, Glyph::Square, &lang.tr("dl-cancel"), false) {
+                            let square = if row.active { "dl-cancel" } else { "dl-remove" };
+                            if prompt_chip(ui, Glyph::Square, &lang.tr(square), false) {
                                 commands.push(AppCommand::DownloadsAct(true));
                             }
                         }
@@ -643,6 +673,7 @@ mod tests {
             paused: false,
             ready_vpk: None,
             launch: launch.map(str::to_owned),
+            folder: None,
             section: Section::Recent,
             tone,
             speed: None,

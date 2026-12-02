@@ -356,18 +356,6 @@ pub fn list_native_bgdl(bgdl_root: &Path) -> Vec<NativeBgdlEntry> {
     out
 }
 
-/// Removes finished (completed/failed/cancelled) job & state files from the queue dir.
-pub fn clear_finished(dir: &Path) -> usize {
-    let mut removed = 0;
-    for id in list(dir) {
-        if read_state(dir, &id).is_some_and(|s| s.status.is_final()) {
-            forget(dir, &id);
-            removed += 1;
-        }
-    }
-    removed
-}
-
 /// Removes failed native BGDL folders (`status_code == 0x8000_0000` or error bit set) from `ux0:bgdl/t`.
 pub fn cleanup_failed_bgdl(bgdl_root: &Path) -> usize {
     let mut removed = 0;

@@ -482,6 +482,7 @@ dl-phase-finishing = Finalisation
 dl-phase-completed = Terminé
 dl-pause = Pause
 dl-resume = Reprendre
+dl-remove = Retirer
 dl-cancel = Annuler
 dl-clear = Effacer terminés
 dl-close = Fermer
