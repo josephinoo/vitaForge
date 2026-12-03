@@ -3,6 +3,7 @@
 //! 2. Quarter-resolution 2-pass Kawase blur FBO for modals and header glassmorphism.
 //!
 //! Gracefully returns `None` if `libshacccg.suprx` is unavailable on the console.
+#![allow(dead_code)]
 
 use super::vgl::*;
 use std::ffi::CStr;

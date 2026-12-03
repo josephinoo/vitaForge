@@ -63,12 +63,10 @@ fn paint_cover_placeholder(
 
     if is_plugin {
         // Material adaptive-icon vibe: saturated plate + inset squircle (not Vita LiveArea wash).
-        let plate = egui::Color32::from_rgb(0x00, 0x96, 0x88); // teal-700
-        let plate_hi = egui::Color32::from_rgb(0x26, 0xa6, 0x9a);
-        ui.painter().rect_filled(rect, CARD_RADIUS + 2.0, plate.lerp_to_gamma(pal().bg_deep, 0.18));
+        ui.painter().rect_filled(rect, CARD_RADIUS + 2.0, PLUGIN_PLATE.lerp_to_gamma(pal().bg_deep, 0.18));
         let inset = rect.shrink((rect.width().min(rect.height()) * 0.11).clamp(8.0, 16.0));
         let squircle_r = inset.width().min(inset.height()) * 0.28;
-        ui.painter().rect_filled(inset, squircle_r, plate_hi);
+        ui.painter().rect_filled(inset, squircle_r, PLUGIN_PLATE_HI);
         // Soft top highlight band (cheap “elevation”).
         let band = egui::Rect::from_min_max(
             inset.left_top(),

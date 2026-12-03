@@ -243,6 +243,7 @@ impl GlEguiPainter {
     }
 
     /// Runs a 2-pass quarter-resolution Kawase blur on `src_tex` for modal/header glassmorphism.
+    #[allow(dead_code)]
     pub fn blur_texture(&self, src_tex: GLuint) -> Option<GLuint> {
         self.fx.as_ref().map(|fx| fx.blur_texture(src_tex, self.screen_w, self.screen_h))
     }

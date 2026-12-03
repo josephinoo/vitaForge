@@ -81,13 +81,13 @@ pub const SECTIONS: [(Section, &[Row]); 6] = [
             Row::AccountVerifier,
         ],
     ),
-    (Section::General, &[Row::Language, Row::Notifications, Row::SoundEffects, Row::BgDownloadMode, Row::PspTarget, Row::PspStorage]),
+    (Section::General, &[Row::Language, Row::Notifications, Row::SoundEffects, Row::BgDownloadMode, Row::PspTarget]),
     (Section::Appearance, &[Row::Theme]),
     (
         Section::Plugins,
         &[Row::BgDownloadPlugin, Row::BgDownloadsManager, Row::PluginManager, Row::ConfigViewer, Row::ConfigBackups, Row::Profiles, Row::SafeMode, Row::MigrateConfig, Row::Reboot],
     ),
-    (Section::Storage, &[Row::RomsDir(0), Row::RomsDir(1), Row::RomsDir(2), Row::RomsDir(3), Row::RomsDir(4), Row::RomsDir(5), Row::RomsDir(6), Row::RomsDir(7), Row::ClearIcons, Row::ClearCatalog, Row::PurgeAll]),
+    (Section::Storage, &[Row::PspStorage, Row::RomsDir(0), Row::RomsDir(1), Row::RomsDir(2), Row::RomsDir(3), Row::RomsDir(4), Row::RomsDir(5), Row::RomsDir(6), Row::RomsDir(7), Row::ClearIcons, Row::ClearCatalog, Row::PurgeAll]),
     (Section::About, &[]),
 ];
 
@@ -461,6 +461,12 @@ fn content(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCommand
         return;
     }
     for (index, row) in nav.rows().iter().enumerate() {
+        if matches!(row, Row::ClearIcons | Row::PurgeAll) {
+            ui.add_space(6.0);
+            let (sep, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+            ui.painter().rect_filled(sep, 0.0, pal().separator);
+            ui.add_space(6.0);
+        }
         let focused = !nav.rail && index == nav.row;
         let clicked = match row {
             Row::Language => setting_row(ui, ChromeIcon::Languages, lang.language_label(), lang.settings_language_hint(), focused, false, |ui| {
@@ -668,8 +674,8 @@ fn account_section(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<Ap
                     ui.spacing_mut().item_spacing.x = 6.0;
                     // Online green dot
                     let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                    ui.painter().circle_filled(dot_rect.center(), 3.5, egui::Color32::from_rgb(34, 197, 94));
-                    ui.label(egui::RichText::new(lang.tr("auth-online")).size(FONT_SMALL).color(egui::Color32::from_rgb(34, 197, 94)).strong());
+                    ui.painter().circle_filled(dot_rect.center(), 3.5, pal().success);
+                    ui.label(egui::RichText::new(lang.tr("auth-online")).size(FONT_SMALL).color(pal().success).strong());
                     ui.add_space(4.0);
                     ui.label(egui::RichText::new(lang.tr("auth-connected")).size(FONT_SMALL).color(pal().text_dim));
                 });

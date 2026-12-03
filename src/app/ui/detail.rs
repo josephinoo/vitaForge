@@ -604,7 +604,7 @@ pub(crate) fn detail_screen(
                                     rect.center(),
                                     egui::Align2::CENTER_CENTER,
                                     comment.author_name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default(),
-                                    egui::FontId::proportional(avatar * 0.5),
+                                    font(avatar * 0.5),
                                     egui::Color32::WHITE,
                                 );
                                 if is_reply {
@@ -1377,8 +1377,7 @@ fn draw_icon(
     };
     if is_plugin {
         // Match grid: teal adaptive plate + puzzle glyph.
-        let plate = egui::Color32::from_rgb(0x00, 0x96, 0x88);
-        ui.painter().rect_filled(rect, corner_r, plate);
+        ui.painter().rect_filled(rect, corner_r, PLUGIN_PLATE);
         let side = rect.width().min(rect.height()) * 0.48;
         let icon_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(side, side));
         chrome_icons::paint(

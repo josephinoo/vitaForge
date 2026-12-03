@@ -682,7 +682,7 @@ pub(crate) fn tappable_stars(ui: &mut egui::Ui, current: Option<u8>, focused_sta
 
 pub(crate) fn like_button(ui: &mut egui::Ui, liked: bool, likes_count: u32) -> bool {
     let color = if liked {
-        egui::Color32::from_rgb(0xf4, 0x5d, 0x5d)
+        pal().danger
     } else {
         pal().text_dim
     };

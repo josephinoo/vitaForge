@@ -63,6 +63,7 @@ impl Status {
             _ => Status::Failed,
         }
     }
+    #[allow(dead_code)]
     pub fn is_final(self) -> bool {
         matches!(self, Status::Completed | Status::Failed | Status::Cancelled)
     }
@@ -114,6 +115,7 @@ fn write_atomic(target: &Path, body: &str) -> Result<()> {
 }
 
 /// Queues a job; returns its id. The plugin picks it up within ~2 s.
+#[allow(dead_code)]
 pub fn enqueue(dir: &Path, job: &Job) -> Result<String> {
     enqueue_with(dir, job, false)
 }

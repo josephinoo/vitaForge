@@ -880,6 +880,7 @@ pub struct App {
     /// Focused item while the report picker is open: a category, then Cancel, then Submit.
     pub report_modal: Option<usize>,
     pub downloads_modal: bool,
+    pub bg_plugin_prompt: Option<crate::data::settings::BackgroundDownloadMode>,
     pub downloads_cursor: usize,
     pub filter_picker: Option<FilterPicker>,
     /// The checked category.
@@ -1173,6 +1174,7 @@ impl App {
             report_notice: None,
             report_modal: None,
             downloads_modal: false,
+            bg_plugin_prompt: None,
             downloads_cursor: 0,
             filter_picker: None,
             report_choice: 0,
@@ -1752,8 +1754,17 @@ impl App {
                 return Ok(());
             }
             Some(Row::BgDownloadMode) => {
+                use crate::data::settings::BackgroundDownloadMode;
+                use crate::install::bg_plugin::{self, PluginStatus};
                 let next = crate::data::settings::load().bg_download_mode.cycle();
-                crate::data::settings::set_bg_download_mode(next);
+                if next != BackgroundDownloadMode::Off
+                    && matches!(bg_plugin::status(), PluginStatus::NotInstalled | PluginStatus::UpdateAvailable)
+                {
+                    self.bg_plugin_prompt = Some(next);
+                    self.audio.play(crate::audio::Sfx::ShowModal);
+                } else {
+                    crate::data::settings::set_bg_download_mode(next);
+                }
                 return Ok(());
             }
             Some(Row::BgDownloadPlugin) => {
@@ -1763,13 +1774,8 @@ impl App {
                         self.tai_notice = Some("Already installed — use Plugin Manager to disable".to_owned());
                     }
                     PluginStatus::NotInstalled | PluginStatus::UpdateAvailable => {
-                        let result = bg_plugin::install_or_update();
-                        bg_plugin::invalidate();
-                        let notice = match &result {
-                            Ok(()) => "Background plugin updated — reboot to apply".to_owned(),
-                            Err(err) => format!("{err:#}"),
-                        };
-                        self.tai_finish(result, notice);
+                        self.bg_plugin_prompt = Some(crate::data::settings::load().bg_download_mode);
+                        self.audio.play(crate::audio::Sfx::ShowModal);
                     }
                 }
                 return Ok(());
@@ -2417,6 +2423,32 @@ impl App {
         }
         if self.verify_modal.is_some() {
             self.handle_verify_modal(command);
+            return Ok(());
+        }
+        if let Some(target_mode) = self.bg_plugin_prompt {
+            match command {
+                AppCommand::Input(InputCommand::Confirm) => {
+                    self.bg_plugin_prompt = None;
+                    self.audio.play(crate::audio::Sfx::HideModal);
+                    let result = crate::install::bg_plugin::install_or_update();
+                    crate::install::bg_plugin::invalidate();
+                    if result.is_ok() {
+                        crate::data::settings::set_bg_download_mode(target_mode);
+                        self.tai_finish(Ok(()), "Background plugin installed — rebooting...".to_owned());
+                        if let Err(err) = crate::install::lifecycle::reboot() {
+                            let reason = format!("{err:#}");
+                            self.tai_notice = Some(self.lang.tr_args("tai-reboot-failed", &[("reason", &reason)]));
+                        }
+                    } else {
+                        self.tai_finish(result, String::new());
+                    }
+                }
+                AppCommand::Input(InputCommand::Back) => {
+                    self.bg_plugin_prompt = None;
+                    self.audio.play(crate::audio::Sfx::HideModal);
+                }
+                _ => {}
+            }
             return Ok(());
         }
         if self.downloads_modal {

@@ -115,6 +115,7 @@ pub fn install_or_update() -> Result<()> {
 }
 
 /// Removes `vitaforge_bg.suprx` from `config.txt` and deletes the binary.
+#[allow(dead_code)]
 pub fn uninstall() -> Result<()> {
     let store = tai::store::Store::system();
     let _ = store.edit("uninstall vitaforge_bg.suprx", |config| {
@@ -125,7 +126,7 @@ pub fn uninstall() -> Result<()> {
             .map(|e| e.line)
             .collect();
         for line in lines.into_iter().rev() {
-            config.remove(line);
+            let _ = config.remove(line);
         }
         Ok(())
     });
