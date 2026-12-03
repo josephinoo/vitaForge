@@ -104,7 +104,7 @@ int dl_get(const char *url, const char *part, dl_progress cb, void *user, int *s
 	plat_log("status", code);
 	if (status) *status = code;
 	if (code == 416) { rc = DL_OK; goto done; }
-	if (code >= 500) goto done;
+	if (code >= 500 || code == 408 || code == 429) goto done;
 	if (code != 200 && code != 206) { rc = DL_E_HTTP; goto done; }
 	if (code == 200 && have > 0) { plat_remove(part); have = 0; }
 

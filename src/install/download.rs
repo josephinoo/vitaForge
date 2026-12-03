@@ -137,7 +137,35 @@ const MAX_ATTEMPTS: u32 = 5;
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const STALL_TIMEOUT: Duration = Duration::from_secs(10);
 pub const PARALLEL_PARTS: usize = 4;
-const MIN_PARALLEL_BYTES: u64 = 4 * 1024 * 1024;
+const MIN_PARALLEL_BYTES: u64 = 1024 * 1024;
+const MID_PARALLEL_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Picks 1 / 2 / PARALLEL_PARTS streams based on remote size so small files avoid range overhead.
+pub fn adaptive_parts(total: u64) -> usize {
+    if total < MIN_PARALLEL_BYTES {
+        1
+    } else if total < MID_PARALLEL_BYTES {
+        2.min(PARALLEL_PARTS)
+    } else {
+        PARALLEL_PARTS
+    }
+}
+
+/// Extracts a strong `If-Range` validator (`ETag` without weak `W/` prefix, else `Last-Modified`).
+fn extract_validator(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    if let Some(etag) = headers.get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()) {
+        let etag = etag.trim();
+        if !etag.is_empty() && !etag.starts_with("W/") {
+            return Some(etag.to_owned());
+        }
+    }
+    headers
+        .get(reqwest::header::LAST_MODIFIED)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
 
 pub fn split_ranges(total: u64, parts: usize) -> Vec<(u64, u64)> {
     if total == 0 || parts == 0 {
@@ -157,6 +185,7 @@ pub fn split_ranges(total: u64, parts: usize) -> Vec<(u64, u64)> {
 struct ParallelProbe {
     final_url: String,
     total: u64,
+    validator: Option<String>,
 }
 
 async fn probe_parallel(url: &str) -> Option<ParallelProbe> {
@@ -199,14 +228,17 @@ async fn probe_parallel_once(url: &str) -> std::result::Result<ParallelProbe, (b
     if total < MIN_PARALLEL_BYTES {
         return Err((false, format!("only {total} bytes, not worth splitting")));
     }
+    let validator = extract_validator(resp.headers());
     Ok(ParallelProbe {
         final_url: resp.url().as_str().to_owned(),
         total,
+        validator,
     })
 }
 
 async fn fetch_range_part(
     url: &str,
+    validator: Option<&str>,
     dest: &Path,
     start: u64,
     end: u64,
@@ -244,13 +276,17 @@ async fn fetch_range_part(
             return Ok(());
         }
         wait_for_network(tx, cancel, crate::net::is_online).await?;
-        let resp = match crate::net::client()
+        let mut req = crate::net::client()
             .get(url)
-            .header("Range", format!("bytes={pos}-{end}"))
-            .send()
-            .await
-        {
+            .header("Range", format!("bytes={pos}-{end}"));
+        if let Some(v) = validator {
+            req = req.header(reqwest::header::IF_RANGE, v);
+        }
+        let resp = match req.send().await {
             Ok(r) if r.status() == reqwest::StatusCode::PARTIAL_CONTENT => r,
+            Ok(r) if r.status() == reqwest::StatusCode::OK && validator.is_some() => {
+                bail!("remote file changed during download (If-Range rejected)");
+            }
             Ok(r) => {
                 if r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
                     let wait = r.headers().get(reqwest::header::RETRY_AFTER)
@@ -750,15 +786,16 @@ async fn fetch_file_from(
     if probe.is_none() {
         crate::install::log_file("parallel: range probe failed, using one connection");
     }
-    let ranges = probe.as_ref().map(|p| split_ranges(p.total, PARALLEL_PARTS));
+    let part_count = probe.as_ref().map_or(PARALLEL_PARTS, |p| adaptive_parts(p.total));
+    let ranges = probe.as_ref().map(|p| split_ranges(p.total, part_count));
     // A single-stream partial longer than part 0 can't be split; finish it as one stream.
     let fits = ranges.as_ref().is_some_and(|r| {
-        r.len() == PARALLEL_PARTS
+        r.len() == part_count
             && std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0) <= r[0].1 + 1
     });
     let complete_parts = ranges.as_ref().is_some_and(|r| {
-        r.len() == PARALLEL_PARTS
-            && (0..PARALLEL_PARTS).all(|i| downloaded_len_of(dest, i) == r[i].1 - r[i].0 + 1 || i == 0)
+        r.len() == part_count
+            && (0..part_count).all(|i| downloaded_len_of(dest, i) == r[i].1 - r[i].0 + 1 || i == 0)
             && part_path(dest, 1).exists()
     });
     if let (Some(probe), Some(ranges), true) = (probe.as_ref(), ranges.as_ref(), complete_parts && !fits) {
@@ -783,15 +820,17 @@ async fn fetch_file_from(
     }
     if let (Some(probe), Some(ranges), true) = (probe, ranges, fits) {
         let base = downloaded_len(dest);
-        crate::install::log_file(&format!("parallel: {PARALLEL_PARTS} part files, resuming at {base} bytes"));
+        crate::install::log_file(&format!("parallel: {part_count} part files, resuming at {base} bytes"));
         let received = std::sync::atomic::AtomicU64::new(base);
         let last_sent_ms = std::sync::atomic::AtomicU64::new(0);
         let started_at = Instant::now();
-        let parts: Vec<_> = (0..PARALLEL_PARTS).map(|i| part_path(dest, i)).collect();
+        let parts: Vec<_> = (0..part_count).map(|i| part_path(dest, i)).collect();
         let starts: Vec<u64> = ranges.iter().map(|r| r.0).collect();
+        let validator = probe.validator.as_deref();
         let futs = ranges.into_iter().zip(&parts).map(|((start, end), part)| {
             fetch_range_part(
                 &probe.final_url,
+                validator,
                 part,
                 start,
                 end,
@@ -1104,5 +1143,20 @@ mod tests {
         let sink = FileSink::open(&path).unwrap();
         assert_eq!(sink.resume_offset(), 11);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn adaptive_parts_scales_with_size() {
+        assert_eq!(adaptive_parts(512 * 1024), 1);
+        assert_eq!(adaptive_parts(2 * 1024 * 1024), 2);
+        assert_eq!(adaptive_parts(16 * 1024 * 1024), PARALLEL_PARTS);
+    }
+    #[test]
+    fn extract_validator_prefers_strong_etag_over_last_modified() {
+        let mut h = reqwest::header::HeaderMap::new();
+        h.insert(reqwest::header::ETAG, "\"abc\"".parse().unwrap());
+        h.insert(reqwest::header::LAST_MODIFIED, "Wed, 21 Oct 2026 07:28:00 GMT".parse().unwrap());
+        assert_eq!(extract_validator(&h).as_deref(), Some("\"abc\""));
+        h.insert(reqwest::header::ETAG, "W/\"weak\"".parse().unwrap());
+        assert_eq!(extract_validator(&h).as_deref(), Some("Wed, 21 Oct 2026 07:28:00 GMT"));
     }
 }

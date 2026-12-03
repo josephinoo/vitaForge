@@ -380,6 +380,7 @@ pub fn clear_finished() {
         remove_row(row);
     }
     bg_jobs::cleanup_failed_bgdl(Path::new("ux0:bgdl/t"));
+    bg_jobs::cleanup_orphaned_parts(Path::new(bg_jobs::QUEUE_DIR));
     refresh();
 }
 

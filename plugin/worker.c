@@ -169,11 +169,14 @@ static void run(void)
 		set(JS_DOWNLOADING, NULL);
 		while (tries < MAX_TRIES) {
 			if (cancel_requested()) goto interrupted;
+			uint64_t before = C.st.downloaded;
 			plat_log("dl_get start try", tries);
 			rc = dl_get(C.job.url, part, dl_cb, NULL, &http);
 			plat_log("dl_get rc", rc);
 			if (rc == DL_OK || rc == DL_E_HTTP || rc == DL_E_CANCEL || rc == DL_E_IO) break;
-			tries++;
+			/* Forward progress resets the retry budget so sleep/Wi-Fi blips on big files never give up early. */
+			if (C.st.downloaded > before) tries = 0;
+			else tries++;
 			for (int s = 0; s < (2 << tries) && s < 60; s++) { /* 4,8,16,32,60 s, interruptible */
 				plat_sleep_ms(1000);
 				if (cancel_requested()) goto interrupted;

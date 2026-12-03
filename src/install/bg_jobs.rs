@@ -369,6 +369,27 @@ pub fn cleanup_failed_bgdl(bgdl_root: &Path) -> usize {
     removed
 }
 
+/// Removes leftover `.part` / `.vfpart` files in `queue_dir` that do not belong to any active job.
+pub fn cleanup_orphaned_parts(queue_dir: &Path) -> usize {
+    let active_dests: std::collections::HashSet<String> = list(queue_dir)
+        .into_iter()
+        .filter_map(|id| read_job(queue_dir, &id).map(|j| j.dest))
+        .collect();
+    let Ok(entries) = std::fs::read_dir(queue_dir) else { return 0 };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        let base = s.strip_suffix(".part").or_else(|| s.strip_suffix(".vfpart"));
+        let Some(base) = base else { continue };
+        let kept = active_dests.iter().any(|d| d.ends_with(base));
+        if !kept && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
