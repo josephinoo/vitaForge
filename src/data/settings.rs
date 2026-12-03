@@ -52,6 +52,33 @@ impl PspStorage {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundDownloadMode {
+    #[default]
+    Off,
+    DownloadOnly,
+    DownloadAndInstall,
+}
+
+impl BackgroundDownloadMode {
+    pub const fn cycle(self) -> Self {
+        match self {
+            Self::DownloadAndInstall => Self::DownloadOnly,
+            Self::DownloadOnly => Self::Off,
+            Self::Off => Self::DownloadAndInstall,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::DownloadAndInstall => "Download & Install",
+            Self::DownloadOnly => "Download Only",
+            Self::Off => "Off (In-App)",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default)]
@@ -75,6 +102,8 @@ pub struct Settings {
     pub psp_install_target: PspInstallTarget,
     #[serde(default)]
     pub psp_storage: PspStorage,
+    #[serde(default)]
+    pub bg_download_mode: BackgroundDownloadMode,
 }
 
 const fn default_install_notifications() -> bool { true }
@@ -94,6 +123,7 @@ impl Default for Settings {
             roms_dirs: Default::default(),
             psp_install_target: PspInstallTarget::default(),
             psp_storage: PspStorage::default(),
+            bg_download_mode: BackgroundDownloadMode::default(),
         }
     }
 }
@@ -108,6 +138,31 @@ pub fn set_psp_storage(storage: PspStorage) {
     let mut settings = load();
     settings.psp_storage = storage;
     save(&settings);
+}
+
+pub fn set_bg_download_mode(mode: BackgroundDownloadMode) {
+    let mut settings = load();
+    settings.bg_download_mode = mode;
+    save(&settings);
+    BG_MODE.store(mode as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// u8::MAX = not read yet.
+static BG_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+
+/// The saved mode without touching the disk after the first call (Settings draws it every frame).
+pub fn bg_download_mode() -> BackgroundDownloadMode {
+    use std::sync::atomic::Ordering::Relaxed;
+    match BG_MODE.load(Relaxed) {
+        0 => BackgroundDownloadMode::Off,
+        1 => BackgroundDownloadMode::DownloadOnly,
+        2 => BackgroundDownloadMode::DownloadAndInstall,
+        _ => {
+            let mode = load().bg_download_mode;
+            BG_MODE.store(mode as u8, Relaxed);
+            mode
+        }
+    }
 }
 
 pub fn set_language(language: crate::app::i18n::Language) {

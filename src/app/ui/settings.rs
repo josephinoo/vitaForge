@@ -32,6 +32,7 @@ pub enum Row {
     SoundEffects,
     PspTarget,
     PspStorage,
+    BgDownloadMode,
     Theme,
     /// Index into `roms::ROM_CONSOLES`.
     RomsDir(u8),
@@ -39,6 +40,8 @@ pub enum Row {
     ClearCatalog,
     PurgeAll,
     PluginManager,
+    BgDownloadPlugin,
+    BgDownloadsManager,
     ConfigViewer,
     ConfigBackups,
     Profiles,
@@ -59,6 +62,8 @@ pub enum SubPage {
     Backups,
     /// Saved plugin setups: save the current one, apply or delete another.
     Profiles,
+    /// Background downloads queue & native LiveArea BGDL manager.
+    Downloads,
 }
 
 /// Sections in rail order with the focusable rows each one holds.
@@ -76,13 +81,13 @@ pub const SECTIONS: [(Section, &[Row]); 6] = [
             Row::AccountVerifier,
         ],
     ),
-    (Section::General, &[Row::Language, Row::Notifications, Row::SoundEffects, Row::PspTarget, Row::PspStorage]),
+    (Section::General, &[Row::Language, Row::Notifications, Row::SoundEffects, Row::BgDownloadMode, Row::PspTarget]),
     (Section::Appearance, &[Row::Theme]),
     (
         Section::Plugins,
-        &[Row::PluginManager, Row::ConfigViewer, Row::ConfigBackups, Row::Profiles, Row::SafeMode, Row::MigrateConfig, Row::Reboot],
+        &[Row::BgDownloadPlugin, Row::BgDownloadsManager, Row::PluginManager, Row::ConfigViewer, Row::ConfigBackups, Row::Profiles, Row::SafeMode, Row::MigrateConfig, Row::Reboot],
     ),
-    (Section::Storage, &[Row::RomsDir(0), Row::RomsDir(1), Row::RomsDir(2), Row::RomsDir(3), Row::RomsDir(4), Row::RomsDir(5), Row::RomsDir(6), Row::RomsDir(7), Row::ClearIcons, Row::ClearCatalog, Row::PurgeAll]),
+    (Section::Storage, &[Row::PspStorage, Row::RomsDir(0), Row::RomsDir(1), Row::RomsDir(2), Row::RomsDir(3), Row::RomsDir(4), Row::RomsDir(5), Row::RomsDir(6), Row::RomsDir(7), Row::ClearIcons, Row::ClearCatalog, Row::PurgeAll]),
     (Section::About, &[]),
 ];
 
@@ -155,7 +160,7 @@ impl SettingsNav {
         match self.sub {
             Some(SubPage::Language) => Language::ALL.len(),
             Some(SubPage::Theme) => ThemeId::ALL.len(),
-            Some(SubPage::Plugins | SubPage::Config | SubPage::Backups | SubPage::Profiles) => self.list_len,
+            Some(SubPage::Plugins | SubPage::Config | SubPage::Backups | SubPage::Profiles | SubPage::Downloads) => self.list_len,
             None => 0,
         }
     }
@@ -423,6 +428,10 @@ fn content(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCommand
             config_view(ui, view);
             return;
         }
+        Some(SubPage::Downloads) => {
+            crate::app::ui::downloads::render(ui, view.lang);
+            return;
+        }
         Some(SubPage::Backups) => {
             backup_list(ui, view, commands);
             return;
@@ -452,6 +461,12 @@ fn content(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCommand
         return;
     }
     for (index, row) in nav.rows().iter().enumerate() {
+        if matches!(row, Row::ClearIcons | Row::PurgeAll) {
+            ui.add_space(6.0);
+            let (sep, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+            ui.painter().rect_filled(sep, 0.0, pal().separator);
+            ui.add_space(6.0);
+        }
         let focused = !nav.rail && index == nav.row;
         let clicked = match row {
             Row::Language => setting_row(ui, ChromeIcon::Languages, lang.language_label(), lang.settings_language_hint(), focused, false, |ui| {
@@ -557,6 +572,53 @@ fn content(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCommand
                     }
                 })
             }
+            Row::BgDownloadMode => {
+                let mode = crate::data::settings::bg_download_mode();
+                setting_row(
+                    ui,
+                    ChromeIcon::Downloads,
+                    "Background Downloads",
+                    "Download & install VPKs and Game Data in the background",
+                    focused,
+                    false,
+                    |ui| {
+                        value(ui, mode.label());
+                    },
+                )
+            }
+            Row::BgDownloadPlugin => {
+                use crate::install::bg_plugin::{self, PluginStatus};
+                let (label, color) = match bg_plugin::status() {
+                    PluginStatus::Active => ("Active", pal().success),
+                    PluginStatus::NeedsReboot => ("Reboot required", pal().warning),
+                    PluginStatus::UpdateAvailable => ("Update available", pal().accent),
+                    PluginStatus::NotInstalled => ("Install", pal().accent),
+                };
+                setting_row(
+                    ui,
+                    ChromeIcon::Downloads,
+                    "Background Downloads Plugin",
+                    "Download & install VPKs and Game Data via LiveArea",
+                    focused,
+                    false,
+                    |ui| {
+                        pill(ui, label, color, None);
+                    },
+                )
+            }
+            Row::BgDownloadsManager => {
+                setting_row(
+                    ui,
+                    ChromeIcon::Downloads,
+                    "Downloads Manager",
+                    "View, pause, cancel or clean up background downloads",
+                    focused,
+                    false,
+                    |ui| {
+                        chevron(ui);
+                    },
+                )
+            }
             Row::Reboot => {
                 let plugins = &view.plugins;
                 setting_row(ui, ChromeIcon::Recent, &lang.tr("settings-reboot"), &lang.tr("settings-reboot-hint"), focused, true, |ui| {
@@ -612,8 +674,8 @@ fn account_section(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<Ap
                     ui.spacing_mut().item_spacing.x = 6.0;
                     // Online green dot
                     let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                    ui.painter().circle_filled(dot_rect.center(), 3.5, egui::Color32::from_rgb(34, 197, 94));
-                    ui.label(egui::RichText::new(lang.tr("auth-online")).size(FONT_SMALL).color(egui::Color32::from_rgb(34, 197, 94)).strong());
+                    ui.painter().circle_filled(dot_rect.center(), 3.5, pal().success);
+                    ui.label(egui::RichText::new(lang.tr("auth-online")).size(FONT_SMALL).color(pal().success).strong());
                     ui.add_space(4.0);
                     ui.label(egui::RichText::new(lang.tr("auth-connected")).size(FONT_SMALL).color(pal().text_dim));
                 });

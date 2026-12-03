@@ -185,7 +185,9 @@ impl GlEguiPainter {
                 white.as_ptr() as *const _,
             );
         }
-        self.fx = super::gl_fx::GlFx::try_init(screen_w, screen_h);
+        // shortcut: runtime Cg compilation via libshacccg/vitashark aborts with C2-12828-1 on real Vita
+        // under our 192 MiB newlib heap; upgrade to precompiled GXP binaries (like VERTEX_SHADER/FRAGMENT_SHADER).
+        self.fx = None;
         self.initialized = true;
         Ok(())
     }
@@ -241,6 +243,7 @@ impl GlEguiPainter {
     }
 
     /// Runs a 2-pass quarter-resolution Kawase blur on `src_tex` for modal/header glassmorphism.
+    #[allow(dead_code)]
     pub fn blur_texture(&self, src_tex: GLuint) -> Option<GLuint> {
         self.fx.as_ref().map(|fx| fx.blur_texture(src_tex, self.screen_w, self.screen_h))
     }

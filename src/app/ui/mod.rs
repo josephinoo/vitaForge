@@ -1,6 +1,7 @@
 pub mod chat;
 pub mod chrome_icons;
 pub mod detail;
+pub mod downloads;
 pub mod footer;
 pub mod grid;
 pub mod header;
@@ -159,6 +160,14 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
     if let Some(picker) = app.filter_picker {
         filter_picker_modal(ctx, app, picker, &mut commands);
     }
+    if app.downloads_modal {
+        downloads::modal(ctx, app.lang, app.downloads_cursor, &mut commands);
+    }
+    if app.bg_plugin_prompt.is_some() {
+        let is_update = crate::install::bg_plugin::status()
+            == crate::install::bg_plugin::PluginStatus::UpdateAvailable;
+        bg_plugin_modal(ctx, is_update, &mut commands);
+    }
     app.icons.maintain(ctx);
     if app.icons.rate_limited_for().is_some() {
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
@@ -187,6 +196,94 @@ fn shown_progress(job: &crate::app::InstallJob) -> &crate::install::Progress {
     } else {
         &job.progress
     }
+}
+
+fn bg_plugin_modal(ctx: &egui::Context, is_update: bool, commands: &mut Vec<AppCommand>) {
+    use crate::input::InputCommand;
+    egui::Area::new(egui::Id::new("bg_plugin_modal_scrim"))
+        .fixed_pos(egui::Pos2::ZERO)
+        .order(egui::Order::Middle)
+        .show(ctx, |ui| {
+            let screen = ui.ctx().screen_rect();
+            let (bg, response) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            ui.painter()
+                .rect_filled(bg, 0.0, egui::Color32::from_black_alpha(175));
+            if response.clicked() {
+                commands.push(AppCommand::Input(InputCommand::Back));
+            }
+        });
+    egui::Area::new(egui::Id::new("bg_plugin_modal"))
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            egui::Frame::window(&ctx.style())
+                .fill(theme::glass_modal(theme::pal().bg_card))
+                .stroke(egui::Stroke::new(1.5_f32, theme::pal().accent))
+                .corner_radius(theme::RADIUS_LG)
+                .inner_margin(egui::vec2(28.0, 20.0))
+                .show(ui, |ui| {
+                    ui.set_width(400.0);
+                    ui.vertical_centered(|ui| {
+                        let title = if is_update {
+                            "Update Background Plugin"
+                        } else {
+                            "Install Background Plugin"
+                        };
+                        ui.label(
+                            egui::RichText::new(title)
+                                .size(theme::FONT_LARGE)
+                                .strong()
+                                .color(theme::pal().text),
+                        );
+                        ui.add_space(10.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Installs vitaforge_bg.suprx into ur0:tai/ with an automatic backup of config.txt so downloads continue after closing VitaForge. A console reboot is required.",
+                            )
+                            .size(theme::FONT_BODY)
+                            .color(theme::pal().text_dim),
+                        );
+                        ui.add_space(18.0);
+                        ui.horizontal(|ui| {
+                            let confirm = if is_update {
+                                "✕ Update & Reboot"
+                            } else {
+                                "✕ Install & Reboot"
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(confirm)
+                                            .size(theme::FONT_BODY)
+                                            .strong()
+                                            .color(theme::pal().text),
+                                    )
+                                    .fill(theme::pal().accent)
+                                    .corner_radius(theme::RADIUS_SM),
+                                )
+                                .clicked()
+                            {
+                                commands.push(AppCommand::Input(InputCommand::Confirm));
+                            }
+                            ui.add_space(12.0);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("○ Cancel")
+                                            .size(theme::FONT_BODY)
+                                            .color(theme::pal().text_dim),
+                                    )
+                                    .fill(theme::pal().bg_card_hover)
+                                    .corner_radius(theme::RADIUS_SM),
+                                )
+                                .clicked()
+                            {
+                                commands.push(AppCommand::Input(InputCommand::Back));
+                            }
+                        });
+                    });
+                });
+        });
 }
 
 fn self_update_modal(
@@ -290,7 +387,7 @@ fn filter_picker_modal(
                     ui.set_width(360.0);
                     ui.label(egui::RichText::new(title).size(FONT_LARGE).strong().color(pal().text));
                     ui.add_space(6.0);
-                    egui::ScrollArea::vertical().max_height(344.0).show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(344.0).auto_shrink([false, true]).show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         for row in 0..=options.len() {
                             let label = match row.checked_sub(1).map(|i| &options[i]) {
@@ -664,7 +761,7 @@ fn platform_pill(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
         ui.painter().rect_stroke(
             rect,
             13.0,
-            egui::Stroke::new(1.0, pal().separator),
+            egui::Stroke::new(1.0_f32, pal().separator),
             egui::StrokeKind::Inside,
         );
     }

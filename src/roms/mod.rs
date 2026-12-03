@@ -259,6 +259,23 @@ pub async fn download_rom(
     let dest = storage_dir.join(file_name);
 
     let _ = tx.send(crate::install::Progress::Resolving);
+    let extract_dir = file_name
+        .to_ascii_lowercase()
+        .ends_with(".zip")
+        .then_some(storage_dir);
+    if crate::install::try_queue_native_bg_rom(
+        &entry.title,
+        &entry.download_url,
+        entry.size,
+        &dest,
+        extract_dir,
+        entry.icon_url.as_deref(),
+    )
+    .await?
+    {
+        let _ = tx.send(crate::install::Progress::Queued);
+        return Ok(dest);
+    }
     crate::install::download::fetch_file(
         &entry.download_url,
         &dest,

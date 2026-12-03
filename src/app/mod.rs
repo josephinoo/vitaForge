@@ -46,6 +46,7 @@ pub enum HomeLeadFocus {
     Banner,
     Updates,
     Library,
+    Downloads,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -184,10 +185,11 @@ impl CatalogState {
         if unchanged {
             return;
         }
+        let selected_id = self.selected_app_id();
         self.apps = apps;
         self.sorted_indices = self.sort_order_indices();
         self.recompute_dropdown_counts();
-        self.refresh_filter_preserving_selection();
+        self.refresh_filter_preserving_id(selected_id);
     }
     fn apply_store_tab(&mut self, tab: StoreTab, installed: &crate::install::installed::InstalledIndex) {
         self.tab = tab;
@@ -258,7 +260,7 @@ impl CatalogState {
         app.name_lower.contains(query)
             || app.author_lower.contains(query)
             || app.titleid_lower.contains(query)
-            || (app.platform == data::Platform::Theme && app.description_lower.contains(query))
+            || app.description_lower.contains(query)
             || app.genres.iter().any(|genre| {
                 if genre.is_ascii() && query.is_ascii() {
                     let mut b_iter = genre.as_bytes().windows(query.len());
@@ -339,14 +341,19 @@ impl CatalogState {
         self.recompute_dropdown_counts();
         self.refresh_filter();
     }
-    fn refresh_filter_preserving_selection(&mut self) {
-        let old_selected = self.selected;
-        let selected_id = self
-            .selection_active
+    fn selected_app_id(&self) -> Option<String> {
+        self.selection_active
             .then(|| self.filtered_indices.get(self.selected).copied())
             .flatten()
             .and_then(|idx| self.apps.get(idx))
-            .map(|app| app.id.clone());
+            .map(|app| app.id.clone())
+    }
+    fn refresh_filter_preserving_selection(&mut self) {
+        let selected_id = self.selected_app_id();
+        self.refresh_filter_preserving_id(selected_id);
+    }
+    fn refresh_filter_preserving_id(&mut self, selected_id: Option<String>) {
+        let old_selected = self.selected;
         self.refresh_filter();
         if let Some(id) = selected_id {
             if let Some(pos) = self.filtered_indices.iter().position(|&idx| self.apps[idx].id == id) {
@@ -588,6 +595,8 @@ impl CatalogState {
         }
         if group == ContentTypeGroup::Home {
             // Home is always everything, newest first: no filter picked elsewhere follows you here.
+            self.search_query.clear();
+            self.search_requested = false;
             self.category_filter = None;
             self.genre_filter = None;
             self.favorites_filter = false;
@@ -878,6 +887,9 @@ pub struct App {
     pub report_notice: Option<String>,
     /// Focused item while the report picker is open: a category, then Cancel, then Submit.
     pub report_modal: Option<usize>,
+    pub downloads_modal: bool,
+    pub bg_plugin_prompt: Option<crate::data::settings::BackgroundDownloadMode>,
+    pub downloads_cursor: usize,
     pub filter_picker: Option<FilterPicker>,
     /// The checked category.
     pub report_choice: usize,
@@ -1169,6 +1181,9 @@ impl App {
             uninstall_rx: None,
             report_notice: None,
             report_modal: None,
+            downloads_modal: false,
+            bg_plugin_prompt: None,
+            downloads_cursor: 0,
             filter_picker: None,
             report_choice: 0,
             report_entry: false,
@@ -1608,11 +1623,17 @@ impl App {
                         AppState::Catalog(catalog) => {
                             catalog.replace_apps(apps);
                             self.installed.force_refresh(ctx, &catalog.apps);
+                            if catalog.tab != StoreTab::Categories {
+                                catalog.apply_install_filter(&self.installed, catalog.tab == StoreTab::Updates);
+                            }
                             self.icons.precache_background(precache_catalog_urls(catalog));
                         }
                         AppState::Detail { previous, .. } | AppState::Settings { previous, .. } => {
                             previous.replace_apps(apps);
                             self.installed.force_refresh(ctx, &previous.apps);
+                            if previous.tab != StoreTab::Categories {
+                                previous.apply_install_filter(&self.installed, previous.tab == StoreTab::Updates);
+                            }
                         }
                     }
                     ctx.request_repaint();
@@ -1683,6 +1704,9 @@ impl App {
                     Ok(())
                 }
                 SubPage::Config => Ok(()),
+                SubPage::Downloads => {
+                    return Ok(());
+                }
                 SubPage::Backups => {
                     self.tai_restore(index);
                     Ok(())
@@ -1741,6 +1765,38 @@ impl App {
                     let notice = self.lang.tr("tai-migrated");
                     self.tai_finish(result, notice);
                 }
+                return Ok(());
+            }
+            Some(Row::BgDownloadMode) => {
+                use crate::data::settings::BackgroundDownloadMode;
+                use crate::install::bg_plugin::{self, PluginStatus};
+                let next = crate::data::settings::load().bg_download_mode.cycle();
+                if next != BackgroundDownloadMode::Off
+                    && matches!(bg_plugin::status(), PluginStatus::NotInstalled | PluginStatus::UpdateAvailable)
+                {
+                    self.bg_plugin_prompt = Some(next);
+                    self.audio.play(crate::audio::Sfx::ShowModal);
+                } else {
+                    crate::data::settings::set_bg_download_mode(next);
+                }
+                return Ok(());
+            }
+            Some(Row::BgDownloadPlugin) => {
+                use crate::install::bg_plugin::{self, PluginStatus};
+                match bg_plugin::status() {
+                    PluginStatus::Active | PluginStatus::NeedsReboot => {
+                        self.tai_notice = Some("Already installed — use Plugin Manager to disable".to_owned());
+                    }
+                    PluginStatus::NotInstalled | PluginStatus::UpdateAvailable => {
+                        self.bg_plugin_prompt = Some(crate::data::settings::load().bg_download_mode);
+                        self.audio.play(crate::audio::Sfx::ShowModal);
+                    }
+                }
+                return Ok(());
+            }
+            Some(Row::BgDownloadsManager) => {
+                nav.sub = Some(SubPage::Downloads);
+                nav.sub_index = 0;
                 return Ok(());
             }
             Some(Row::Reboot) => {
@@ -2383,6 +2439,97 @@ impl App {
             self.handle_verify_modal(command);
             return Ok(());
         }
+        if let Some(target_mode) = self.bg_plugin_prompt {
+            match command {
+                AppCommand::Input(InputCommand::Confirm) => {
+                    self.bg_plugin_prompt = None;
+                    self.audio.play(crate::audio::Sfx::HideModal);
+                    let result = crate::install::bg_plugin::install_or_update();
+                    crate::install::bg_plugin::invalidate();
+                    if result.is_ok() {
+                        crate::data::settings::set_bg_download_mode(target_mode);
+                        self.tai_finish(Ok(()), "Background plugin installed — rebooting...".to_owned());
+                        if let Err(err) = crate::install::lifecycle::reboot() {
+                            let reason = format!("{err:#}");
+                            self.tai_notice = Some(self.lang.tr_args("tai-reboot-failed", &[("reason", &reason)]));
+                        }
+                    } else {
+                        self.tai_finish(result, String::new());
+                    }
+                }
+                AppCommand::Input(InputCommand::Back) => {
+                    self.bg_plugin_prompt = None;
+                    self.audio.play(crate::audio::Sfx::HideModal);
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+        if self.downloads_modal {
+            match command {
+                AppCommand::CloseDownloads
+                | AppCommand::Input(InputCommand::Back) => {
+                    self.downloads_modal = false;
+                    self.audio.play(crate::audio::Sfx::HideModal);
+                }
+                AppCommand::Input(InputCommand::MoveUp) => {
+                    self.downloads_cursor = self.downloads_cursor.saturating_sub(1);
+                    self.audio.play(crate::audio::Sfx::Navigate);
+                }
+                AppCommand::Input(InputCommand::MoveDown) => {
+                    let last = crate::app::ui::downloads::grouped().len().saturating_sub(1);
+                    self.downloads_cursor = (self.downloads_cursor + 1).min(last);
+                    self.audio.play(crate::audio::Sfx::Navigate);
+                }
+                AppCommand::DownloadsFocus(i) => self.downloads_cursor = i,
+                AppCommand::Input(InputCommand::Confirm) | AppCommand::DownloadsAct(false) => {
+                    use crate::app::ui::downloads::{self, Primary};
+                    match downloads::primary_at(self.downloads_cursor) {
+                        Primary::Toggle => {
+                            downloads::act(self.downloads_cursor, false);
+                            self.audio.play(crate::audio::Sfx::Navigate);
+                        }
+                        Primary::Launch(tid) => match crate::install::lifecycle::launch(&tid) {
+                            Ok(()) => std::process::exit(0),
+                            Err(err) => {
+                                eprintln!("launch failed: {err:#}");
+                                crate::install::notify::send(&self.lang.notify_open_failed(&tid));
+                            }
+                        },
+                        Primary::Retry(id) => {
+                            self.audio.play(crate::audio::Sfx::Activation);
+                            let failed = self.lang.tr("dl-retry-failed");
+                            tokio::spawn(async move {
+                                if let Err(err) = crate::install::retry_native_job(id).await {
+                                    crate::install::log_file(&format!("bg retry failed: {err:#}"));
+                                    crate::install::notify::send(&failed);
+                                }
+                                downloads::refresh();
+                            });
+                        }
+                        Primary::Nothing => {}
+                    }
+                }
+                AppCommand::FlipSortDirection | AppCommand::DownloadsAct(true) => {
+                    use crate::app::ui::downloads;
+                    // □ cancels a running row and removes a finished/failed one
+                    if downloads::grouped().get(self.downloads_cursor).is_some_and(|r| r.active) {
+                        downloads::act(self.downloads_cursor, true);
+                    } else {
+                        downloads::remove(self.downloads_cursor);
+                        let last = downloads::grouped().len().saturating_sub(1);
+                        self.downloads_cursor = self.downloads_cursor.min(last);
+                    }
+                    self.audio.play(crate::audio::Sfx::HideModal);
+                }
+                AppCommand::CycleCategoryFilter | AppCommand::DownloadsClear => {
+                    crate::app::ui::downloads::clear_finished();
+                    self.downloads_cursor = 0;
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
         if let Some(selected) = self.report_modal {
             self.handle_report_modal(selected, command);
             return Ok(());
@@ -2392,6 +2539,8 @@ impl App {
         }
         match command {
             AppCommand::PickFilter(_) | AppCommand::CloseFilterPicker => {}
+            // Only meaningful while the downloads modal is open, which handles them above.
+            AppCommand::DownloadsFocus(_) | AppCommand::DownloadsAct(_) | AppCommand::DownloadsClear => {}
             AppCommand::CloseChat
             | AppCommand::ChatActivate(_)
             | AppCommand::SubmitChatText(_)
@@ -3039,6 +3188,7 @@ impl App {
                         }
                         HomeLeadFocus::Updates => self.handle_command(AppCommand::SetStoreTab(StoreTab::Updates)),
                         HomeLeadFocus::Library => self.handle_command(AppCommand::SetStoreTab(StoreTab::Library)),
+                        HomeLeadFocus::Downloads => self.handle_command(AppCommand::OpenDownloads),
                     };
                 }
                 if let AppState::Catalog(catalog) = &mut self.state {
@@ -3208,7 +3358,8 @@ impl App {
                                     if has_updates { HomeLeadFocus::Updates } else { HomeLeadFocus::Library },
                                 )),
                                 (HomeLeadFocus::Updates, InputCommand::MoveLeft)
-                                | (HomeLeadFocus::Library, InputCommand::MoveLeft) => {
+                                | (HomeLeadFocus::Library, InputCommand::MoveLeft)
+                                | (HomeLeadFocus::Downloads, InputCommand::MoveLeft) => {
                                     Some(FocusPane::HomeLead(HomeLeadFocus::Banner))
                                 }
                                 (HomeLeadFocus::Updates, InputCommand::MoveDown) => {
@@ -3217,7 +3368,13 @@ impl App {
                                 (HomeLeadFocus::Library, InputCommand::MoveUp) if has_updates => {
                                     Some(FocusPane::HomeLead(HomeLeadFocus::Updates))
                                 }
-                                (HomeLeadFocus::Banner | HomeLeadFocus::Library, InputCommand::MoveDown)
+                                (HomeLeadFocus::Library, InputCommand::MoveDown) => {
+                                    Some(FocusPane::HomeLead(HomeLeadFocus::Downloads))
+                                }
+                                (HomeLeadFocus::Downloads, InputCommand::MoveUp) => {
+                                    Some(FocusPane::HomeLead(HomeLeadFocus::Library))
+                                }
+                                (HomeLeadFocus::Banner | HomeLeadFocus::Downloads, InputCommand::MoveDown)
                                     if !catalog.filtered_indices.is_empty() =>
                                 {
                                     catalog.selection_active = true;
@@ -3266,7 +3423,7 @@ impl App {
                         {
                             let col = catalog.selected % grid_columns;
                             let lead = if col + 1 == grid_columns {
-                                HomeLeadFocus::Library
+                                HomeLeadFocus::Downloads
                             } else {
                                 HomeLeadFocus::Banner
                             };
@@ -3646,6 +3803,19 @@ impl App {
                 {
                     job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
+            }
+            AppCommand::OpenDownloads => {
+                if self.navigation_locked() {
+                    return Ok(());
+                }
+                self.downloads_modal = true;
+                self.downloads_cursor = 0;
+                crate::app::ui::downloads::refresh();
+                self.audio.play(crate::audio::Sfx::MenuFlyIn);
+            }
+            AppCommand::CloseDownloads => {
+                self.downloads_modal = false;
+                self.audio.play(crate::audio::Sfx::HideModal);
             }
             AppCommand::OpenSettings => {
                 if self.navigation_locked() {
@@ -4308,6 +4478,7 @@ pub(crate) mod sort_tests {
             entry("pkgj-known", "nps", 50_000_000, 0, 0.0, ""),
         ];
         let mut catalog = CatalogState::new(apps);
+        catalog.content_type_group = ContentTypeGroup::Games;
         catalog.sort_order = SortOrder::Downloads;
         catalog.sort_direction = SortDirection::Desc;
         catalog.resort();
@@ -4398,6 +4569,7 @@ pub(crate) mod sort_tests {
             nps,
         ];
         let mut catalog = CatalogState::new(apps);
+        catalog.content_type_group = ContentTypeGroup::Games;
         catalog.sort_order = SortOrder::Downloads;
         catalog.sort_direction = SortDirection::Desc;
         catalog.resort();
@@ -4432,6 +4604,7 @@ pub(crate) mod sort_tests {
             nps,
         ];
         let mut catalog = CatalogState::new(apps);
+        catalog.content_type_group = ContentTypeGroup::Games;
         catalog.sort_order = SortOrder::Name;
         catalog.sort_direction = SortDirection::Asc;
         catalog.resort();
@@ -4439,6 +4612,33 @@ pub(crate) mod sort_tests {
         assert_eq!(ids.len(), 2);
         assert!(ids.contains(&"hb".to_owned()));
         assert!(ids.contains(&"nps".to_owned()));
+    }
+
+    #[test]
+    fn replace_apps_preserves_selected_app_even_when_vec_order_changes() {
+        let mk = |id: &str, updated_at: &str| {
+            let mut e = entry(id, "vitadb", 100, 10, 4.0, updated_at);
+            e.category = data::Category::Port;
+            e.rebuild_derived();
+            e
+        };
+        let mut state = CatalogState::new(vec![
+            mk("newest", "2026-05-01"),
+            mk("middle", "2025-05-01"),
+            mk("oldest", "2024-05-01"),
+        ]);
+        state.selected = 0;
+        state.selection_active = true;
+        // Revalidation arrives with reversed vec order + one extra item.
+        state.replace_apps(vec![
+            mk("oldest", "2024-05-01"),
+            mk("middle", "2025-05-01"),
+            mk("newest", "2026-05-01"),
+            mk("extra", "2023-01-01"),
+        ]);
+        let selected_idx = state.filtered_indices[state.selected];
+        assert_eq!(state.apps[selected_idx].id, "newest");
+        assert_eq!(state.selected, 0);
     }
 
     #[test]
@@ -4593,5 +4793,16 @@ mod home_tests {
         state.set_content_type_group(ContentTypeGroup::Home);
         assert_eq!((state.category_filter, state.genre_filter, state.favorites_filter), (None, None, false));
         assert_eq!(state.sort_order, SortOrder::Recent);
+    }
+
+    #[test]
+    fn home_excludes_ps_games_and_themes() {
+        use data::Category;
+        for excluded in [Category::PsGames, Category::PsVitaGame, Category::PspGame, Category::Ps1Game, Category::Theme] {
+            assert!(!ContentTypeGroup::Home.contains(excluded), "{excluded:?} must not appear in Home");
+        }
+        for included in [Category::Port, Category::Original, Category::Utility, Category::Tool, Category::Emulator, Category::Plugin] {
+            assert!(ContentTypeGroup::Home.contains(included), "{included:?} should appear in Home");
+        }
     }
 }

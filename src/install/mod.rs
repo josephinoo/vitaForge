@@ -1,4 +1,6 @@
 mod bgdl;
+pub mod bg_jobs;
+pub mod bg_plugin;
 pub mod download;
 pub mod github;
 mod head;
@@ -219,6 +221,14 @@ async fn queue_livearea_install(
         .unwrap_or_else(|_| bail!("the BGDL queue was dropped before it ran"))
 }
 pub fn process_pending_bgdl() {
+    #[cfg(target_os = "vita")]
+    {
+        static PROBE: std::sync::Once = std::sync::Once::new();
+        PROBE.call_once(|| {
+            bgdl::run_photo_probe();
+            bgdl::run_zip_trigger();
+        });
+    }
     {
         let mut delay = PENDING_BGDL_DELAY.lock().unwrap();
         if *delay > 0 {
@@ -718,6 +728,7 @@ async fn stage_bgdl_icon(entry: &AppEntry) {
     };
     let request = crate::net::client()
         .get(url)
+        .timeout(std::time::Duration::from_millis(1500))
         .header("User-Agent", "VitaForge")
         .send();
     let Ok(response) = request.await else { return };
@@ -1109,6 +1120,223 @@ fn apply_self_update(stage: &Path, dest: &Path, backup: &Path) -> Result<()> {
     let _ = std::fs::remove_dir_all(backup);
     Ok(())
 }
+async fn probe_content_length(url: &str, known_size: u64) -> Option<u64> {
+    if known_size > 0 {
+        return Some(known_size);
+    }
+    let resp = crate::net::client()
+        .head(url)
+        .timeout(std::time::Duration::from_secs(4))
+        .header("User-Agent", "VitaForge")
+        .send()
+        .await
+        .ok()?;
+    resp.content_length().filter(|&n| n > 0)
+}
+
+/// Routes a Vita VPK (and optional Game Data ZIP) through Sony's native LiveArea
+/// download bar + `vitaforge_bg.suprx` when the plugin is active. Returns `Ok(false)`
+/// to fall back cleanly to the foreground installer.
+async fn try_queue_native_bg_vita(
+    entry: &AppEntry,
+    vpk_url: &str,
+    vpk_size_hint: u64,
+    data_plan: Option<&(&str, PathBuf)>,
+) -> Result<bool> {
+    let bg_mode = crate::data::settings::load().bg_download_mode;
+    if bg_mode == crate::data::settings::BackgroundDownloadMode::Off {
+        log_file("bgdl fallback: BackgroundDownloadMode is Off");
+        return Ok(false);
+    }
+    let dir = Path::new(bg_jobs::QUEUE_DIR);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    if !bg_jobs::native_ready(dir, now) {
+        log_file(&format!(
+            "bgdl fallback: native_ready=false (hook={}, ping={}, alive={})",
+            dir.join("hook").exists(),
+            bg_jobs::proxy_ping(),
+            bg_jobs::plugin_alive(dir, now)
+        ));
+        return Ok(false);
+    }
+    let data_probe = async {
+        match data_plan {
+            Some((data_url, _)) => Some(probe_content_length(data_url, entry.data_size_bytes).await),
+            None => None,
+        }
+    };
+    let (vpk_opt, data_opt, ()) = tokio::join!(
+        probe_content_length(vpk_url, vpk_size_hint),
+        data_probe,
+        stage_bgdl_icon(entry),
+    );
+    let Some(vpk_size) = vpk_opt else {
+        log_file(&format!("bgdl fallback for '{}': unknown VPK size", entry.name));
+        return Ok(false);
+    };
+    let data_job = if let Some((data_url, data_dest)) = data_plan {
+        let Some(data_size) = data_opt.flatten() else {
+            log_file(&format!("bgdl fallback for '{}': unknown data ZIP size", entry.name));
+            return Ok(false);
+        };
+        let key: String = entry
+            .id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        let safe_key = if key.is_empty() { "data".to_owned() } else { key };
+        Some(bg_jobs::Job {
+            url: (*data_url).to_owned(),
+            dest: format!("{}/{safe_key}_data.zip", bg_jobs::QUEUE_DIR),
+            extract_to: data_dest.to_string_lossy().into_owned(),
+            name: format!("{} (Data)", entry.name),
+            md5: String::new(),
+            kind: bg_jobs::Kind::Data,
+            size: data_size,
+            overwrite: true,
+            title_id: entry.titleid.trim().to_owned(),
+        })
+    } else {
+        None
+    };
+    let key: String = entry
+        .id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let safe_key = if key.is_empty() { "app".to_owned() } else { key };
+    let vpk_job = bg_jobs::Job {
+        url: vpk_url.to_owned(),
+        dest: format!("{}/{safe_key}.vpk", bg_jobs::QUEUE_DIR),
+        extract_to: String::new(),
+        name: entry.name.clone(),
+        md5: String::new(),
+        kind: if bg_mode == crate::data::settings::BackgroundDownloadMode::DownloadOnly {
+            bg_jobs::Kind::VpkOnly
+        } else {
+            bg_jobs::Kind::Vpk
+        },
+        size: vpk_size,
+        overwrite: true,
+        title_id: entry.titleid.trim().to_owned(),
+    };
+
+    let _ = std::fs::remove_file(&vpk_job.dest);
+    let (id, local) = bg_jobs::enqueue_native(dir, &vpk_job)?;
+    if let Err(err) = queue_livearea_install(&vpk_job.name, &local, None, bgdl::BGDL_TYPE_PHOTO).await {
+        bg_jobs::discard(dir, &id);
+        return Err(err).context("Failed to queue background VPK download");
+    }
+    if let Some(djob) = data_job {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let _ = std::fs::remove_file(&djob.dest);
+        let (did, dlocal) = bg_jobs::enqueue_native(dir, &djob)?;
+        if let Err(err) = queue_livearea_install(&djob.name, &dlocal, None, bgdl::BGDL_TYPE_PHOTO).await {
+            bg_jobs::discard(dir, &did);
+            return Err(err).context("Failed to queue background data download");
+        }
+    }
+    log_file(&format!("Queued '{}' for native background download", entry.name));
+    Ok(true)
+}
+
+/// Re-queues a failed native-bar job with the same download, then drops the old one.
+pub async fn retry_native_job(id: String) -> Result<()> {
+    let dir = Path::new(bg_jobs::QUEUE_DIR);
+    let job = bg_jobs::read_job(dir, &id).context("the download is no longer in the queue")?;
+    let _ = std::fs::remove_file(&job.dest);
+    let (new_id, local) = bg_jobs::enqueue_native(dir, &job)?;
+    if let Err(err) = queue_livearea_install(&job.name, &local, None, bgdl::BGDL_TYPE_PHOTO).await {
+        bg_jobs::discard(dir, &new_id);
+        return Err(err).context("Failed to re-queue the background download");
+    }
+    bg_jobs::forget(dir, &id);
+    log_file(&format!("Retried background download '{}'", job.name));
+    Ok(())
+}
+
+/// Routes a ROM download through Sony's native LiveArea download bar + `vitaforge_bg.suprx`.
+/// Returns `Ok(false)` to fall back to the foreground ROM downloader.
+pub async fn try_queue_native_bg_rom(
+    title: &str,
+    url: &str,
+    size_hint: u64,
+    dest_file: &Path,
+    extract_dir: Option<&Path>,
+    icon_url: Option<&str>,
+) -> Result<bool> {
+    let bg_mode = crate::data::settings::load().bg_download_mode;
+    if bg_mode == crate::data::settings::BackgroundDownloadMode::Off {
+        log_file("bgdl rom fallback: BackgroundDownloadMode is Off");
+        return Ok(false);
+    }
+    let dir = Path::new(bg_jobs::QUEUE_DIR);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    if !bg_jobs::native_ready(dir, now) {
+        log_file(&format!(
+            "bgdl rom fallback: native_ready=false (hook={}, ping={}, alive={})",
+            dir.join("hook").exists(),
+            bg_jobs::proxy_ping(),
+            bg_jobs::plugin_alive(dir, now)
+        ));
+        return Ok(false);
+    }
+    let icon_fut = async {
+        if let Some(iurl) = icon_url {
+            if let Ok(resp) = crate::net::client()
+                .get(iurl)
+                .timeout(std::time::Duration::from_millis(1500))
+                .header("User-Agent", "VitaForge")
+                .send()
+                .await
+                && let Ok(bytes) = resp.bytes().await
+            {
+                let _ = std::fs::create_dir_all("ux0:data/vitaforge");
+                let _ = std::fs::write("ux0:data/vitaforge/bgdl_icon.png", &bytes);
+            }
+        }
+    };
+    let (size_opt, ()) = tokio::join!(probe_content_length(url, size_hint), icon_fut);
+    let Some(size) = size_opt else {
+        return Ok(false);
+    };
+    let (kind, dest, extract_to) = match extract_dir {
+        Some(ex) => (
+            bg_jobs::Kind::Data,
+            format!("{}/rom_{}.zip", bg_jobs::QUEUE_DIR, now),
+            ex.to_string_lossy().into_owned(),
+        ),
+        None => (
+            bg_jobs::Kind::VpkOnly,
+            dest_file.to_string_lossy().into_owned(),
+            String::new(),
+        ),
+    };
+    let job = bg_jobs::Job {
+        url: url.to_owned(),
+        dest,
+        extract_to,
+        name: title.to_owned(),
+        md5: String::new(),
+        kind,
+        size,
+        overwrite: true,
+        title_id: String::new(),
+    };
+    let _ = std::fs::remove_file(&job.dest);
+    let (id, local) = bg_jobs::enqueue_native(dir, &job)?;
+    if let Err(err) = queue_livearea_install(&job.name, &local, None, bgdl::BGDL_TYPE_PHOTO).await {
+        bg_jobs::discard(dir, &id);
+        return Err(err).context("Failed to queue background ROM download");
+    }
+    log_file(&format!("Queued ROM '{}' for native background download", title));
+    Ok(true)
+}
+
 async fn run_vita(
     entry: &AppEntry,
     tx: &watch::Sender<Progress>,
@@ -1116,15 +1344,16 @@ async fn run_vita(
 ) -> Result<Progress> {
     let _ = tx.send(Progress::Resolving);
     let resolving = std::time::Instant::now();
-    let url = match entry.source.as_deref() {
+    let (url, resolved_vpk_size) = match entry.source.as_deref() {
         Some(repo) => match download::or_cancelled(cancel, async { Ok(github::latest_release(repo).await) }).await? {
             Some(release) => {
                 println!("using github release {} for {}", release.tag, entry.name);
-                release.vpk_url
+                let sz = if release.vpk_size > 0 { release.vpk_size } else { entry.size_bytes };
+                (release.vpk_url, sz)
             }
-            None => entry.download_url.clone(),
+            None => (entry.download_url.clone(), entry.size_bytes),
         },
-        None => entry.download_url.clone(),
+        None => (entry.download_url.clone(), entry.size_bytes),
     };
     log_file(&format!("resolved the download link in {:.1}s", resolving.elapsed().as_secs_f32()));
     if url.is_empty() {
@@ -1154,6 +1383,9 @@ async fn run_vita(
         None => None,
     };
     let defer = data_plan.as_ref().is_some_and(|(_, d)| data_in_app_dir(d, &titleid));
+    if !defer && try_queue_native_bg_vita(entry, &url, resolved_vpk_size, data_plan.as_ref()).await? {
+        return Ok(Progress::Queued);
+    }
     // Data kept inside the app dir (saves, ports' assets) must survive an update.
     for path in app_dirs_to_clear(&titleid, defer) {
         if installed::vita_fs::exists(&path) || Path::new(&path).exists() {

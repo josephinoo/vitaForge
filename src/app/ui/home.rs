@@ -26,7 +26,7 @@ const ZOOM: f32 = 0.08;
 /// Leaves the focused cover, which lifts above its row, clear of the section title.
 const SECTION: f32 = 36.0;
 const SIDE_WIDTH: f32 = 186.0;
-const SIDE_GAP: f32 = 8.0;
+const SIDE_GAP: f32 = 4.0;
 /// With a two-line tile below it, the first row still fits the 418-point-tall screen.
 const LEAD_HEIGHT: f32 = BANNER + SECTION;
 
@@ -57,19 +57,22 @@ pub(crate) fn home_lead<'a>(
         let card = egui::Rect::from_min_size(area.min, egui::vec2(area.width() - side - SCROLLBAR_RESERVE, BANNER));
         banner(ui, lang, icons, apps, filtered, card, home_focus == Some(HomeLeadFocus::Banner), commands);
 
-        // Beside the banner: what is pending on top, what is on the console below.
+        // Beside the banner: updates (optional), installed library, and background downloads queue.
         let column = egui::Rect::from_min_size(
             egui::pos2(card.right() + GRID_COL_SPACING, card.top()),
             egui::vec2(SIDE_WIDTH, BANNER),
         );
-        let half = (BANNER - SIDE_GAP) / 2.0;
-        let library = if updates > 0 {
-            let top = egui::Rect::from_min_size(column.min, egui::vec2(SIDE_WIDTH, half));
+        let rows = if updates > 0 { 3.0 } else { 2.0 };
+        let row_h = (BANNER - SIDE_GAP * (rows - 1.0)) / rows;
+        let mut y_cursor = column.top();
+
+        if updates > 0 {
+            let r = egui::Rect::from_min_size(egui::pos2(column.left(), y_cursor), egui::vec2(SIDE_WIDTH, row_h));
             let label = lang.status_updates(updates);
             if tile(
                 ui,
                 "home_updates",
-                top,
+                r,
                 ChromeIcon::UpdateAvailable,
                 pal().warning,
                 &label,
@@ -78,22 +81,57 @@ pub(crate) fn home_lead<'a>(
             ) {
                 commands.push(AppCommand::SetStoreTab(StoreTab::Updates));
             }
-            egui::Rect::from_min_max(egui::pos2(column.left(), top.bottom() + SIDE_GAP), column.max)
-        } else {
-            column
-        };
+            y_cursor = r.bottom() + SIDE_GAP;
+        }
+
+        let lib_rect = egui::Rect::from_min_size(egui::pos2(column.left(), y_cursor), egui::vec2(SIDE_WIDTH, row_h));
         let label = lang.status_installed(on_console);
+        let lib_bar = storage.filter(|&(_, total)| total > 0).map(|(used, total)| {
+            let free = crate::data::cache_manager::format_bytes(total.saturating_sub(used));
+            (free, (used as f32 / total as f32).min(1.0))
+        });
         if tile(
             ui,
             "home_library",
-            library,
+            lib_rect,
             ChromeIcon::Installed,
             pal().success,
             &label,
-            storage,
+            lib_bar,
             home_focus == Some(HomeLeadFocus::Library),
         ) {
             commands.push(AppCommand::SetStoreTab(StoreTab::Library));
+        }
+        y_cursor = lib_rect.bottom() + SIDE_GAP;
+
+        let dl_rect = egui::Rect::from_min_size(egui::pos2(column.left(), y_cursor), egui::vec2(SIDE_WIDTH, row_h));
+        let summary = crate::app::ui::downloads::cached_summary();
+        let dl_color = if summary.active > 0 {
+            pal().accent
+        } else if summary.failed > 0 {
+            pal().danger
+        } else {
+            pal().text_dim
+        };
+        let dl_bar = summary.progress.map(|f| (String::new(), f));
+        if tile(
+            ui,
+            "home_downloads",
+            dl_rect,
+            ChromeIcon::Downloads,
+            dl_color,
+            &summary.label(lang),
+            dl_bar,
+            home_focus == Some(HomeLeadFocus::Downloads),
+        ) {
+            commands.push(AppCommand::OpenDownloads);
+        }
+        if summary.failed > 0 {
+            // failures stand out even while others download: red count badge on the tile corner
+            let n = summary.failed.min(99).to_string();
+            let c = egui::pos2(dl_rect.right() - 8.0, dl_rect.top() + 8.0);
+            ui.painter().circle_filled(c, 9.0, pal().danger);
+            ui.painter().text(c, egui::Align2::CENTER_CENTER, n, font(FONT_MICRO), egui::Color32::WHITE);
         }
 
         let y = card.bottom() + 7.0;
@@ -105,7 +143,7 @@ pub(crate) fn home_lead<'a>(
     Some(GridLead { height: LEAD_HEIGHT, paint: Box::new(paint) })
 }
 
-/// One side card: icon and count, plus a storage bar when given `(used, total)` bytes. True when tapped.
+/// One side card: icon and label, plus an optional sub-label and progress bar. True when tapped.
 fn tile(
     ui: &mut egui::Ui,
     id: &str,
@@ -113,7 +151,7 @@ fn tile(
     icon: ChromeIcon,
     color: egui::Color32,
     label: &str,
-    storage: Option<(u64, u64)>,
+    sub_bar: Option<(String, f32)>,
     focused: bool,
 ) -> bool {
     let response = ui.interact(rect, ui.id().with(id), egui::Sense::click());
@@ -128,23 +166,32 @@ fn tile(
             egui::StrokeKind::Inside,
         );
     }
-    let storage = storage.filter(|&(_, total)| total > 0);
-    // Icon and label sit centred, higher up when the storage lines go under them.
-    let middle = if storage.is_some() { rect.center().y - 12.0 } else { rect.center().y };
-    let icon_rect = egui::Rect::from_center_size(egui::pos2(rect.left() + 24.0, middle), egui::Vec2::splat(18.0));
+    let compact = rect.height() < 44.0;
+    let has_text = !compact && sub_bar.as_ref().is_some_and(|(s, _)| !s.is_empty());
+    let middle = if has_text {
+        rect.center().y - 9.0
+    } else if sub_bar.is_some() {
+        rect.center().y - 2.0
+    } else {
+        rect.center().y
+    };
+    let icon_sz = if compact { 14.0 } else { 16.0 };
+    let font_sz = if compact { FONT_SMALL } else { FONT_BODY };
+    let icon_rect = egui::Rect::from_center_size(egui::pos2(rect.left() + 20.0, middle), egui::Vec2::splat(icon_sz));
     chrome_icons::paint(ui, icon, icon_rect, color);
-    let at = egui::pos2(rect.left() + 42.0, middle - 10.0);
-    text(ui, at, rect.width() - 52.0, label.to_owned(), FONT_BODY, pal().text);
-    if let Some((used, total)) = storage {
-        let free = crate::data::cache_manager::format_bytes(total.saturating_sub(used));
+    let at = egui::pos2(rect.left() + 34.0, middle - if compact { 7.5 } else { 9.0 });
+    text(ui, at, rect.width() - 42.0, label.to_owned(), font_sz, pal().text);
+    if let Some((sub_text, frac)) = sub_bar {
         let bar = egui::Rect::from_min_size(
-            egui::pos2(rect.left() + 15.0, rect.bottom() - 10.0),
-            egui::vec2(rect.width() - 30.0, 3.0),
+            egui::pos2(rect.left() + 12.0, rect.bottom() - if compact { 5.0 } else { 8.0 }),
+            egui::vec2(rect.width() - 24.0, if compact { 2.5 } else { 3.0 }),
         );
         ui.painter().rect_filled(bar, 1.5, pal().separator);
-        let filled = egui::vec2(bar.width() * (used as f32 / total as f32).min(1.0), bar.height());
+        let filled = egui::vec2(bar.width() * frac.clamp(0.0, 1.0), bar.height());
         ui.painter().rect_filled(egui::Rect::from_min_size(bar.min, filled), 1.5, color);
-        text(ui, egui::pos2(bar.left(), bar.top() - 18.0), bar.width(), free, FONT_MICRO, pal().text_faint);
+        if has_text {
+            text(ui, egui::pos2(bar.left(), bar.top() - 15.0), bar.width(), sub_text, FONT_MICRO, pal().text_faint);
+        }
     }
     response.clicked()
 }

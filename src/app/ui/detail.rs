@@ -604,7 +604,7 @@ pub(crate) fn detail_screen(
                                     rect.center(),
                                     egui::Align2::CENTER_CENTER,
                                     comment.author_name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default(),
-                                    egui::FontId::proportional(avatar * 0.5),
+                                    font(avatar * 0.5),
                                     egui::Color32::WHITE,
                                 );
                                 if is_reply {
@@ -1003,7 +1003,16 @@ pub(crate) fn install_progress_modal_opt(
                             if let Some(fraction) = job.fraction() {
                                 ui.add(egui::ProgressBar::new(fraction).desired_width(360.0).fill(pal().accent));
                             } else {
-                                ui.add(egui::Spinner::new().size(20.0).color(pal().accent));
+                                let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(360.0, 8.0), egui::Sense::hover());
+                                ui.painter().rect_filled(bar_rect, 4.0, pal().separator);
+                                let t = ui.input(|i| i.time) as f32;
+                                let phase = (t * 0.85).fract();
+                                let ease = phase * phase * (3.0 - 2.0 * phase);
+                                let pill_w = bar_rect.width() * 0.32;
+                                let x0 = bar_rect.left() + (bar_rect.width() - pill_w) * ease;
+                                let pill = egui::Rect::from_min_size(egui::pos2(x0, bar_rect.top()), egui::vec2(pill_w, bar_rect.height()));
+                                ui.painter().rect_filled(pill, 4.0, pal().accent);
+                                ui.ctx().request_repaint();
                             }
                             ui.add_space(8.0);
                         }
@@ -1368,8 +1377,7 @@ fn draw_icon(
     };
     if is_plugin {
         // Match grid: teal adaptive plate + puzzle glyph.
-        let plate = egui::Color32::from_rgb(0x00, 0x96, 0x88);
-        ui.painter().rect_filled(rect, corner_r, plate);
+        ui.painter().rect_filled(rect, corner_r, PLUGIN_PLATE);
         let side = rect.width().min(rect.height()) * 0.48;
         let icon_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(side, side));
         chrome_icons::paint(

@@ -1,0 +1,32 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct DaemonHttpStream DaemonHttpStream;
+
+/*
+ * Pure-C BearSSL TLS 1.2 (ECDSA + RSA + ChaCha20 + AES-GCM + SNI) + HTTP/1.1 client.
+ * Zero SceHttp / SceSsl / SceLibc dependency — works natively inside SceShell (*main)
+ * against archive.org, GitHub, Cloudflare, AWS S3, and plain HTTP servers.
+ */
+DaemonHttpStream* daemon_http_open_ex(const char* url,
+                                      const char* method,
+                                      const char* rangeHdr,
+                                      int* outErr,
+                                      int* outStatus,
+                                      uint64_t* outContentLen,
+                                      uint64_t* outTotalLen,
+                                      char* outFinalUrl,
+                                      size_t outFinalUrlCap);
+
+DaemonHttpStream* daemon_http_open(const char* url,
+                                   const char* method,
+                                   const char* rangeHdr,
+                                   int* outErr,
+                                   int* outStatus,
+                                   uint64_t* outContentLen,
+                                   uint64_t* outTotalLen);
+
+int daemon_http_read(DaemonHttpStream* s, void* buf, size_t len);
+void daemon_http_close(DaemonHttpStream* s);

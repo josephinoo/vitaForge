@@ -91,7 +91,14 @@ impl ContentTypeGroup {
     pub fn contains(self, category: crate::data::Category) -> bool {
         use crate::data::Category;
         match self {
-            ContentTypeGroup::Home => !matches!(category, Category::Theme),
+            ContentTypeGroup::Home => !matches!(
+                category,
+                Category::Theme
+                    | Category::PsGames
+                    | Category::PsVitaGame
+                    | Category::PspGame
+                    | Category::Ps1Game
+            ),
             ContentTypeGroup::Games => matches!(
                 category,
                 Category::PsGames
@@ -185,6 +192,13 @@ pub enum AppCommand {
     /// Leaves the language step and continues with the chosen data.
     ConfirmDataLanguage,
     OpenSettings,
+    OpenDownloads,
+    CloseDownloads,
+    /// Downloads modal: focus row i (touch).
+    DownloadsFocus(usize),
+    /// Downloads modal: pause/resume (false) or cancel (true) the focused row.
+    DownloadsAct(bool),
+    DownloadsClear,
     CloseSettings,
     /// Settings rail: jump to section i.
     SettingsSection(usize),

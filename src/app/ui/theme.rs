@@ -44,6 +44,9 @@ const DANGER: egui::Color32 = rgb(0xff5f5f);
 const DANGER_BG: egui::Color32 = rgb(0x3a1c1c);
 /// Rating stars are content, not chrome: same gold in every theme.
 pub const STAR: egui::Color32 = WARNING;
+/// Plugin adaptive-icon plate colors shared by grid tiles and detail headers.
+pub const PLUGIN_PLATE: egui::Color32 = rgb(0x009688);
+pub const PLUGIN_PLATE_HI: egui::Color32 = rgb(0x26a69a);
 
 /// Translucent color given as plain RGB + alpha. egui stores premultiplied
 /// values, and passing RGB above alpha there renders as additive light.
