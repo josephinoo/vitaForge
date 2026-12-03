@@ -16,7 +16,7 @@ typedef struct {
 	char req[2048], job[4096], url[2048], dest[512], head[512];
 	unsigned char io[32 * 1024];
 } slot_t;
-static volatile int active_slots;
+static int active_slots; /* touched by the listener and every client thread: __atomic only */
 static char qdir_[128];
 
 static int send_all(int s, const void *p, int n)
@@ -60,7 +60,9 @@ static void serve(slot_t *s)
 	}
 	preq_t r;
 	uint64_t size;
-	if (proxy_parse(s->req, &r) || bg_peek(qdir_, r.id, s->job, sizeof(s->job), s->url, sizeof(s->url), s->dest, sizeof(s->dest), &size)) {
+	if (proxy_parse(s->req, &r)) { plat_log("proxy bad request", got); send_all(s->sock, nf, sizeof(nf) - 1); return; }
+	if (bg_peek(qdir_, r.id, s->job, sizeof(s->job), s->url, sizeof(s->url), s->dest, sizeof(s->dest), &size)) {
+		plat_log("proxy unknown job", 0);
 		send_all(s->sock, nf, sizeof(nf) - 1);
 		return;
 	}
@@ -79,7 +81,7 @@ static int client_thread(SceSize args, void *argp)
 	serve(s);
 	sceNetSocketClose(s->sock);
 	plat_free(s);
-	active_slots--;
+	__atomic_fetch_sub(&active_slots, 1, __ATOMIC_SEQ_CST);
 	return sceKernelExitDeleteThread(0);
 }
 
@@ -99,19 +101,27 @@ static int listen_thread(SceSize args, void *argp)
 	for (;;) {
 		int c = sceNetAccept(ls, NULL, NULL);
 		if (c < 0) { sceKernelDelayThread(1000 * 1000); continue; }
-		if (active_slots >= SLOTS) { sceNetSocketClose(c); continue; }
+		/* a stuck client must not hold a slot forever: SceDownload retries a dropped connection */
+		int rcv = 20 * 1000 * 1000, snd = 60 * 1000 * 1000;
+		sceNetSetsockopt(c, SCE_NET_SOL_SOCKET, SCE_NET_SO_RCVTIMEO, &rcv, sizeof(rcv));
+		sceNetSetsockopt(c, SCE_NET_SOL_SOCKET, SCE_NET_SO_SNDTIMEO, &snd, sizeof(snd));
+		if (__atomic_load_n(&active_slots, __ATOMIC_SEQ_CST) >= SLOTS) {
+			plat_log("proxy full, refused", active_slots);
+			sceNetSocketClose(c);
+			continue;
+		}
 		slot_t *s = (slot_t *)plat_alloc(sizeof(slot_t));
 		if (!s) { sceNetSocketClose(c); continue; }
 		memset(s, 0, sizeof(*s));
-		SceUID t = sceKernelCreateThread("vitaforge_prx_c", client_thread, BG_PRIO, 0x8000, 0, 0, NULL);
+		SceUID t = sceKernelCreateThread("vitaforge_prx_c", client_thread, PROXY_PRIO, 0x8000, 0, 0, NULL);
 		if (t < 0) { plat_free(s); sceNetSocketClose(c); continue; }
-		active_slots++;
+		__atomic_fetch_add(&active_slots, 1, __ATOMIC_SEQ_CST);
 		s->sock = c;
 		if (sceKernelStartThread(t, sizeof(s), &s) < 0) {
 			sceKernelDeleteThread(t);
 			plat_free(s);
 			sceNetSocketClose(c);
-			active_slots--;
+			__atomic_fetch_sub(&active_slots, 1, __ATOMIC_SEQ_CST);
 		}
 	}
 }
@@ -120,6 +130,6 @@ int proxy_start(const char *qdir)
 {
 	strncpy(qdir_, qdir, sizeof(qdir_) - 1);
 	if (dl_init()) return -1;
-	SceUID t = sceKernelCreateThread("vitaforge_prx", listen_thread, BG_PRIO, 0x4000, 0, 0, NULL);
+	SceUID t = sceKernelCreateThread("vitaforge_prx", listen_thread, PROXY_PRIO, 0x4000, 0, 0, NULL);
 	return t < 0 ? t : sceKernelStartThread(t, 0, NULL);
 }

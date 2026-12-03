@@ -128,7 +128,10 @@ int bg_claim(const char *qdir, const char *dir)
 	if (bg_peek(qdir, c.id, buf, sizeof(buf), url, sizeof(url), dest, sizeof(dest), &size)) return 0;
 	if (cat3(from, sizeof(from), dir, "/", c.name)) return 0;
 	/* a short file is a broken download: leave the shell's error in place */
-	if (size && (uint64_t)plat_file_size(from) != size) return 0;
+	if (size && (uint64_t)plat_file_size(from) != size) {
+		plat_log("claim short file kb", plat_file_size(from) >> 10);
+		return 0;
+	}
 	if (plat_rename(from, dest)) return 0;
 	/* <id>.folder = "ux0:bgdl/t/xxxxxxxx": notify_completed patches that card later */
 	if (!cat3(from, sizeof(from), qdir, c.id, ".folder")) {

@@ -46,7 +46,7 @@ pub fn cached_summary() -> QueueSummary {
     if guard.0.elapsed() < Duration::from_secs(2) {
         return guard.1.clone();
     }
-    let rows = snapshot();
+    let rows = grouped(); // same corrections as the modal (a retrying download is not "failed")
     let mut active = 0usize;
     let mut failed = 0usize;
     let mut sum = 0.0_f32;
@@ -262,8 +262,8 @@ pub fn snapshot() -> Vec<BgDownloadRow> {
 struct Cache {
     at: Option<Instant>,
     rows: Vec<BgDownloadRow>,
-    /// key -> (when, bytes, smoothed speed)
-    seen: HashMap<String, (Instant, u64, f64)>,
+    /// key -> (when, bytes, smoothed speed, last time the bytes grew)
+    seen: HashMap<String, (Instant, u64, f64, Option<Instant>)>,
 }
 
 fn cache() -> &'static Mutex<Cache> {
@@ -281,15 +281,26 @@ pub fn grouped() -> Vec<BgDownloadRow> {
         let mut seen = HashMap::new();
         for row in &mut rows {
             let mut speed = 0.0;
-            if let Some(&(at, bytes, old)) = c.seen.get(&row.key) {
+            let mut grew_at = None;
+            if let Some(&(at, bytes, old, grew)) = c.seen.get(&row.key) {
                 let dt = now.duration_since(at).as_secs_f64();
                 let inst = if dt > 0.2 { row.done_bytes.saturating_sub(bytes) as f64 / dt } else { old };
                 speed = if old > 0.0 { old * 0.6 + inst * 0.4 } else { inst };
+                grew_at = if row.done_bytes > bytes { Some(now) } else { grew };
+            }
+            // SceDownload leaves an error code in d0.pdb while it retries a slow link; bytes still
+            // arriving in the last 30 s mean it is downloading, whatever that code says
+            if row.phase == "dl-phase-failed-livearea" && grew_at.is_some_and(|t| now.duration_since(t) < Duration::from_secs(30)) {
+                row.phase = "dl-phase-downloading";
+                row.tone = Tone::Busy;
+                row.section = Section::Active;
+                row.active = row.id.is_some();
             }
             let moving = row.tone == Tone::Busy && row.section == Section::Active;
             row.speed = (moving && speed >= 1.0).then_some(speed as u64);
-            seen.insert(row.key.clone(), (now, row.done_bytes, if moving { speed } else { 0.0 }));
+            seen.insert(row.key.clone(), (now, row.done_bytes, if moving { speed } else { 0.0 }, grew_at));
         }
+        rows.sort_by_key(|r| r.section as u8);
         c.seen = seen;
         c.rows = rows;
         c.at = Some(now);

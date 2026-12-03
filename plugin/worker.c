@@ -66,6 +66,7 @@ static void save(int force)
 	if (!force && now == C.last_save) return; /* at most once a second */
 	C.last_save = now;
 	C.st.updated = now;
+	if (plat_file_size(C.job_path) < 0) return; /* removed from VitaForge meanwhile: don't recreate its state */
 	state_write(C.state_path, &C.st);
 }
 

@@ -27,9 +27,12 @@ void     plat_sleep_ms(uint32_t ms);
 int      plat_list(const char *dir, void (*cb)(const char *name, void *u), void *u);
 /* diagnostic breadcrumb (Vita: appends to bg/worker.log; host: no-op) */
 void     plat_log(const char *tag, int64_t value);
-/* Plugin thread priority: below SceShell's UI threads (lower number = higher priority, user range
- * 64..191), so unzip/MD5/TLS never freeze the shell, yet above idle so games don't stall downloads. */
+/* Worker priority (unzip/MD5/install: heavy CPU): below SceShell's UI threads (lower number = higher
+ * priority, user range 64..191) so they never freeze the shell. */
 #define BG_PRIO 0xA0
+/* Proxy priority: normal. It only relays network bytes, and starving it (VitaForge or a game in front)
+ * stalls SceDownload until it fails with 0x80103a1a; seen at 2 MB of 200 MB with BG_PRIO. */
+#define PROXY_PRIO 0x10000100
 void    *plat_alloc(size_t n);
 void     plat_free(void *p);
 #endif

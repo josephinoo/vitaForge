@@ -26,6 +26,7 @@ static int export_file(uint32_t *data)
 			plat_log("export claimed", id);
 			return 0;
 		}
+		plat_log("export not ours/short", id);
 	}
 	return TAI_CONTINUE(int, ref, data);
 }
