@@ -387,7 +387,7 @@ fn filter_picker_modal(
                     ui.set_width(360.0);
                     ui.label(egui::RichText::new(title).size(FONT_LARGE).strong().color(pal().text));
                     ui.add_space(6.0);
-                    egui::ScrollArea::vertical().max_height(344.0).show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(344.0).auto_shrink([false, true]).show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         for row in 0..=options.len() {
                             let label = match row.checked_sub(1).map(|i| &options[i]) {

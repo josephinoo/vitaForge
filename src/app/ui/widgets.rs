@@ -306,6 +306,7 @@ pub(crate) fn filter_dropdown(
             ui.set_width(176.0);
             egui::ScrollArea::vertical()
                 .id_salt((id, "options"))
+                .auto_shrink([false, true])
                 .max_height(180.0)
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;

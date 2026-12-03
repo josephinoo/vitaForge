@@ -398,6 +398,7 @@ pub(crate) fn catalog_grid(
     let age = grid_age(ui.ctx(), scroll_reset);
     let mut scroll_area = egui::ScrollArea::vertical()
         .id_salt("catalog_grid")
+        .auto_shrink([false, false])
         .max_height(viewport_h);
     if scroll_reset {
         scroll_area = scroll_area.vertical_scroll_offset(0.0);

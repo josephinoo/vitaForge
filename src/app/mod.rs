@@ -185,10 +185,11 @@ impl CatalogState {
         if unchanged {
             return;
         }
+        let selected_id = self.selected_app_id();
         self.apps = apps;
         self.sorted_indices = self.sort_order_indices();
         self.recompute_dropdown_counts();
-        self.refresh_filter_preserving_selection();
+        self.refresh_filter_preserving_id(selected_id);
     }
     fn apply_store_tab(&mut self, tab: StoreTab, installed: &crate::install::installed::InstalledIndex) {
         self.tab = tab;
@@ -259,7 +260,7 @@ impl CatalogState {
         app.name_lower.contains(query)
             || app.author_lower.contains(query)
             || app.titleid_lower.contains(query)
-            || (app.platform == data::Platform::Theme && app.description_lower.contains(query))
+            || app.description_lower.contains(query)
             || app.genres.iter().any(|genre| {
                 if genre.is_ascii() && query.is_ascii() {
                     let mut b_iter = genre.as_bytes().windows(query.len());
@@ -340,14 +341,19 @@ impl CatalogState {
         self.recompute_dropdown_counts();
         self.refresh_filter();
     }
-    fn refresh_filter_preserving_selection(&mut self) {
-        let old_selected = self.selected;
-        let selected_id = self
-            .selection_active
+    fn selected_app_id(&self) -> Option<String> {
+        self.selection_active
             .then(|| self.filtered_indices.get(self.selected).copied())
             .flatten()
             .and_then(|idx| self.apps.get(idx))
-            .map(|app| app.id.clone());
+            .map(|app| app.id.clone())
+    }
+    fn refresh_filter_preserving_selection(&mut self) {
+        let selected_id = self.selected_app_id();
+        self.refresh_filter_preserving_id(selected_id);
+    }
+    fn refresh_filter_preserving_id(&mut self, selected_id: Option<String>) {
+        let old_selected = self.selected;
         self.refresh_filter();
         if let Some(id) = selected_id {
             if let Some(pos) = self.filtered_indices.iter().position(|&idx| self.apps[idx].id == id) {
@@ -589,6 +595,8 @@ impl CatalogState {
         }
         if group == ContentTypeGroup::Home {
             // Home is always everything, newest first: no filter picked elsewhere follows you here.
+            self.search_query.clear();
+            self.search_requested = false;
             self.category_filter = None;
             self.genre_filter = None;
             self.favorites_filter = false;
@@ -1615,11 +1623,17 @@ impl App {
                         AppState::Catalog(catalog) => {
                             catalog.replace_apps(apps);
                             self.installed.force_refresh(ctx, &catalog.apps);
+                            if catalog.tab != StoreTab::Categories {
+                                catalog.apply_install_filter(&self.installed, catalog.tab == StoreTab::Updates);
+                            }
                             self.icons.precache_background(precache_catalog_urls(catalog));
                         }
                         AppState::Detail { previous, .. } | AppState::Settings { previous, .. } => {
                             previous.replace_apps(apps);
                             self.installed.force_refresh(ctx, &previous.apps);
+                            if previous.tab != StoreTab::Categories {
+                                previous.apply_install_filter(&self.installed, previous.tab == StoreTab::Updates);
+                            }
                         }
                     }
                     ctx.request_repaint();
@@ -4464,6 +4478,7 @@ pub(crate) mod sort_tests {
             entry("pkgj-known", "nps", 50_000_000, 0, 0.0, ""),
         ];
         let mut catalog = CatalogState::new(apps);
+        catalog.content_type_group = ContentTypeGroup::Games;
         catalog.sort_order = SortOrder::Downloads;
         catalog.sort_direction = SortDirection::Desc;
         catalog.resort();
@@ -4554,6 +4569,7 @@ pub(crate) mod sort_tests {
             nps,
         ];
         let mut catalog = CatalogState::new(apps);
+        catalog.content_type_group = ContentTypeGroup::Games;
         catalog.sort_order = SortOrder::Downloads;
         catalog.sort_direction = SortDirection::Desc;
         catalog.resort();
@@ -4588,6 +4604,7 @@ pub(crate) mod sort_tests {
             nps,
         ];
         let mut catalog = CatalogState::new(apps);
+        catalog.content_type_group = ContentTypeGroup::Games;
         catalog.sort_order = SortOrder::Name;
         catalog.sort_direction = SortDirection::Asc;
         catalog.resort();
@@ -4595,6 +4612,33 @@ pub(crate) mod sort_tests {
         assert_eq!(ids.len(), 2);
         assert!(ids.contains(&"hb".to_owned()));
         assert!(ids.contains(&"nps".to_owned()));
+    }
+
+    #[test]
+    fn replace_apps_preserves_selected_app_even_when_vec_order_changes() {
+        let mk = |id: &str, updated_at: &str| {
+            let mut e = entry(id, "vitadb", 100, 10, 4.0, updated_at);
+            e.category = data::Category::Port;
+            e.rebuild_derived();
+            e
+        };
+        let mut state = CatalogState::new(vec![
+            mk("newest", "2026-05-01"),
+            mk("middle", "2025-05-01"),
+            mk("oldest", "2024-05-01"),
+        ]);
+        state.selected = 0;
+        state.selection_active = true;
+        // Revalidation arrives with reversed vec order + one extra item.
+        state.replace_apps(vec![
+            mk("oldest", "2024-05-01"),
+            mk("middle", "2025-05-01"),
+            mk("newest", "2026-05-01"),
+            mk("extra", "2023-01-01"),
+        ]);
+        let selected_idx = state.filtered_indices[state.selected];
+        assert_eq!(state.apps[selected_idx].id, "newest");
+        assert_eq!(state.selected, 0);
     }
 
     #[test]
@@ -4749,5 +4793,16 @@ mod home_tests {
         state.set_content_type_group(ContentTypeGroup::Home);
         assert_eq!((state.category_filter, state.genre_filter, state.favorites_filter), (None, None, false));
         assert_eq!(state.sort_order, SortOrder::Recent);
+    }
+
+    #[test]
+    fn home_excludes_ps_games_and_themes() {
+        use data::Category;
+        for excluded in [Category::PsGames, Category::PsVitaGame, Category::PspGame, Category::Ps1Game, Category::Theme] {
+            assert!(!ContentTypeGroup::Home.contains(excluded), "{excluded:?} must not appear in Home");
+        }
+        for included in [Category::Port, Category::Original, Category::Utility, Category::Tool, Category::Emulator, Category::Plugin] {
+            assert!(ContentTypeGroup::Home.contains(included), "{included:?} should appear in Home");
+        }
     }
 }

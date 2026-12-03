@@ -91,7 +91,14 @@ impl ContentTypeGroup {
     pub fn contains(self, category: crate::data::Category) -> bool {
         use crate::data::Category;
         match self {
-            ContentTypeGroup::Home => !matches!(category, Category::Theme),
+            ContentTypeGroup::Home => !matches!(
+                category,
+                Category::Theme
+                    | Category::PsGames
+                    | Category::PsVitaGame
+                    | Category::PspGame
+                    | Category::Ps1Game
+            ),
             ContentTypeGroup::Games => matches!(
                 category,
                 Category::PsGames
