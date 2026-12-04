@@ -204,7 +204,7 @@ async fn queue_livearea_install(
 ) -> Result<()> {
     let (done, wait) = oneshot::channel();
     {
-        let mut queue = PENDING_BGDL.lock().unwrap();
+        let mut queue = PENDING_BGDL.lock().unwrap_or_else(|e| e.into_inner());
         queue.push_back(PendingBgdl {
             title: title.to_owned(),
             url: url.to_owned(),
@@ -212,7 +212,7 @@ async fn queue_livearea_install(
             bgdl_type,
             done,
         });
-        let mut delay = PENDING_BGDL_DELAY.lock().unwrap();
+        let mut delay = PENDING_BGDL_DELAY.lock().unwrap_or_else(|e| e.into_inner());
         if *delay < 2 {
             *delay = 2;
         }
@@ -230,14 +230,14 @@ pub fn process_pending_bgdl() {
         });
     }
     {
-        let mut delay = PENDING_BGDL_DELAY.lock().unwrap();
+        let mut delay = PENDING_BGDL_DELAY.lock().unwrap_or_else(|e| e.into_inner());
         if *delay > 0 {
             *delay -= 1;
             return;
         }
     }
     loop {
-        let Some(pending) = PENDING_BGDL.lock().unwrap().pop_front() else {
+        let Some(pending) = PENDING_BGDL.lock().unwrap_or_else(|e| e.into_inner()).pop_front() else {
             return;
         };
         // The waiter was cancelled: don't queue what the user backed out of.
@@ -257,14 +257,22 @@ pub fn process_pending_bgdl() {
     }
 }
 pub fn log_file(msg: &str) {
-    let _ = std::fs::create_dir_all("ux0:data/vitaforge");
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("ux0:data/vitaforge/vitaforge.log")
-    {
+    // One handle for the app's life: it is called from the UI thread, and mkdir+open per line costs ms on ux0.
+    static LOG: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+    let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
+    if log.is_none() {
+        let _ = std::fs::create_dir_all("ux0:data/vitaforge");
+        *log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("ux0:data/vitaforge/vitaforge.log")
+            .ok();
+    }
+    if let Some(f) = log.as_mut() {
         use std::io::Write;
-        let _ = writeln!(f, "{} [LOG] {msg}", crate::app::sysinfo::log_stamp());
+        if writeln!(f, "{} [LOG] {msg}", crate::app::sysinfo::log_stamp()).is_err() {
+            *log = None; // reopen next time (card removed, file deleted over FTP)
+        }
     }
 }
 fn check_cancelled(cancel: &AtomicBool) -> Result<()> {
@@ -487,6 +495,7 @@ pub fn start(entry: AppEntry) -> (watch::Receiver<Progress>, Arc<AtomicBool>) {
     ));
     let (tx, rx) = watch::channel(Progress::Resolving);
     let tx_failure = tx.clone();
+    let tx_spawn = tx.clone();
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_worker = cancel.clone();
     // Own thread at default (UI-level) priority like VitaDB-Downloader: on the
@@ -538,7 +547,7 @@ pub fn start(entry: AppEntry) -> (watch::Receiver<Progress>, Arc<AtomicBool>) {
         drop(_awake);
         let _ = tx.send(final_state);
     };
-    std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("install".into())
         .stack_size(1024 * 1024)
         .spawn(move || {
@@ -555,8 +564,12 @@ pub fn start(entry: AppEntry) -> (watch::Receiver<Progress>, Arc<AtomicBool>) {
                     "installer stopped unexpectedly; see ux0:data/vitaforge/panic.log".to_owned(),
                 ));
             }
-        })
-        .expect("failed to spawn the install thread");
+        });
+    // Low memory can refuse a 1 MB stack: fail this install instead of killing the app.
+    if let Err(err) = spawned {
+        log_file(&format!("install thread spawn failed: {err}"));
+        let _ = tx_spawn.send(Progress::Failed(format!("couldn't start the installer: {err}")));
+    }
     (rx, cancel)
 }
 async fn run(

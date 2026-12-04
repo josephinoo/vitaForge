@@ -193,7 +193,7 @@ impl InstalledIndex {
         }
     }
     pub fn counts(&self) -> (usize, usize) {
-        *self.counts.lock().unwrap()
+        *self.counts.lock().unwrap_or_else(|e| e.into_inner())
     }
     pub fn state(&self, entry: &AppEntry) -> InstallState {
         self.state_by_key(&index_key(entry))
@@ -204,7 +204,7 @@ impl InstalledIndex {
         }
         self.states
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(key)
             .copied()
             .unwrap_or(InstallState::Absent)
@@ -218,13 +218,13 @@ impl InstalledIndex {
         if key.is_empty() || self.state_by_key(&key) == InstallState::Absent {
             return None;
         }
-        if let Some(app_ver) = self.version_cache.lock().unwrap().get(&key) {
+        if let Some(app_ver) = self.version_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
             return Some(InstalledVersionInfo {
                 app_ver: app_ver.clone(),
                 installed_at: installed_at(&key),
             });
         }
-        self.version_cache.lock().unwrap().insert(key.clone(), None); // placeholder: lookup in flight
+        self.version_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), None); // placeholder: lookup in flight
         let psp = matches!(
             entry.platform,
             Platform::Psp | Platform::NpsPsp | Platform::NpsPsx
@@ -245,7 +245,7 @@ impl InstalledIndex {
                 )))
             });
             let app_ver = resolve_version(read_version_file(&stamped_key), sfo_ver);
-            index.version_cache.lock().unwrap().insert(key, app_ver);
+            index.version_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, app_ver);
             ctx.request_repaint();
         });
         Some(InstalledVersionInfo {
@@ -254,7 +254,7 @@ impl InstalledIndex {
         })
     }
     pub fn force_refresh(&self, ctx: &egui::Context, entries: &[AppEntry]) -> bool {
-        *self.scanned_at.lock().unwrap() = None;
+        *self.scanned_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.refresh(ctx, entries)
     }
     pub fn refresh(&self, ctx: &egui::Context, entries: &[AppEntry]) -> bool {
@@ -265,7 +265,7 @@ impl InstalledIndex {
             return true;
         }
         {
-            let scanned_at = self.scanned_at.lock().unwrap();
+            let scanned_at = self.scanned_at.lock().unwrap_or_else(|e| e.into_inner());
             if scanned_at.is_some_and(|at| at.elapsed() < RESCAN_INTERVAL) {
                 return true;
             }
@@ -273,7 +273,7 @@ impl InstalledIndex {
         self.scanning.store(true, Ordering::Release);
         let wanted: Vec<Wanted> = entries.iter().filter_map(Wanted::from_entry).collect();
         let themes: Vec<AppEntry> = entries.iter().filter(|e| e.platform == Platform::Theme).cloned().collect();
-        let hash_gap = if self.states.lock().unwrap().is_empty() {
+        let hash_gap = if self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
             FIRST_SCAN_HASH_GAP
         } else {
             HASH_GAP
@@ -292,13 +292,13 @@ impl InstalledIndex {
                         ctx.request_repaint();
                     },
                     |summary| {
-                        *index.summary.lock().unwrap() = summary;
+                        *index.summary.lock().unwrap_or_else(|e| e.into_inner()) = summary;
                         ctx.request_repaint();
                     },
                 );
                 index.publish_themes(&themes);
                 ctx.request_repaint();
-                *index.scanned_at.lock().unwrap() = Some(Instant::now());
+                *index.scanned_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
                 index.scanning.store(false, Ordering::Release);
                 ctx.request_repaint();
             });
@@ -315,11 +315,11 @@ impl InstalledIndex {
             .map(|t| (index_key(t), super::theme::state(t)))
             .filter(|(_, s)| *s != InstallState::Absent)
             .collect();
-        let mut states = self.states.lock().unwrap();
+        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let before = states.clone();
         states.retain(|key, _| !key.starts_with(THEME_KEY_PREFIX));
         states.extend(found);
-        *self.counts.lock().unwrap() = count_states(&states);
+        *self.counts.lock().unwrap_or_else(|e| e.into_inner()) = count_states(&states);
         // Rescans run often and nothing usually changed: skip the disk write then.
         if *states != before {
             save_installed_cache(&states);
@@ -335,14 +335,14 @@ impl InstalledIndex {
         if found.is_empty() {
             return;
         }
-        let mut states = self.states.lock().unwrap();
+        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         states.extend(found);
-        *self.counts.lock().unwrap() = count_states(&states);
+        *self.counts.lock().unwrap_or_else(|e| e.into_inner()) = count_states(&states);
         save_installed_cache(&states);
     }
     fn publish(&self, found: HashMap<String, InstallState>, authoritative: bool) {
         let snapshot = {
-            let mut states = self.states.lock().unwrap();
+            let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
             if authoritative {
                 // The folder scan knows nothing about plugins: keep what the registry said.
                 states.retain(|key, _| key.starts_with(PLUGIN_KEY_PREFIX) || key.starts_with(THEME_KEY_PREFIX));
@@ -350,7 +350,7 @@ impl InstalledIndex {
             } else {
                 states.extend(found);
             }
-            *self.counts.lock().unwrap() = count_states(&states);
+            *self.counts.lock().unwrap_or_else(|e| e.into_inner()) = count_states(&states);
             states.clone()
         };
         save_installed_cache(&snapshot);
@@ -359,19 +359,19 @@ impl InstalledIndex {
         if key.is_empty() {
             return;
         }
-        let mut states = self.states.lock().unwrap();
+        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         states.remove(key);
-        *self.counts.lock().unwrap() = count_states(&states);
+        *self.counts.lock().unwrap_or_else(|e| e.into_inner()) = count_states(&states);
         save_installed_cache(&states);
-        self.version_cache.lock().unwrap().remove(key);
+        self.version_cache.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
         clear_pending_install(key);
     }
     /// Replaces every plugin's state with the registry's view of it.
     pub fn set_plugin_states(&self, plugins: impl IntoIterator<Item = (String, InstallState)>) {
-        let mut states = self.states.lock().unwrap();
+        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         states.retain(|key, _| !key.starts_with(PLUGIN_KEY_PREFIX));
         states.extend(plugins.into_iter().map(|(id, state)| (format!("{PLUGIN_KEY_PREFIX}{id}"), state)));
-        *self.counts.lock().unwrap() = count_states(&states);
+        *self.counts.lock().unwrap_or_else(|e| e.into_inner()) = count_states(&states);
         save_installed_cache(&states);
     }
     /// For apps modded or built outside the catalog: record the catalog's digests and version
@@ -386,7 +386,7 @@ impl InstalledIndex {
                 std::fs::write(dir.join(name), hash.to_lowercase())?;
             }
         }
-        self.version_cache.lock().unwrap().remove(&wanted.key);
+        self.version_cache.lock().unwrap_or_else(|e| e.into_inner()).remove(&wanted.key);
         self.mark_installed(&wanted.key);
         Ok(())
     }
@@ -404,9 +404,9 @@ impl InstalledIndex {
         if key.is_empty() {
             return;
         }
-        let mut states = self.states.lock().unwrap();
+        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         states.insert(key.to_owned(), InstallState::Installed);
-        *self.counts.lock().unwrap() = count_states(&states);
+        *self.counts.lock().unwrap_or_else(|e| e.into_inner()) = count_states(&states);
         save_installed_cache(&states);
     }
 }

@@ -162,6 +162,23 @@ fn storage_uncached(_dev: &str) -> Option<(u64, u64)> {
     None
 }
 
+/// "heap 41/192M · cdram 70M free" for the perf overlay and log. Heap is newlib's
+/// mallinfo (the Rust allocator sits on it); cdram is what vitaGL can still take.
+pub fn memory_summary() -> String {
+    #[cfg(target_os = "vita")]
+    {
+        #[repr(C)]
+        struct MallInfo { arena: usize, ordblks: usize, smblks: usize, hblks: usize, hblkhd: usize, usmblks: usize, fsmblks: usize, uordblks: usize, fordblks: usize, keepcost: usize }
+        unsafe extern "C" { fn mallinfo() -> MallInfo; }
+        let heap = unsafe { mallinfo() };
+        let mut free = vitasdk_sys::SceKernelFreeMemorySizeInfo { size: std::mem::size_of::<vitasdk_sys::SceKernelFreeMemorySizeInfo>() as i32, size_user: 0, size_cdram: 0, size_phycont: 0 };
+        unsafe { vitasdk_sys::sceKernelGetFreeMemorySize(&mut free) };
+        const M: usize = 1024 * 1024;
+        format!("heap {}/{}M · cdram {}M free", heap.uordblks / M, heap.arena / M, free.size_cdram as usize / M)
+    }
+    #[cfg(not(target_os = "vita"))]
+    String::new()
+}
 #[cfg(test)]
 mod tests {
     #[test]

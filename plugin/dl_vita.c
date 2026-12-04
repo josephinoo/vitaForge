@@ -116,7 +116,8 @@ int dl_get(const char *url, const char *part, dl_progress cb, void *user, int *s
 	for (;;) {
 		int n = daemon_http_read(s, rbuf, RBUF_SZ);
 		if (n < 0) break;
-		if (n == 0) { rc = DL_OK; break; }
+		/* a clean close short of the known size is a cut connection: retryable, never a finished file */
+		if (n == 0) { rc = (total && (uint64_t)have < total) ? DL_E_NET : DL_OK; break; }
 		if (plat_write(out, rbuf, (uint32_t)n) != n) { rc = DL_E_IO; break; }
 		have += n;
 		if (cb && cb((uint64_t)have, total, user)) { rc = DL_E_CANCEL; break; }

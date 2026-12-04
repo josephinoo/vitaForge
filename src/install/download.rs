@@ -302,9 +302,31 @@ async fn fetch_range_part(
                 continue;
             }
         };
+        // A 206 must start where we asked, or the bytes land at the wrong offset.
+        let range_start = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("bytes "))
+            .and_then(|v| v.split('-').next())
+            .and_then(|v| v.parse::<u64>().ok());
+        if range_start.is_some_and(|s| s != pos) {
+            last_err = anyhow::anyhow!("range server answered from the wrong offset");
+            continue;
+        }
         let mut stream = resp.bytes_stream();
         let mut failed = false;
-        while let Some(chunk) = stream.next().await {
+        loop {
+            // Same stall guard as the single stream: a stuck part otherwise waits the 30 s read timeout per retry.
+            let chunk = match tokio::time::timeout(STALL_TIMEOUT, stream.next()).await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(_) => {
+                    last_err = anyhow::anyhow!("range part stalled");
+                    failed = true;
+                    break;
+                }
+            };
             if cancel.load(Ordering::Relaxed) {
                 bail!(crate::install::CANCELLED_MESSAGE);
             }
@@ -336,9 +358,13 @@ async fn fetch_range_part(
                 break;
             }
         }
+        // Flush what arrived so a retry resumes from the right spot instead of losing the buffer.
+        writer.flush()?;
         if !failed && pos > end {
-            writer.flush()?;
             return Ok(());
+        }
+        if !failed {
+            last_err = anyhow::anyhow!("range part cut short at {pos} of {end}");
         }
     }
     Err(last_err)
@@ -504,8 +530,8 @@ fn join_parts(dest: &Path, starts: &[u64], on_percent: impl FnMut(u32)) -> Resul
 }
 
 /// Reads `dest` and its `.partN` files as the one file they make up. Part i
-/// sits at byte i * (total / parts); `dest` comes first, so a half-joined
-/// `dest` that already covers part of part 1 wins over the part file.
+/// sits at byte i * len(dest); `dest` is always exactly part 0 here, because
+/// fetch_file_from finishes any half-done join before handing parts over.
 pub struct PartsReader {
     files: Vec<(std::fs::File, u64, u64, u64)>,
     pos: u64,
@@ -515,10 +541,13 @@ impl PartsReader {
     pub fn open(dest: &Path) -> std::io::Result<Self> {
         let lens: Vec<u64> = (0..PARALLEL_PARTS).map(|i| downloaded_len_of(dest, i)).collect();
         let mut files = vec![(std::fs::File::open(dest)?, 0, lens[0], 0)];
-        if part_path(dest, PARALLEL_PARTS - 1).exists() {
-            // Only read once every part is complete, so part 1 is exactly total / parts long.
-            let chunk = lens[1];
-            for i in 1..PARALLEL_PARTS {
+        // 1, 2 or 4 parts (adaptive_parts): count the part files actually on disk.
+        let parts = (1..PARALLEL_PARTS).take_while(|&i| part_path(dest, i).exists()).count() + 1;
+        if parts > 1 {
+            // dest is exactly part 0 (fetch_file_from finishes half-done joins), so its length is the chunk;
+            // the last part may be longer (split_ranges gives it the remainder).
+            let chunk = lens[0];
+            for i in 1..parts {
                 files.push((std::fs::File::open(part_path(dest, i))?, i as u64 * chunk, lens[i], 0));
             }
         }
@@ -786,7 +815,12 @@ async fn fetch_file_from(
     if probe.is_none() {
         crate::install::log_file("parallel: range probe failed, using one connection");
     }
-    let part_count = probe.as_ref().map_or(PARALLEL_PARTS, |p| adaptive_parts(p.total));
+    // shortcut: on-device A/B switch for the connection count (write 1, 2 or 4 to the file); drop once adaptive_parts is tuned.
+    let forced = std::fs::read_to_string("ux0:data/vitaforge/force_parts")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|n| (1..=PARALLEL_PARTS).contains(n));
+    let part_count = forced.unwrap_or_else(|| probe.as_ref().map_or(PARALLEL_PARTS, |p| adaptive_parts(p.total)));
     let ranges = probe.as_ref().map(|p| split_ranges(p.total, part_count));
     // A single-stream partial longer than part 0 can't be split; finish it as one stream.
     let fits = ranges.as_ref().is_some_and(|r| {
@@ -799,11 +833,7 @@ async fn fetch_file_from(
             && part_path(dest, 1).exists()
     });
     if let (Some(probe), Some(ranges), true) = (probe.as_ref(), ranges.as_ref(), complete_parts && !fits) {
-        if !join {
-            // PartsReader reads the half-joined prefix from `dest`, the rest from parts.
-            let _ = tx.send(make(probe.total, Some(probe.total), 0));
-            return Ok(());
-        }
+        // Always finish a half-done join, even when the caller reads parts: PartsReader needs dest == part 0.
         crate::install::log_file("parallel: resuming an interrupted join");
         let starts: Vec<u64> = ranges.iter().map(|r| r.0).collect();
         let owned = dest.to_path_buf();
@@ -846,6 +876,13 @@ async fn fetch_file_from(
         });
         // Parts are kept on error so the next try resumes each one.
         or_cancelled(cancel, futures_util::future::try_join_all(futs)).await?;
+        // Feeds the 2-vs-4-connection decision in adaptive_parts: compare MB/s per part count in the log.
+        let secs = started_at.elapsed().as_secs_f64().max(0.001);
+        crate::install::log_file(&format!(
+            "perf/download {part_count} parts: {:.1} MB in {secs:.1}s = {:.2} MB/s",
+            (probe.total - base) as f64 / 1048576.0,
+            (probe.total - base) as f64 / 1048576.0 / secs
+        ));
         if !join {
             crate::install::log_file("parallel: all parts done");
             let elapsed = eta_elapsed(started_at.elapsed().as_secs_f64(), probe.total, base);
@@ -989,6 +1026,12 @@ pub async fn fetch_to(
             received += chunk.len() as u64;
             rep.record(received, total);
         }
+        // A clean close before Content-Length is a cut connection, not success: retry and resume.
+        if !attempt_failed && total.is_some_and(|t| received < t) {
+            last_err = anyhow::anyhow!("the download was cut short ({received} of {} bytes)", total.unwrap_or(0));
+            crate::install::log_file(&format!("download: truncated at {received}/{total:?}, retrying"));
+            attempt_failed = true;
+        }
         if !attempt_failed {
             return Ok(());
         }
@@ -1041,6 +1084,18 @@ mod tests {
         join_parts(&dest, &[0, 2, 4, 6], |_| {}).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"aa112233");
         assert!(!part_path(&dest, 1).exists());
+        let _ = std::fs::remove_file(&dest);
+    }
+    #[test]
+    fn parts_reader_reads_two_part_layout() {
+        use std::io::Read;
+        let dest = std::env::temp_dir().join(format!("vf_reader_2_{}", std::process::id()));
+        std::fs::write(&dest, b"aaaa").unwrap();
+        std::fs::write(part_path(&dest, 1), b"bbbbb").unwrap();
+        let mut out = Vec::new();
+        PartsReader::open(&dest).unwrap().read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"aaaabbbbb");
+        remove_parts(&dest);
         let _ = std::fs::remove_file(&dest);
     }
     #[test]
