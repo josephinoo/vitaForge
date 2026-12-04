@@ -427,6 +427,15 @@ impl Language {
     pub fn theme_kanagawa(self) -> &'static str {
         self.strings(|s| s.theme_kanagawa)
     }
+    pub fn theme_daylight(self) -> &'static str {
+        self.strings(|s| s.theme_daylight)
+    }
+    pub fn theme_paper(self) -> &'static str {
+        self.strings(|s| s.theme_paper)
+    }
+    pub fn theme_latte(self) -> &'static str {
+        self.strings(|s| s.theme_latte)
+    }
     pub fn settings_account(self) -> &'static str {
         self.strings(|s| s.settings_account)
     }
@@ -944,6 +953,9 @@ struct LocalizedStrings {
     theme_rose_pine: &'static str,
     theme_everforest: &'static str,
     theme_kanagawa: &'static str,
+    theme_daylight: &'static str,
+    theme_paper: &'static str,
+    theme_latte: &'static str,
     theme_vita_classic: &'static str,
     theme_graphite: &'static str,
     theme_forest: &'static str,
@@ -1137,6 +1149,9 @@ impl LocalizedStrings {
             theme_rose_pine: r("theme-rose-pine"),
             theme_everforest: r("theme-everforest"),
             theme_kanagawa: r("theme-kanagawa"),
+            theme_daylight: r("theme-daylight"),
+            theme_paper: r("theme-paper"),
+            theme_latte: r("theme-latte"),
             theme_vita_classic: r("theme-vita-classic"),
             theme_graphite: r("theme-graphite"),
             theme_forest: r("theme-forest"),

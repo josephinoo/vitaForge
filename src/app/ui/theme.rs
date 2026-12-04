@@ -83,6 +83,9 @@ pub enum ThemeId {
     Everforest,
     Kanagawa,
     OledBlack,
+    Daylight,
+    Paper,
+    Latte,
 }
 
 impl<'de> serde::Deserialize<'de> for ThemeId {
@@ -103,7 +106,7 @@ impl<'de> serde::Deserialize<'de> for ThemeId {
 }
 
 impl ThemeId {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 23] = [
         Self::Midnight,
         Self::VitaClassic,
         Self::Obsidian,
@@ -124,7 +127,14 @@ impl ThemeId {
         Self::Everforest,
         Self::Kanagawa,
         Self::HighContrast,
+        Self::Daylight,
+        Self::Paper,
+        Self::Latte,
     ];
+
+    pub fn is_light(self) -> bool {
+        matches!(self, Self::Daylight | Self::Paper | Self::Latte)
+    }
 
     pub fn palette(self) -> &'static Palette {
         match self {
@@ -148,9 +158,84 @@ impl ThemeId {
             Self::RosePine => &ROSE_PINE,
             Self::Everforest => &EVERFOREST,
             Self::Kanagawa => &KANAGAWA,
+            Self::Daylight => &DAYLIGHT,
+            Self::Paper => &PAPER,
+            Self::Latte => &LATTE,
         }
     }
 }
+
+const DAYLIGHT: Palette = Palette {
+    bg_deep: rgb(0xf4f6f9),
+    bg_header: rgb(0xffffff),
+    bg_card: rgb(0xffffff),
+    bg_card_hover: rgb(0xe6ecf4),
+    separator: rgb(0xcbd5e1),
+    text: rgb(0x0f172a),
+    text_dim: rgb(0x334155),
+    text_faint: rgb(0x526074),
+    accent: rgb(0x0066cc),
+    accent_soft: rgb(0x0284c7),
+    primary: rgb(0x0066cc),
+    primary_hover: rgb(0x0052a3),
+    focus: rgb(0x0052a3),
+    focus_glow: glow(0x0066cc, 55),
+    success: rgb(0x16803c),
+    success_hover: rgb(0x156932),
+    warning: rgb(0xb45309),
+    warning_hover: rgb(0x92400e),
+    danger: rgb(0xc81e1e),
+    danger_bg: rgb(0xfde8e8),
+    glass_edge: glow(0x94a3b8, 0x66),
+};
+
+const PAPER: Palette = Palette {
+    bg_deep: rgb(0xf7f3ea),
+    bg_header: rgb(0xfdfaf3),
+    bg_card: rgb(0xfdfaf3),
+    bg_card_hover: rgb(0xebe4d4),
+    separator: rgb(0xd4cab6),
+    text: rgb(0x1f1c18),
+    text_dim: rgb(0x453f36),
+    text_faint: rgb(0x635b4e),
+    accent: rgb(0x0f766e),
+    accent_soft: rgb(0x0d9488),
+    primary: rgb(0x0f766e),
+    primary_hover: rgb(0x115e59),
+    focus: rgb(0x0f766e),
+    focus_glow: glow(0x0f766e, 55),
+    success: rgb(0x16803c),
+    success_hover: rgb(0x156932),
+    warning: rgb(0xb45309),
+    warning_hover: rgb(0x92400e),
+    danger: rgb(0xc81e1e),
+    danger_bg: rgb(0xfce7e7),
+    glass_edge: glow(0xa89f8d, 0x66),
+};
+
+const LATTE: Palette = Palette {
+    bg_deep: rgb(0xeff1f5),
+    bg_header: rgb(0xe6e9ef),
+    bg_card: rgb(0xfafbfd),
+    bg_card_hover: rgb(0xdce0e8),
+    separator: rgb(0xbcc0cc),
+    text: rgb(0x282b3a),
+    text_dim: rgb(0x4c4f69),
+    text_faint: rgb(0x5c5f77),
+    accent: rgb(0x1e66f5),
+    accent_soft: rgb(0x209fb5),
+    primary: rgb(0x1e66f5),
+    primary_hover: rgb(0x1752c7),
+    focus: rgb(0x1e66f5),
+    focus_glow: glow(0x1e66f5, 55),
+    success: rgb(0x2e8540),
+    success_hover: rgb(0x256b33),
+    warning: rgb(0xbd6b00),
+    warning_hover: rgb(0x9e5900),
+    danger: rgb(0xc81d3d),
+    danger_bg: rgb(0xfbe5ea),
+    glass_edge: glow(0x8c8fa1, 0x66),
+};
 
 const MIDNIGHT: Palette = Palette {
     bg_deep: rgb(0x000000),
@@ -753,7 +838,7 @@ pub const GRID_BOTTOM_PAD: f32 = 12.0;
 pub const TILE_LABEL_HEIGHT: f32 = 22.0;
 pub const TILE_LABEL_GAP: f32 = 4.0;
 pub const COVER_ASPECT: f32 = 1.0;
-pub const SCREEN_MARGIN: f32 = 14.0;
+pub const SCREEN_MARGIN: f32 = 20.0;
 pub const SIDEBAR_WIDTH: f32 = 146.0;
 pub const SIDEBAR_GAP: f32 = 14.0;
 pub const SIDEBAR_ROW_HEIGHT: f32 = 34.0;
@@ -815,7 +900,11 @@ pub fn apply_theme(ctx: &egui::Context) {
 
 fn apply_visuals(ctx: &egui::Context) {
     let p = pal();
-    let mut visuals = egui::Visuals::dark();
+    let mut visuals = if active_theme().is_light() {
+        egui::Visuals::light()
+    } else {
+        egui::Visuals::dark()
+    };
     visuals.panel_fill = p.bg_deep;
     visuals.window_fill = p.bg_deep;
     visuals.selection.bg_fill = p.accent.gamma_multiply(0.35);
@@ -888,7 +977,12 @@ pub fn paint_frosted(painter: &egui::Painter, rect: egui::Rect, radius: f32, sha
         let uv = egui::Rect::from_min_max(map(rect.min), map(rect.max));
         painter.add(egui::epaint::RectShape::filled(rect, radius, egui::Color32::WHITE).with_texture(f.texture, uv));
     }
-    painter.rect_filled(rect, radius, egui::Color32::from_black_alpha(shade));
+    let scrim = if active_theme().is_light() {
+        pal().bg_card.gamma_multiply(f32::from(shade) / 255.0)
+    } else {
+        egui::Color32::from_black_alpha(shade)
+    };
+    painter.rect_filled(rect, radius, scrim);
 }
 
 pub fn paint_hero(ui: &egui::Ui, icons: &IconCache, entry: &crate::data::AppEntry) -> bool {

@@ -575,9 +575,9 @@ fn catalog_screen(
         .show(ctx, |ui| {
             #[cfg(not(target_os = "vita"))]
             paint_background(ui.painter(), ui.clip_rect());
-            if home {
+            if home && home_focus.is_some() {
                 self::home::home_glow(ui, apps, filtered_indices);
-            } else if tab == StoreTab::Categories
+            } else if (home || tab == StoreTab::Categories)
                 && let Some(entry) = filtered_indices.get(selected.unwrap_or(0)).and_then(|&i| apps.get(i))
             {
                 selection_glow(ui, icons, entry);

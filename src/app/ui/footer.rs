@@ -155,7 +155,7 @@ pub(crate) fn button_hints(
     note: Option<StatusNote>,
 ) -> Vec<AppCommand> {
     let mut commands = Vec::new();
-    const PAD_Y: f32 = 6.0;
+    const PAD_Y: f32 = 8.0;
     const GLYPH: f32 = 14.0;
     egui::TopBottomPanel::bottom("hints")
         .exact_height(HINT_BAR_HEIGHT)

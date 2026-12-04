@@ -492,7 +492,7 @@ fn stream_files(
 fn join_parts(dest: &Path, starts: &[u64], on_percent: impl FnMut(u32)) -> Result<()> {
     let out = std::fs::OpenOptions::new().append(true).open(dest)?;
     let joined = out.metadata()?.len();
-    let parts: Vec<_> = (1..PARALLEL_PARTS)
+    let parts: Vec<_> = (1..starts.len())
         .filter(|&i| joined < starts[i] + std::fs::metadata(part_path(dest, i)).map(|m| m.len()).unwrap_or(0))
         .map(|i| (part_path(dest, i), joined.saturating_sub(starts[i])))
         .collect();
@@ -1040,6 +1040,16 @@ mod tests {
         }
         join_parts(&dest, &[0, 2, 4, 6], |_| {}).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"aa112233");
+        assert!(!part_path(&dest, 1).exists());
+        let _ = std::fs::remove_file(&dest);
+    }
+    #[test]
+    fn join_parts_handles_fewer_than_max_parts() {
+        let dest = std::env::temp_dir().join(format!("vf_join_2_{}", std::process::id()));
+        std::fs::write(&dest, b"aa").unwrap();
+        std::fs::write(part_path(&dest, 1), b"11").unwrap();
+        join_parts(&dest, &[0, 2], |_| {}).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"aa11");
         assert!(!part_path(&dest, 1).exists());
         let _ = std::fs::remove_file(&dest);
     }

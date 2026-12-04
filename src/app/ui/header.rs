@@ -137,7 +137,7 @@ pub(crate) fn catalog_header(
 fn status_bar(ctx: &egui::Context, lang: Language, update_all: &crate::app::ui::UpdateAllUi) {
     let painter = ctx.layer_painter(egui::LayerId::background());
     let screen = ctx.screen_rect();
-    let middle = screen.top() + 8.0;
+    let middle = screen.top() + 10.0;
     if let crate::app::ui::UpdateAllUi::Running(label) = update_all {
         let left = screen.left() + SCREEN_MARGIN;
         painter.circle_filled(egui::pos2(left + 3.0, middle), 3.0, pal().warning);
@@ -165,7 +165,14 @@ fn status_bar(ctx: &egui::Context, lang: Language, update_all: &crate::app::ui::
         let full = body.shrink(2.0);
         let level = egui::vec2((full.width() * f32::from(percent) / 100.0).max(1.0), full.height());
         painter.rect_filled(egui::Rect::from_min_size(full.min, level), 0.5, color);
-        right = body.left() - 6.0;
+        let pct_rect = painter.text(
+            egui::pos2(body.left() - 4.0, middle),
+            egui::Align2::RIGHT_CENTER,
+            format!("{percent}%"),
+            font(11.0),
+            color,
+        );
+        right = pct_rect.left() - 8.0;
     }
     let mut stamp = crate::app::sysinfo::clock_hhmm();
     if let Some((weekday, day, month)) = crate::app::sysinfo::local_date() {

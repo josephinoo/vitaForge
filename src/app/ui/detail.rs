@@ -47,7 +47,7 @@ pub(crate) fn detail_screen(
         .frame(
             egui::Frame::NONE
                 .fill(glass(pal().bg_header))
-                .inner_margin(egui::vec2(SCREEN_MARGIN, 4.0)),
+                .inner_margin(egui::vec2(SCREEN_MARGIN, 8.0)),
         )
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -1303,11 +1303,10 @@ fn draw_screenshot(
         return;
     }
     if let Some(texture) = icons.get_sized(ui.ctx(), url, crate::app::icons::MAX_SCREENSHOT_SIDE) {
-        ui.painter().image(
-            texture.id(),
-            rect,
-            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-            pal().text,
+        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        ui.painter().add(
+            egui::epaint::RectShape::filled(rect, RADIUS_MD, egui::Color32::WHITE)
+                .with_texture(texture.id(), uv),
         );
         ui.painter().rect_stroke(
             rect,

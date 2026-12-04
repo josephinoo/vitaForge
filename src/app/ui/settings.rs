@@ -210,6 +210,9 @@ pub fn theme_label(theme: ThemeId, lang: Language) -> &'static str {
         ThemeId::RosePine => lang.theme_rose_pine(),
         ThemeId::Everforest => lang.theme_everforest(),
         ThemeId::Kanagawa => lang.theme_kanagawa(),
+        ThemeId::Daylight => lang.theme_daylight(),
+        ThemeId::Paper => lang.theme_paper(),
+        ThemeId::Latte => lang.theme_latte(),
     }
 }
 
