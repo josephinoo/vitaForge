@@ -106,10 +106,12 @@ fn run() -> anyhow::Result<()> {
         .on_thread_start(lower_background_priority)
         .build()?;
     let _guard = runtime.enter();
-    // Emulators expect their ROM folder to exist before the first launch.
-    for console in &roms::ROM_CONSOLES {
-        let _ = std::fs::create_dir_all(roms::storage_dir_for(console.code));
-    }
+    // Emulators expect their ROM folder to exist before the first launch, not before our first frame.
+    runtime.spawn_blocking(|| {
+        for console in &roms::ROM_CONSOLES {
+            let _ = std::fs::create_dir_all(roms::storage_dir_for(console.code));
+        }
+    });
     install::log_file("boot: creating app");
     let app = App::new()?;
     install::log_file("boot: entering shell");
