@@ -79,18 +79,28 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
             verified_tab,
             previous,
         } => {
+            let foreground = app.install.as_ref().is_some_and(|job| job.app_id == entry.id);
             let progress = app
                 .install
                 .as_ref()
                 .filter(|job| job.app_id == entry.id)
-                .map(shown_progress);
+                .map(|job| shown_progress(job).clone())
+                // a background job for this title shows on the same button, so it no longer reads "Install"
+                .or_else(|| {
+                    downloads::in_flight(&entry.name).map(|row| crate::install::Progress::Downloading {
+                        received: row.done_bytes,
+                        total: (row.total_bytes > 0).then_some(row.total_bytes),
+                        elapsed_secs: 0,
+                    })
+                });
             let mut commands = detail_screen(
                 ctx,
                 &app.icons,
                 &app.installed,
                 app.lang,
                 entry,
-                progress,
+                progress.as_ref(),
+                foreground,
                 app.navigation_locked(),
                 app.cancel_armed(),
                 *scroll_delta,
@@ -244,40 +254,14 @@ fn bg_plugin_modal(ctx: &egui::Context, is_update: bool, commands: &mut Vec<AppC
                             .color(theme::pal().text_dim),
                         );
                         ui.add_space(18.0);
-                        ui.horizontal(|ui| {
-                            let confirm = if is_update {
-                                "✕ Update & Reboot"
-                            } else {
-                                "✕ Install & Reboot"
-                            };
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new(confirm)
-                                            .size(theme::FONT_BODY)
-                                            .strong()
-                                            .color(theme::pal().text),
-                                    )
-                                    .fill(theme::pal().accent)
-                                    .corner_radius(theme::RADIUS_SM),
-                                )
-                                .clicked()
-                            {
+                        crate::app::ui::widgets::centered_row(ui, |ui| {
+                            // drawn button icons: the UI font has no ✕ ○ glyphs (showed as a box and an "O")
+                            let confirm = if is_update { "Update & Reboot" } else { "Install & Reboot" };
+                            if self::detail::prompt_chip(ui, self::widgets::Glyph::Cross, confirm, true) {
                                 commands.push(AppCommand::Input(InputCommand::Confirm));
                             }
                             ui.add_space(12.0);
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new("○ Cancel")
-                                            .size(theme::FONT_BODY)
-                                            .color(theme::pal().text_dim),
-                                    )
-                                    .fill(theme::pal().bg_card_hover)
-                                    .corner_radius(theme::RADIUS_SM),
-                                )
-                                .clicked()
-                            {
+                            if self::detail::prompt_chip(ui, self::widgets::Glyph::Circle, "Cancel", false) {
                                 commands.push(AppCommand::Input(InputCommand::Back));
                             }
                         });
@@ -337,7 +321,7 @@ fn self_update_modal(
                         );
                         ui.add_space(20.0);
                         ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
-                            ui.horizontal(|ui| {
+                            crate::app::ui::widgets::centered_row(ui, |ui| {
                                 if crate::app::ui::detail::prompt_chip(ui, Glyph::Cross, lang.update(), true) {
                                     commands.push(AppCommand::SelfUpdate);
                                 }

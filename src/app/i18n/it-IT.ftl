@@ -466,6 +466,7 @@ months-short = Gen Feb Mar Apr Mag Giu Lug Ago Set Ott Nov Dic
 # Background downloads queue
 dl-title = Download
 dl-summary = { $active } attivi · { $queued } in coda
+dl-free = { $size } liberi
 dl-section-active = ATTIVI
 dl-section-queued = IN ARRIVO
 dl-section-recent = RECENTI

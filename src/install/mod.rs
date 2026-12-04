@@ -1134,9 +1134,12 @@ fn apply_self_update(stage: &Path, dest: &Path, backup: &Path) -> Result<()> {
     Ok(())
 }
 async fn probe_content_length(url: &str, known_size: u64) -> Option<u64> {
-    if known_size > 0 {
-        return Some(known_size);
-    }
+    // Ask the server first: the plugin's proxy promises this exact size to SceDownload and
+    // bg_claim rejects any other, so a stale catalog size meant a failed download every time.
+    let asked = probe_remote_length(url).await;
+    asked.or((known_size > 0).then_some(known_size))
+}
+async fn probe_remote_length(url: &str) -> Option<u64> {
     let resp = crate::net::client()
         .head(url)
         .timeout(std::time::Duration::from_secs(4))
@@ -1144,7 +1147,13 @@ async fn probe_content_length(url: &str, known_size: u64) -> Option<u64> {
         .send()
         .await
         .ok()?;
-    resp.content_length().filter(|&n| n > 0)
+    // HEAD has an empty body, so read the header itself rather than the body's size hint.
+    resp.status().is_success().then_some(())?;
+    resp.headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
 }
 
 /// Routes a Vita VPK (and optional Game Data ZIP) through Sony's native LiveArea
@@ -1265,6 +1274,8 @@ pub async fn retry_native_job(id: String) -> Result<()> {
         bg_jobs::discard(dir, &new_id);
         return Err(err).context("Failed to re-queue the background download");
     }
+    // keep this game's icon, not whichever game was staged last
+    let _ = std::fs::copy(dir.join(format!("{id}.png")), dir.join(format!("{new_id}.png")));
     bg_jobs::forget(dir, &id);
     log_file(&format!("Retried background download '{}'", job.name));
     Ok(())

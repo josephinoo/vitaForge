@@ -19,4 +19,8 @@ int dl_init(void);
  * (non-zero aborts). `buf` is the caller's, so streams can run in parallel. Vita only. */
 int dl_stream(const char *url, int ranged, uint64_t start, uint64_t end, unsigned char *buf, uint32_t cap,
               int (*sink)(const void *data, int n, void *user), void *user);
+/* archive.org only: 4 parallel 128 KB Range blocks forwarded in order (PSVitaHub's accelerator).
+ * DL_E_NET with *sent < length means: resume with dl_stream from start + *sent. */
+int dl_stream_ia(const char *url, uint64_t start, uint64_t end,
+                 int (*sink)(const void *data, int n, void *user), void *user, uint64_t *sent);
 #endif

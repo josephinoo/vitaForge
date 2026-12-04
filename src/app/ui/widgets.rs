@@ -845,3 +845,17 @@ mod focus_scroll_tests {
         assert!(offset > 50.0, "drag was snapped back: {offset}");
     }
 }
+
+/// A row of buttons centred in a centred modal: `ui.horizontal` always packs to the left.
+/// Uses last frame's width (painted every frame, so only the very first frame sits left).
+pub(crate) fn centered_row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let id = ui.id().with("centered_row");
+    let width: f32 = ui.ctx().data(|d| d.get_temp(id)).unwrap_or(0.0);
+    ui.horizontal(|ui| {
+        ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
+        let start = ui.cursor().min.x;
+        add(ui);
+        let used = ui.min_rect().max.x - start;
+        ui.ctx().data_mut(|d| d.insert_temp(id, used));
+    });
+}

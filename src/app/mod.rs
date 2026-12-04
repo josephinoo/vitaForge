@@ -832,6 +832,9 @@ pub struct VerifyDraft {
     pub focus: usize,
 }
 
+/// Mirrors `App::pending_reboot` for the Home tile, which is drawn far from `App`.
+pub static REBOOT_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub struct App {
     pub state: AppState,
     pub icons: IconCache,
@@ -841,6 +844,8 @@ pub struct App {
     pub self_update: Option<SelfUpdateInfo>,
     pub self_update_prompt: bool,
     needs_installed_rescan: bool,
+    /// Finished background jobs seen last tick; growth means a plugin/BGDL install just landed.
+    bg_finished_seen: usize,
     load_rx: Option<oneshot::Receiver<CatalogSource>>,
     theme_detail_rx: Option<oneshot::Receiver<(String, data::psvt::Detail)>>,
     themes_rx: Option<oneshot::Receiver<Option<Vec<AppEntry>>>>,
@@ -1142,6 +1147,7 @@ impl App {
             self_update: None,
             self_update_prompt: false,
             needs_installed_rescan: true,
+            bg_finished_seen: usize::MAX,
             load_rx: Some(rx),
             theme_detail_rx: None,
             themes_rx: None,
@@ -1329,8 +1335,12 @@ impl App {
     }
     /// A running install pins the user to the page that started it, except
     /// during "update all", where the queue runs on its own and they can browse.
+    /// Only a self-update locks navigation (it restarts the app); any other install keeps
+    /// running in `self.install` while the user browses, and its detail button shows progress.
     pub fn navigation_locked(&self) -> bool {
-        self.install_busy() && !self.update_active
+        self.install
+            .as_ref()
+            .is_some_and(|job| job.app_id == SELF_UPDATE_ID && !job.progress.is_finished())
     }
     /// What "update all" would install: homebrew and plugins with a newer
     /// version, no extra data to pick, never the store itself.
@@ -1391,6 +1401,11 @@ impl App {
         self.icons.publish_completed(ctx);
         self.roms.poll();
         self.sync_chat_client();
+        let bg_finished = crate::app::ui::downloads::cached_summary().finished;
+        if bg_finished > self.bg_finished_seen {
+            self.needs_installed_rescan = true;
+        }
+        self.bg_finished_seen = bg_finished;
         if self.needs_installed_rescan {
             let entries: &[AppEntry] = match &self.state {
                 AppState::Catalog(catalog) => &catalog.apps,
@@ -1418,6 +1433,7 @@ impl App {
             if previous != job.progress && job.progress == crate::install::Progress::RebootRequired {
                 crate::install::requirements::invalidate_all();
                 self.pending_reboot = true;
+                REBOOT_PENDING.store(true, std::sync::atomic::Ordering::Relaxed);
                 self.needs_installed_rescan = true;
                 if self.install_notifications {
                     crate::install::notify::install_finished(self.lang, &job.title);
@@ -1452,6 +1468,7 @@ impl App {
                 Ok(()) => {
                     if key.starts_with("PLUGIN-") {
                         self.pending_reboot = true;
+                REBOOT_PENDING.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
                     self.installed.mark_removed(&key);
                     crate::install::requirements::invalidate_all();
@@ -1952,6 +1969,7 @@ impl App {
         match result {
             Ok(_) => {
                 self.pending_reboot = true;
+                REBOOT_PENDING.store(true, std::sync::atomic::Ordering::Relaxed);
                 self.tai_notice = Some(notice);
             }
             Err(err) => {
@@ -2581,21 +2599,6 @@ impl App {
                 }
                 if matches!(self.state, AppState::Detail { clash_prompt: Some(_), .. }) {
                     return self.handle_command(AppCommand::CancelClash);
-                }
-                if matches!(self.state, AppState::Detail { .. })
-                    && !self.update_active
-                    && self.install.as_ref().is_some_and(|job| job.progress.is_cancellable())
-                {
-                    if self.install.as_ref().is_some_and(|job| job.cancel.load(std::sync::atomic::Ordering::Relaxed)) {
-                        return Ok(());
-                    }
-                    // ○ means "back" everywhere else, so one press must not throw away a download.
-                    if !self.cancel_armed() {
-                        self.cancel_armed_at = Some(std::time::Instant::now());
-                        return Ok(());
-                    }
-                    self.cancel_armed_at = None;
-                    return self.handle_command(AppCommand::CancelInstall);
                 }
                 if let AppState::Detail { detail_focus, .. } = &mut self.state {
                     if *detail_focus != DetailFocus::Primary {
@@ -4143,6 +4146,30 @@ impl App {
         self.handle_command(AppCommand::InstallCurrent)
     }
     fn install_current(&mut self) {
+        // ✕ on a running install is the modal's CANCEL; ○ now just leaves and the install keeps going.
+        // Two presses, so one stray ✕ never throws away a download.
+        if let AppState::Detail { app, .. } = &self.state
+            && !self.update_active
+            && self.install.as_ref().is_some_and(|job| job.app_id == app.id && job.progress.is_cancellable())
+        {
+            if self.install.as_ref().is_some_and(|job| job.cancel.load(std::sync::atomic::Ordering::Relaxed)) {
+                return;
+            }
+            if !self.cancel_armed() {
+                self.cancel_armed_at = Some(std::time::Instant::now());
+                return;
+            }
+            self.cancel_armed_at = None;
+            let _ = self.handle_command(AppCommand::CancelInstall);
+            return;
+        }
+        // Already downloading in the background: show it instead of queuing the same title twice.
+        if let AppState::Detail { app, .. } = &self.state
+            && crate::app::ui::downloads::in_flight(&app.name).is_some()
+        {
+            let _ = self.handle_command(AppCommand::OpenDownloads);
+            return;
+        }
         let busy = self.install.as_ref().is_some_and(|job| !job.progress.is_finished());
         if let AppState::Detail { app, data_prompt, data_language, data_step, .. } =
             &mut self.state

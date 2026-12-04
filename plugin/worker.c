@@ -157,6 +157,13 @@ static int verify_md5(const char *path)
 /* Returns when the job reached a terminal state, was paused, or was cancelled. */
 static const char *Q; /* queue dir of the running tick */
 
+/* <queue>/<id>.png, staged by the app per job so each card shows its own game */
+static const char *job_icon(void)
+{
+	static char p[600];
+	return cat(p, sizeof(p), Q, C.id, ".png") ? NULL : p;
+}
+
 static void run(void)
 {
 	char part[600], tid[16] = { 0 };
@@ -183,9 +190,19 @@ static void run(void)
 			}
 		}
 		if (rc == DL_E_CANCEL) goto interrupted;
-		if (rc == DL_E_HTTP) { set(JS_FAILED, "server refused the download (HTTP error)"); return; }
-		if (rc == DL_E_IO) { set(JS_FAILED, "couldn't write the download (disk full?)"); return; }
-		if (rc != DL_OK) { set(JS_FAILED, "network error: gave up after 5 retries"); return; }
+		/* like 201/207 below, say so on the console too: these used to fail silently */
+		if (rc == DL_E_HTTP) {
+			char msg[64] = "Server refused the download (HTTP ";
+			char *e = msg + strlen(msg);
+			int code = http > 0 && http < 1000 ? http : 0;
+			e[0] = (char)('0' + code / 100); e[1] = (char)('0' + code / 10 % 10); e[2] = (char)('0' + code % 10);
+			e[3] = ')'; e[4] = 0;
+			set(JS_FAILED, msg);
+			notify_send(C.job.name, msg, job_icon());
+			return;
+		}
+		if (rc == DL_E_IO) { set(JS_FAILED, "couldn't write the download (disk full?)"); notify_send(C.job.name, "Download failed: disk full?", job_icon()); return; }
+		if (rc != DL_OK) { set(JS_FAILED, "network error: gave up after 5 retries"); notify_send(C.job.name, "Download failed: network error", job_icon()); return; }
 		if (plat_rename(part, C.job.dest)) { set(JS_FAILED, "couldn't finalise the download"); return; }
 	}
 	if (C.job.md5[0]) {
@@ -198,18 +215,18 @@ static void run(void)
 		set(JS_EXTRACTING, NULL);
 		int rc = zipx_extract(C.job.dest, C.job.extract_to, C.job.overwrite, ex_cb, NULL);
 		if (rc == ZIPX_E_CANCEL) goto interrupted;
-		if (rc) { set(JS_FAILED, zerr(rc)); notify_send(C.job.name, zerr(rc)); return; }
+		if (rc) { set(JS_FAILED, zerr(rc)); notify_send(C.job.name, zerr(rc), job_icon()); return; }
 		plat_remove(C.job.dest);
 	} else if (!strcmp(C.job.kind, "vpk")) {
 		set(JS_EXTRACTING, NULL);
 		int rc = vpk_install(C.job.dest, ex_cb, NULL, tid);
 		if (rc == ZIPX_E_CANCEL) goto interrupted;
-		if (rc) { set(JS_FAILED, "vpk install failed"); notify_send(C.job.name, "Install failed"); return; }
+		if (rc) { set(JS_FAILED, "vpk install failed"); notify_send(C.job.name, "Install failed", job_icon()); return; }
 		plat_remove(C.job.dest);
 	}
 	set(JS_COMPLETED, NULL);
 	notify_completed(Q, C.id, tid);
-	notify_send(C.job.name, !strcmp(C.job.kind, "vpk_only") ? "Ready to install" : "Installed");
+	notify_send(C.job.name, !strcmp(C.job.kind, "vpk_only") ? "Ready to install" : "Installed", job_icon());
 	return;
 
 interrupted:
