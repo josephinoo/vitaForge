@@ -17,6 +17,8 @@ pub(crate) fn detail_screen(
     lang: Language,
     entry: &crate::data::AppEntry,
     install: Option<&crate::install::Progress>,
+    // false for a background (plugin/BGDL) job: it shows on the button only, never as the blocking modal
+    install_modal: bool,
     busy: bool,
     cancel_armed: bool,
     scroll_delta: f32,
@@ -65,12 +67,11 @@ pub(crate) fn detail_screen(
     let cancellable = install.is_some_and(|job| job.is_cancellable());
     let primary = detail_actions::primary(entry, state);
     let failed = install.is_some_and(|job| matches!(job, crate::install::Progress::Failed(_)));
-    if busy {
-        let hints: &[(Glyph, &str)] = if cancellable {
-            &[(Glyph::Circle, if cancel_armed { lang.cancel_confirm() } else { lang.cancel_btn() })]
-        } else {
-            &[]
-        };
+    if busy || (install_modal && cancellable) {
+        // ✕ cancels (twice), ○ leaves: the install keeps running while the user browses
+        let cancel = if cancel_armed { lang.cancel_confirm() } else { lang.cancel_btn() };
+        let with_cancel = [(Glyph::Cross, cancel), (Glyph::Circle, lang.back())];
+        let hints: &[(Glyph, &str)] = if cancellable { &with_cancel } else { &[] };
         commands.extend(button_hints(ctx, lang, hints, None));
     } else if install.is_some() {
         let mut hints = vec![(Glyph::Circle, lang.btn_back())];
@@ -180,7 +181,7 @@ pub(crate) fn detail_screen(
                                     .color(pal().text_dim),
                             );
                             ui.add_space(18.0);
-                            ui.horizontal(|ui| {
+                            crate::app::ui::widgets::centered_row(ui, |ui| {
                                 if prompt_chip(ui, Glyph::Cross, lang.uninstall_btn(), prompt_confirm_focused) {
                                     commands.push(AppCommand::ConfirmUninstall);
                                 }
@@ -273,7 +274,7 @@ pub(crate) fn detail_screen(
         }
     }
 
-    if let Some(job) = install {
+    if let Some(job) = install.filter(|_| install_modal) {
         install_progress_modal_opt(ctx, lang, &entry.name, job, cancellable, cancel_armed, dimmed, &mut commands);
     }
 
@@ -2269,6 +2270,7 @@ mod tests {
                 None,
                 false,
                 false,
+                false,
                 0.0,
                 &[],
                 true,
@@ -2330,7 +2332,7 @@ mod tests {
             };
             let _ = ctx.run(input, |ctx| {
                 for command in super::detail_screen(
-                    ctx, &icons, &installed, super::Language::English, &entry, None, false, false, offset, &[], true, None,
+                    ctx, &icons, &installed, super::Language::English, &entry, None, false, false, false, offset, &[], true, None,
                     false, None, false, 0, crate::input::DataStep::Choice, false, false, None, &[], None,
                     super::DetailFocus::Primary, false, None, 0, None, false,
                 ) {
@@ -2375,6 +2377,7 @@ mod tests {
                     super::Language::English,
                     &entry,
                     None,
+                    false,
                     false,
                     false,
                     0.0,

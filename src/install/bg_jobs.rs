@@ -125,13 +125,15 @@ pub fn enqueue(dir: &Path, job: &Job) -> Result<String> {
 pub fn enqueue_native(dir: &Path, job: &Job) -> Result<(String, String)> {
     anyhow::ensure!(job.size > 0, "a native-bar download needs its size");
     let id = enqueue_with(dir, job, true)?;
+    // Per-job notification icon: the shared staged icon is overwritten by the next enqueue.
+    let _ = std::fs::copy("ux0:data/vitaforge/bgdl_icon.png", path(dir, &id, "png"));
     let url = format!("http://127.0.0.1:{PROXY_PORT}/dl/{id}.jpg");
     Ok((id, url))
 }
 
 /// Removes every file of job `id` (job, plugin state, native-bar folder record).
 pub fn forget(dir: &Path, id: &str) {
-    for ext in ["job", "state", "folder", "ctl"] {
+    for ext in ["job", "state", "folder", "ctl", "png"] {
         let _ = std::fs::remove_file(path(dir, id, ext));
     }
 }
@@ -139,6 +141,7 @@ pub fn forget(dir: &Path, id: &str) {
 /// Forgets a job that SceDownload refused.
 pub fn discard(dir: &Path, id: &str) {
     let _ = std::fs::remove_file(path(dir, id, "job"));
+    let _ = std::fs::remove_file(path(dir, id, "png"));
 }
 
 /// Clock-independent loopback handshake to verify `vitaforge_bg.suprx` is listening.

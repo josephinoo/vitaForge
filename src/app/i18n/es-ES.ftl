@@ -471,6 +471,7 @@ months-short = Ene Feb Mar Abr May Jun Jul Ago Sep Oct Nov Dic
 # Background downloads queue
 dl-title = Descargas
 dl-summary = { $active } activas · { $queued } en cola
+dl-free = { $size } libres
 dl-section-active = ACTIVAS
 dl-section-queued = A CONTINUACIÓN
 dl-section-recent = RECIENTES

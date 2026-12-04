@@ -304,7 +304,7 @@ static int read_line_raw(DaemonHttpStream* s, char* line, size_t cap) {
 static void load_ia_cookie_header(char* out, size_t outCap) {
     if (!out || outCap == 0) return;
     out[0] = '\0';
-    SceUID fd = sceIoOpen("ux0:data/PSVitaHub/ia_cookies.txt", SCE_O_RDONLY, 0);
+    SceUID fd = sceIoOpen("ux0:data/vitaforge/ia_cookies.txt", SCE_O_RDONLY, 0);
     if (fd < 0) return;
     int n = sceIoRead(fd, out, (SceSize)(outCap - 1));
     sceIoClose(fd);
@@ -373,8 +373,8 @@ DaemonHttpStream* daemon_http_open_ex(const char* url,
 
         int sndTo = 15 * 1000 * 1000;
         int rcvTo = 30 * 1000 * 1000;
-        int rcvBuf = 64 * 1024;
-        int sndBuf = 16 * 1024;
+        int rcvBuf = 256 * 1024; /* PSVitaHub daemon values (rcv 256K / snd 64K) inside SceShell */
+        int sndBuf = 64 * 1024;
         int noDelay = 1;
         sceNetSetsockopt(sock, SCE_NET_SOL_SOCKET, SCE_NET_SO_SNDTIMEO, &sndTo, sizeof(sndTo));
         sceNetSetsockopt(sock, SCE_NET_SOL_SOCKET, SCE_NET_SO_RCVTIMEO, &rcvTo, sizeof(rcvTo));
@@ -460,7 +460,7 @@ DaemonHttpStream* daemon_http_open_ex(const char* url,
         }
 
         int isIaHost = (find_ci(sc->host, "archive.org") != NULL);
-        const char* uaStr = isIaHost ? "internetarchive/4.1.0 (PSVitaHub/2.0)" : "PSVitaHub/2.0";
+        const char* uaStr = isIaHost ? "internetarchive/4.1.0 (VitaForge)" : "VitaForge";
         char iaCookie[384];
         iaCookie[0] = '\0';
         if (isIaHost) load_ia_cookie_header(iaCookie, sizeof(iaCookie));

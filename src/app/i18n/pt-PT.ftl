@@ -466,6 +466,7 @@ months-short = Jan Fev Mar Abr Mai Jun Jul Ago Set Out Nov Dez
 # Background downloads queue
 dl-title = Transferências
 dl-summary = { $active } ativas · { $queued } em fila
+dl-free = { $size } livres
 dl-section-active = ATIVAS
 dl-section-queued = A SEGUIR
 dl-section-recent = RECENTES

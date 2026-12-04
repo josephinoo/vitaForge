@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 pub struct QueueSummary {
     pub active: usize,
     pub failed: usize,
+    /// Finished rows; App rescans installed apps when this grows (a background install landed).
+    pub finished: usize,
     pub progress: Option<f32>,
 }
 
@@ -49,6 +51,7 @@ pub fn cached_summary() -> QueueSummary {
     let rows = grouped(); // same corrections as the modal (a retrying download is not "failed")
     let mut active = 0usize;
     let mut failed = 0usize;
+    let mut finished = 0usize;
     let mut sum = 0.0_f32;
     let mut count = 0usize;
     for r in &rows {
@@ -60,10 +63,12 @@ pub fn cached_summary() -> QueueSummary {
             }
         } else if r.tone == Tone::Bad {
             failed += 1;
+        } else if r.tone == Tone::Good {
+            finished += 1;
         }
     }
     let progress = (count > 0).then(|| (sum / count as f32).clamp(0.0, 1.0));
-    let summary = QueueSummary { active, failed, progress };
+    let summary = QueueSummary { active, failed, finished, progress };
     *guard = (Instant::now(), summary.clone());
     summary
 }
@@ -273,6 +278,13 @@ fn cache() -> &'static Mutex<Cache> {
 
 /// Rows in display order (active, queued, recent). Cached 1s so the modal doesn't hit the
 /// disk every frame; `refresh` forces a re-read. Speeds come from the byte delta between reads.
+/// The running or queued background download of title `name`, if any (detail button, duplicate guard).
+pub fn in_flight(name: &str) -> Option<BgDownloadRow> {
+    grouped().into_iter().find(|r| {
+        r.title == name && matches!(r.section, Section::Active | Section::Queued) && matches!(r.tone, Tone::Busy | Tone::Paused)
+    })
+}
+
 pub fn grouped() -> Vec<BgDownloadRow> {
     let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
     if c.at.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
@@ -615,6 +627,10 @@ pub fn modal(ctx: &egui::Context, lang: Language, cursor: usize, commands: &mut 
                             if speed > 0 {
                                 sub += &format!(" · {}/s", format_bytes(speed));
                             }
+                            if let Some((used, total)) = crate::app::sysinfo::storage("ux0:") {
+                                sub += " · ";
+                                sub += &lang.tr_args("dl-free", &[("size", &format_bytes(total.saturating_sub(used)))]);
+                            }
                             ui.label(egui::RichText::new(sub).size(FONT_SMALL).color(pal().text_dim));
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| plugin_badge(ui, lang));
@@ -705,7 +721,7 @@ mod tests {
 
     #[test]
     fn tile_label_mixes_active_and_failed() {
-        let s = QueueSummary { active: 2, failed: 1, progress: Some(0.4) };
+        let s = QueueSummary { active: 2, failed: 1, finished: 0, progress: Some(0.4) };
         assert_eq!(s.label(Language::English), "2 active · 40% · 1 failed");
         assert_eq!(QueueSummary::default().label(Language::Spanish), "Descargas");
     }

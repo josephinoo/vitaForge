@@ -114,13 +114,19 @@ pub(crate) fn home_lead<'a>(
             pal().text_dim
         };
         let dl_bar = summary.progress.map(|f| (String::new(), f));
+        // nothing running: say a reboot is pending here, not only deep in Settings
+        let reboot = summary.active == 0
+            && summary.failed == 0
+            && crate::app::REBOOT_PENDING.load(std::sync::atomic::Ordering::Relaxed);
+        let dl_color = if reboot { pal().warning } else { dl_color };
+        let dl_label = if reboot { lang.tr("dl-plugin-reboot") } else { summary.label(lang) };
         if tile(
             ui,
             "home_downloads",
             dl_rect,
             ChromeIcon::Downloads,
             dl_color,
-            &summary.label(lang),
+            &dl_label,
             dl_bar,
             home_focus == Some(HomeLeadFocus::Downloads),
         ) {
