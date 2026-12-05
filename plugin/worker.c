@@ -119,7 +119,9 @@ static int ex_cb(uint64_t done, uint64_t total, void *u)
 	C.st.extract_done = done;
 	C.st.extract_total = total;
 	save(0);
-	plat_sleep_ms(1); /* inflate is pure CPU inside SceShell: give the shell a slice */
+	/* inflate + card writes inside SceShell made the whole Vita sluggish (2026-12-05) with 1 ms:
+	 * ~4 ms per 64 KB leaves the shell and the game room; costs ~2.5 min per 2.4 GB */
+	plat_sleep_ms(4);
 	return cancel_requested();
 }
 

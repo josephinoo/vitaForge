@@ -20,8 +20,12 @@ int proxy_reply(const preq_t *r, uint64_t size, char *out, int cap);
  * ~166 KB/s ingest cap (measured 2026-12-04). The last MIRROR_RESERVE bytes are kept
  * for keep-alive trickle while the real download stalls, and sent on completion. */
 #define BG_MIRROR 2
-#define MIRROR_SIZE (100u * 1024u)
-#define MIRROR_RESERVE (8u * 1024u)
+/* A data card that waited queued behind its VPK failed with 0x80103a1a within a minute
+ * on 1 byte / 5 s (2026-12-05): trickle MIRROR_TRICKLE bytes every second instead,
+ * from a reserve that lasts ~4.5 h of stall. */
+#define MIRROR_SIZE (1024u * 1024u)
+#define MIRROR_RESERVE (512u * 1024u)
+#define MIRROR_TRICKLE 32u
 /* Bytes of the mirror file the state text allows: 1 complete, 0 in progress, -1 failed. */
 int bg_mirror_target(const char *state, uint64_t *target);
 /* Reads <qdir><id>.job if it is a native-bar job (0) or a mirror job (BG_MIRROR). `buf` is caller-owned scratch
