@@ -36,20 +36,15 @@ pub fn status() -> PluginStatus {
     let stale = c.0.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)) || INVALIDATED.swap(false, Ordering::Relaxed);
     if stale && !c.2 {
         c.2 = true;
-        let submitted = crate::bg_engine::global().submit(
-            crate::bg_engine::JobKind::Metadata,
-            crate::bg_engine::JobPriority::Low,
-            Some("bg_plugin_status".to_owned()),
-            crate::bg_engine::CancelToken::new(),
-            move |_rt, _token| {
-                let fresh = compute();
-                let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
-                *c = (Some(Instant::now()), fresh, false);
-                Ok(())
-            },
-        );
-        if submitted.is_err() {
-            c.2 = false;
+        let refresh = move || {
+            let fresh = compute();
+            let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+            *c = (Some(Instant::now()), fresh, false);
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(refresh);
+        } else {
+            std::thread::spawn(refresh);
         }
     }
     c.1

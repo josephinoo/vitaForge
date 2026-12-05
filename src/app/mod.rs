@@ -896,6 +896,7 @@ pub struct App {
     pub report_modal: Option<usize>,
     pub downloads_modal: bool,
     pub bg_plugin_prompt: Option<crate::data::settings::BackgroundDownloadMode>,
+    pub bg_transfer_modal: Option<usize>,
     pub downloads_cursor: usize,
     pub filter_picker: Option<FilterPicker>,
     /// The checked category.
@@ -1199,6 +1200,7 @@ impl App {
             report_modal: None,
             downloads_modal: false,
             bg_plugin_prompt: None,
+            bg_transfer_modal: None,
             downloads_cursor: 0,
             filter_picker: None,
             report_choice: 0,
@@ -1857,10 +1859,8 @@ impl App {
                 return Ok(());
             }
             Some(Row::BgTransfer) => {
-                let native = !crate::data::settings::bg_native_bar();
-                crate::data::settings::set_bg_native_bar(native);
-                // say what changes: speed vs. the real LiveArea bar; queued jobs keep their mode
-                self.tai_ok(self.lang.tr(if native { "bg-transfer-native-notice" } else { "bg-transfer-fast-notice" }));
+                self.bg_transfer_modal = Some(usize::from(crate::data::settings::bg_native_bar()));
+                self.audio.play(crate::audio::Sfx::ShowModal);
                 return Ok(());
             }
             Some(Row::BgDownloadPlugin) => {
@@ -2518,6 +2518,25 @@ impl App {
         }
         if self.verify_modal.is_some() {
             self.handle_verify_modal(command);
+            return Ok(());
+        }
+        if let Some(cursor) = self.bg_transfer_modal {
+            match command {
+                AppCommand::Input(InputCommand::MoveUp | InputCommand::MoveDown) => {
+                    self.bg_transfer_modal = Some(1 - cursor);
+                    self.audio.play(crate::audio::Sfx::Navigate);
+                }
+                AppCommand::Input(InputCommand::Confirm) => {
+                    crate::data::settings::set_bg_native_bar(cursor == 1);
+                    self.bg_transfer_modal = None;
+                    self.audio.play(crate::audio::Sfx::HideModal);
+                }
+                AppCommand::Input(InputCommand::Back) => {
+                    self.bg_transfer_modal = None;
+                    self.audio.play(crate::audio::Sfx::HideModal);
+                }
+                _ => {}
+            }
             return Ok(());
         }
         if let Some(target_mode) = self.bg_plugin_prompt {

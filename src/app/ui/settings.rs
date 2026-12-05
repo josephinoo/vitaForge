@@ -592,11 +592,7 @@ fn content(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCommand
             Row::BgTransfer => {
                 let native = crate::data::settings::bg_native_bar();
                 setting_row(ui, ChromeIcon::Downloads, &lang.tr("set-bg-transfer"), &lang.tr("set-bg-transfer-hint"), focused, false, |ui| {
-                    if let Some(notice) = view.plugins.notice.filter(|_| focused) {
-                        notice_pill(ui, notice, view.plugins.notice_error);
-                    } else {
-                        value(ui, &lang.tr(if native { "bg-transfer-native" } else { "bg-transfer-fast" }));
-                    }
+                    value(ui, &lang.tr(if native { "bg-transfer-native" } else { "bg-transfer-fast" }));
                 })
             }
             Row::BgDownloadPlugin => {
@@ -972,7 +968,7 @@ fn section_title(ui: &mut egui::Ui, title: &str) {
 fn sub_title(ui: &mut egui::Ui, title: &str, hint: Option<&str>) {
     section_title(ui, title);
     if let Some(hint) = hint {
-        glyph_text(ui, hint, FONT_SMALL, pal().text_faint, false);
+        glyph_text(ui, hint, FONT_SMALL, pal().text_faint, false, true);
         ui.add_space(2.0);
     }
 }
@@ -988,12 +984,12 @@ fn button_glyph(c: char) -> Option<Glyph> {
     }
 }
 
-/// One line of text where ✕ ○ △ □ are drawn with the bundled button icons.
-fn glyph_text(ui: &mut egui::Ui, text: &str, size: f32, color: egui::Color32, strong: bool) {
+/// Text where ✕ ○ △ □ are drawn with the bundled button icons.
+fn glyph_text(ui: &mut egui::Ui, text: &str, size: f32, color: egui::Color32, strong: bool, wrap: bool) {
     // Translations name the buttons as [cross] [circle] [triangle] [square], never as symbols.
     let text = text.replace("[cross]", "✕").replace("[circle]", "○").replace("[triangle]", "△").replace("[square]", "□");
     let text = text.as_str();
-    ui.horizontal(|ui| {
+    let draw = |ui: &mut egui::Ui| {
         ui.spacing_mut().item_spacing.x = 3.0;
         let mut run = String::new();
         let flush = |ui: &mut egui::Ui, run: &mut String| {
@@ -1024,7 +1020,12 @@ fn glyph_text(ui: &mut egui::Ui, text: &str, size: f32, color: egui::Color32, st
             }
         }
         flush(ui, &mut run);
-    });
+    };
+    if wrap {
+        ui.horizontal_wrapped(draw);
+    } else {
+        ui.horizontal(draw);
+    }
 }
 
 /// Icon, title and one-line hint on the left; `control` lays out right-to-left.
@@ -1109,7 +1110,7 @@ fn pill(ui: &mut egui::Ui, label: &str, color: egui::Color32, icon: Option<Chrom
                     let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(12.0), egui::Sense::hover());
                     chrome_icons::paint(ui, icon, rect, color);
                 }
-                glyph_text(ui, label, FONT_MICRO, color, true);
+                glyph_text(ui, label, FONT_MICRO, color, true, false);
             });
         });
 }
@@ -1273,7 +1274,7 @@ fn tai_card(ui: &mut egui::Ui, lang: Language, plugins: &PluginsView) {
 }
 
 fn list_hint(ui: &mut egui::Ui, text: &str) {
-    glyph_text(ui, text, FONT_SMALL, pal().text_faint, false);
+    glyph_text(ui, text, FONT_SMALL, pal().text_faint, false, true);
     ui.add_space(2.0);
 }
 

@@ -555,3 +555,6 @@ bg-transfer-fast = Rápido (plugin)
 bg-transfer-native = Barra de LiveArea (BGDL)
 bg-transfer-native-notice = Barra de LiveArea: tamaño y avance reales, más lento. Se aplica a las nuevas descargas.
 bg-transfer-fast-notice = Rápido: descarga el plugin y LiveArea solo refleja el avance. Se aplica a las nuevas descargas.
+bg-transfer-fast-detail = El plugin de VitaForge descarga los archivos a máxima velocidad. La notificación de LiveArea solo refleja el porcentaje de avance y el tamaño mostrado es estimado.
+bg-transfer-native-detail = Usa el gestor nativo de PS Vita (BGDL) para descargar. Muestra el tamaño y el avance reales en la barra de LiveArea, pero la velocidad de descarga es más lenta.
+bg-transfer-applies-new = Se aplica solo a las nuevas descargas. Las descargas ya en cola mantienen su modo actual.
