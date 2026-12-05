@@ -305,7 +305,7 @@ impl EventSignal {
 // Internal workqueue & worker
 // ---------------------------------------------------------------------------
 
-type WorkFn = Box<dyn FnOnce(&tokio::runtime::Handle, &CancelToken) -> Result<(), String> + Send + 'static>;
+type WorkFn = Box<dyn FnOnce(&tokio::runtime::Runtime, &CancelToken) -> Result<(), String> + Send + 'static>;
 
 struct QueuedJob {
     id: JobId,
@@ -423,7 +423,7 @@ impl BackgroundEngine {
         work: F,
     ) -> Result<JobId, EngineError>
     where
-        F: FnOnce(&tokio::runtime::Handle, &CancelToken) -> Result<(), String> + Send + 'static,
+        F: FnOnce(&tokio::runtime::Runtime, &CancelToken) -> Result<(), String> + Send + 'static,
     {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.shutting_down {
@@ -565,7 +565,7 @@ fn worker_loop(state: Arc<Mutex<SharedState>>, signal: Arc<EventSignal>) {
         }
 
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            (job.work)(rt.handle(), &job.cancel)
+            (job.work)(&rt, &job.cancel)
         }));
 
         let (final_state, error) = match outcome {
@@ -757,6 +757,24 @@ mod tests {
         assert!(throttle.should_emit(true));
         std::thread::sleep(Duration::from_millis(60));
         assert!(throttle.should_emit(false));
+    }
+
+    #[test]
+    fn runtime_drives_async_timers_and_io() {
+        let engine = BackgroundEngine::new(4);
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        engine
+            .submit(JobKind::Download, JobPriority::High, None, CancelToken::new(), move |rt, _| {
+                rt.block_on(async {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                });
+                let _ = done_tx.send(());
+                Ok(())
+            })
+            .unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("current_thread runtime must drive async timers");
     }
 
     #[test]
