@@ -737,6 +737,14 @@ async fn run_psp(
     );
     Ok(Progress::Done)
 }
+/// LiveArea notifications show a 128x128 PNG (like `ux0:bgdl/icon0.png`); a 256px or JPEG
+/// icon made the 50% notice fall back to another app's logo on device (2026-12-05).
+fn write_bgdl_icon(bytes: &[u8]) {
+    let _ = std::fs::create_dir_all("ux0:data/vitaforge");
+    let Ok(img) = image::load_from_memory(bytes) else { return };
+    let img = img.resize_exact(128, 128, image::imageops::FilterType::Triangle).to_rgb8();
+    let _ = img.save_with_format("ux0:data/vitaforge/bgdl_icon.png", image::ImageFormat::Png);
+}
 async fn stage_bgdl_icon(entry: &AppEntry) {
     let Some(url) = entry.icon_url.as_deref().or(entry.cover_url.as_deref()) else {
         return;
@@ -750,8 +758,7 @@ async fn stage_bgdl_icon(entry: &AppEntry) {
     let Ok(bytes) = response.bytes().await else {
         return;
     };
-    let _ = std::fs::create_dir_all("ux0:data/vitaforge");
-    let _ = std::fs::write("ux0:data/vitaforge/bgdl_icon.png", &bytes);
+    write_bgdl_icon(&bytes);
 }
 async fn run_plugin(
     entry: &AppEntry,
@@ -1249,22 +1256,33 @@ async fn try_queue_native_bg_vita(
     };
 
     let _ = std::fs::remove_file(&vpk_job.dest);
-    let (id, local) = bg_jobs::enqueue_native(dir, &vpk_job)?;
-    if let Err(err) = queue_livearea_install(&vpk_job.name, &local, None, bgdl::BGDL_TYPE_PHOTO).await {
-        bg_jobs::discard(dir, &id);
-        return Err(err).context("Failed to queue background VPK download");
-    }
+    // The plugin downloads it itself: Sony's bar caps a relay at ~166 KB/s (measured
+    // 2026-12-04) while the plugin pulls 7 MB/s. Progress lives in Downloads + notifications.
+    queue_with_card(dir, &vpk_job).await.context("Failed to queue background VPK download")?;
     if let Some(djob) = data_job {
+        // distinct id (ids are millisecond stamps) and FIFO after the VPK
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         let _ = std::fs::remove_file(&djob.dest);
-        let (did, dlocal) = bg_jobs::enqueue_native(dir, &djob)?;
-        if let Err(err) = queue_livearea_install(&djob.name, &dlocal, None, bgdl::BGDL_TYPE_PHOTO).await {
-            bg_jobs::discard(dir, &did);
-            return Err(err).context("Failed to queue background data download");
-        }
+        queue_with_card(dir, &djob).await.context("Failed to queue background data download")?;
     }
     log_file(&format!("Queued '{}' for native background download", entry.name));
     Ok(true)
+}
+
+/// The plugin downloads the job at full speed; a LiveArea card only mirrors its progress.
+/// The card's own size is a 100 KB stand-in, so the title carries the real size.
+/// No card (shell refused it) still leaves the download running.
+async fn queue_with_card(dir: &Path, job: &bg_jobs::Job) -> Result<String> {
+    let (id, local) = bg_jobs::enqueue_mirror(dir, job)?;
+    let title = if job.size > 0 {
+        format!("{} · {}", job.name, crate::data::cache_manager::format_bytes(job.size))
+    } else {
+        job.name.clone()
+    };
+    if let Err(err) = queue_livearea_install(&title, &local, None, bgdl::BGDL_TYPE_PHOTO).await {
+        log_file(&format!("LiveArea progress card not created for '{}': {err:#}", job.name));
+    }
+    Ok(id)
 }
 
 /// Re-queues a failed native-bar job with the same download, then drops the old one.
@@ -1272,13 +1290,10 @@ pub async fn retry_native_job(id: String) -> Result<()> {
     let dir = Path::new(bg_jobs::QUEUE_DIR);
     let job = bg_jobs::read_job(dir, &id).context("the download is no longer in the queue")?;
     let _ = std::fs::remove_file(&job.dest);
-    let (new_id, local) = bg_jobs::enqueue_native(dir, &job)?;
-    if let Err(err) = queue_livearea_install(&job.name, &local, None, bgdl::BGDL_TYPE_PHOTO).await {
-        bg_jobs::discard(dir, &new_id);
-        return Err(err).context("Failed to re-queue the background download");
-    }
+    let new_id = queue_with_card(dir, &job).await.context("Failed to re-queue the background download")?;
     // keep this game's icon, not whichever game was staged last
     let _ = std::fs::copy(dir.join(format!("{id}.png")), dir.join(format!("{new_id}.png")));
+    let _ = std::fs::copy(dir.join(format!("{id}.png")), format!("ux0:bgdl/vitaforge_{new_id}.png"));
     bg_jobs::forget(dir, &id);
     log_file(&format!("Retried background download '{}'", job.name));
     Ok(())
@@ -1322,8 +1337,7 @@ pub async fn try_queue_native_bg_rom(
                 .await
                 && let Ok(bytes) = resp.bytes().await
             {
-                let _ = std::fs::create_dir_all("ux0:data/vitaforge");
-                let _ = std::fs::write("ux0:data/vitaforge/bgdl_icon.png", &bytes);
+                write_bgdl_icon(&bytes);
             }
         }
     };
@@ -1355,11 +1369,7 @@ pub async fn try_queue_native_bg_rom(
         title_id: String::new(),
     };
     let _ = std::fs::remove_file(&job.dest);
-    let (id, local) = bg_jobs::enqueue_native(dir, &job)?;
-    if let Err(err) = queue_livearea_install(&job.name, &local, None, bgdl::BGDL_TYPE_PHOTO).await {
-        bg_jobs::discard(dir, &id);
-        return Err(err).context("Failed to queue background ROM download");
-    }
+    queue_with_card(dir, &job).await.context("Failed to queue background ROM download")?;
     log_file(&format!("Queued ROM '{}' for native background download", title));
     Ok(true)
 }

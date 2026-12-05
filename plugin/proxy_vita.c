@@ -11,7 +11,7 @@
 #include <string.h>
 
 /* 4 connections at once (concurrent Data + VPK transfers and probes) */
-#define SLOTS 4
+#define SLOTS 6 /* two long-lived mirror cards (VPK + data) plus probes */
 typedef struct {
 	int sock;
 	char req[2048], job[4096], url[2048], dest[512], head[512];
@@ -44,6 +44,38 @@ static int relay(const void *data, int n, void *u)
 	return send_all(r->s->sock, data, n);
 }
 
+/* Progress-only card (BG_MIRROR): hand SceDownload the bytes the real job's progress
+ * allows, a keep-alive byte every 5 s while it stalls, the rest once it completes. */
+static void serve_mirror(slot_t *s, const preq_t *r, int len)
+{
+	char path[600];
+	sceClibSnprintf(path, sizeof(path), "%s%s.state", qdir_, r->id);
+	if (send_all(s->sock, s->head, len)) return;
+	uint64_t sent = r->has_range ? r->start : 0, end = MIRROR_SIZE - 1, target;
+	uint64_t last = sceKernelGetProcessTimeWide();
+	memset(s->io, 0, sizeof(s->io));
+	while (sent <= end) {
+		int fd = plat_open(path, PLAT_R), n = 0;
+		if (fd >= 0) { n = plat_read(fd, s->job, sizeof(s->job) - 1); plat_close(fd); }
+		s->job[n > 0 ? n : 0] = 0;
+		target = 0;
+		int st = bg_mirror_target(s->job, &target);
+		if (st < 0) { plat_log("mirror: job failed, dropping card", 0); return; }
+		uint64_t now = sceKernelGetProcessTimeWide();
+		if (target <= sent && sent < end && now - last > 5000000ull) target = sent + 1;
+		if (target > end + 1) target = end + 1;
+		while (sent < target) {
+			int k = target - sent > sizeof(s->io) ? (int)sizeof(s->io) : (int)(target - sent);
+			if (send_all(s->sock, s->io, k)) return; /* shell closed it; it reconnects with a Range */
+			sent += (uint64_t)k;
+			last = now;
+		}
+		if (sent > end) break;
+		sceKernelDelayThread(500 * 1000);
+	}
+	plat_log("mirror: card complete", 0);
+}
+
 static void serve(slot_t *s)
 {
 	static const char nf[] = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -63,7 +95,8 @@ static void serve(slot_t *s)
 	preq_t r;
 	uint64_t size;
 	if (proxy_parse(s->req, &r)) { plat_log("proxy bad request", got); send_all(s->sock, nf, sizeof(nf) - 1); return; }
-	if (bg_peek(qdir_, r.id, s->job, sizeof(s->job), s->url, sizeof(s->url), s->dest, sizeof(s->dest), &size)) {
+	int mode = bg_peek(qdir_, r.id, s->job, sizeof(s->job), s->url, sizeof(s->url), s->dest, sizeof(s->dest), &size);
+	if (mode < 0) {
 		plat_log("proxy unknown job", 0);
 		send_all(s->sock, nf, sizeof(nf) - 1);
 		return;
@@ -71,6 +104,7 @@ static void serve(slot_t *s)
 	int len = proxy_reply(&r, size, s->head, sizeof(s->head));
 	if (len < 0) { send_all(s->sock, nf, sizeof(nf) - 1); return; }
 	if (r.head) { send_all(s->sock, s->head, len); return; }
+	if (mode == BG_MIRROR) { serve_mirror(s, &r, len); return; }
 	relay_t out = { s, len, 0 };
 	uint64_t end = r.has_range && r.has_end && r.end < size ? r.end : size - 1;
 	uint64_t from = r.has_range ? r.start : 0, sent = 0;

@@ -129,7 +129,8 @@ void notify_send(const char *title, const char *msg, const char *job_icon)
 
 	SceIoStat st;
 	const char *icon = job_icon && sceIoGetstat(job_icon, &st) >= 0 ? job_icon : "ux0:data/vitaforge/bgdl_icon.png";
-	if (icon != job_icon && sceIoGetstat(icon, &st) < 0) icon = "ux0:bgdl/icon0.png";
+	/* never ux0:bgdl/icon0.png: other stores (PSVitaHub) leave their logo there */
+	if (icon != job_icon && sceIoGetstat(icon, &st) < 0) icon = "ux0:app/VITAFORGE/sce_sys/icon0.png";
 
 	uint8_t data[0x100];
 	memset(data, 0, sizeof(data));

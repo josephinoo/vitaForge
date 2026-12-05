@@ -100,9 +100,13 @@ static int cancel_requested(void)
 	return C.ctl != 0;
 }
 
+static const char *job_icon(void);
 static int dl_cb(uint64_t have, uint64_t total, void *u)
 {
 	(void)u;
+	/* one mid-way notice for big downloads only; crossing (not >=) so a resume past half stays quiet */
+	if (total > 200ull * 1024 * 1024 && C.st.downloaded * 2 < total && have * 2 >= total)
+		notify_send(C.job.name, "Downloading: 50%", job_icon());
 	C.st.downloaded = have;
 	if (total) C.st.total = total;
 	save(0);
@@ -161,7 +165,7 @@ static const char *Q; /* queue dir of the running tick */
 static const char *job_icon(void)
 {
 	static char p[600];
-	return cat(p, sizeof(p), Q, C.id, ".png") ? NULL : p;
+	return cat(p, sizeof(p), "ux0:bgdl/vitaforge_", C.id, ".png") ? NULL : p;
 }
 
 static void run(void)
