@@ -115,20 +115,40 @@ fn write_atomic(target: &Path, body: &str) -> Result<()> {
 }
 
 /// Queues a job; returns its id. The plugin picks it up within ~2 s.
-#[allow(dead_code)]
+/// SceShell draws notification icons from ux0:bgdl/ (PSVitaHub's path); one under
+/// ux0:data showed another app's logo on device (2026-12-05). Mirrors plugin worker.c job_icon().
+fn notice_icon(id: &str) -> String {
+    format!("ux0:bgdl/vitaforge_{id}.png")
+}
+
+fn stage_icon(dir: &Path, id: &str) {
+    let _ = std::fs::copy("ux0:data/vitaforge/bgdl_icon.png", path(dir, id, "png"));
+    let _ = std::fs::copy("ux0:data/vitaforge/bgdl_icon.png", notice_icon(id));
+}
+
 pub fn enqueue(dir: &Path, job: &Job) -> Result<String> {
-    enqueue_with(dir, job, false)
+    let id = enqueue_with(dir, job, 0)?;
+    stage_icon(dir, &id);
+    Ok(id)
 }
 
 /// Queues a job whose bytes the native download bar fetches; returns the id and the
 /// loopback URL to hand to SceDownload. The size is required: the proxy announces it.
 pub fn enqueue_native(dir: &Path, job: &Job) -> Result<(String, String)> {
     anyhow::ensure!(job.size > 0, "a native-bar download needs its size");
-    let id = enqueue_with(dir, job, true)?;
+    let id = enqueue_with(dir, job, 1)?;
     // Per-job notification icon: the shared staged icon is overwritten by the next enqueue.
-    let _ = std::fs::copy("ux0:data/vitaforge/bgdl_icon.png", path(dir, &id, "png"));
+    stage_icon(dir, &id);
     let url = format!("http://127.0.0.1:{PROXY_PORT}/dl/{id}.jpg");
     Ok((id, url))
+}
+
+/// Queues a job the plugin downloads itself, plus a LiveArea card fed only its progress
+/// (`bgdl=2`, plugin `serve_mirror`): returns the id and the loopback URL for SceDownload.
+pub fn enqueue_mirror(dir: &Path, job: &Job) -> Result<(String, String)> {
+    let id = enqueue_with(dir, job, 2)?;
+    stage_icon(dir, &id);
+    Ok((id.clone(), format!("http://127.0.0.1:{PROXY_PORT}/dl/{id}.jpg")))
 }
 
 /// Removes every file of job `id` (job, plugin state, native-bar folder record).
@@ -136,12 +156,14 @@ pub fn forget(dir: &Path, id: &str) {
     for ext in ["job", "state", "folder", "ctl", "png"] {
         let _ = std::fs::remove_file(path(dir, id, ext));
     }
+    let _ = std::fs::remove_file(notice_icon(id));
 }
 
 /// Forgets a job that SceDownload refused.
 pub fn discard(dir: &Path, id: &str) {
     let _ = std::fs::remove_file(path(dir, id, "job"));
     let _ = std::fs::remove_file(path(dir, id, "png"));
+    let _ = std::fs::remove_file(notice_icon(id));
 }
 
 /// Clock-independent loopback handshake to verify `vitaforge_bg.suprx` is listening.
@@ -181,7 +203,7 @@ pub fn native_ready(dir: &Path, now_unix: u64) -> bool {
     }
 }
 
-fn enqueue_with(dir: &Path, job: &Job, native: bool) -> Result<String> {
+fn enqueue_with(dir: &Path, job: &Job, bgdl: u8) -> Result<String> {
     std::fs::create_dir_all(dir).with_context(|| format!("couldn't create {}", dir.display()))?;
     let id = format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis());
     let body = format!(
@@ -199,7 +221,7 @@ fn enqueue_with(dir: &Path, job: &Job, native: bool) -> Result<String> {
         job.size,
         u8::from(job.overwrite),
         id,
-        u8::from(native),
+        bgdl,
         one_line(&job.title_id)?,
     );
     write_atomic(&path(dir, &id, "job"), &body)?;
