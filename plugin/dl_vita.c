@@ -130,6 +130,7 @@ int dl_get(const char *url, const char *part, dl_progress cb, void *user, int *s
 		int fill = 0, n = 0;
 		while (fill < RBUF_SZ && (n = daemon_http_read(s, rbuf + fill, RBUF_SZ - fill)) > 0) fill += n;
 		if (fill && plat_write(out, rbuf, (uint32_t)fill) != fill) { rc = DL_E_IO; break; }
+		if (fill && dl_on_data) dl_on_data(rbuf, (uint32_t)fill, (uint64_t)have);
 		have += fill;
 		if (n < 0) break; /* bytes already read are on disk, so the retry resumes after them */
 		/* a clean close short of the known size is a cut connection: retryable, never a finished file */

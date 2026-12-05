@@ -137,8 +137,33 @@ static const char *zerr(int rc)
 	}
 }
 
+/* Streaming md5: hashed while downloading so a finished file is never read back in full
+ * (minutes of disk + CPU on GB game data). Valid only if every byte from 0 went through it;
+ * a resume after a restart or pause falls back to verify_md5's full read. */
+void (*dl_on_data)(const void *data, uint32_t n, uint64_t offset);
+static md5_t live_md5;
+static uint64_t live_hashed;
+static int live_ok;
+
+static void live_md5_data(const void *data, uint32_t n, uint64_t offset)
+{
+	if (offset == 0) { md5_init(&live_md5); live_hashed = 0; live_ok = 1; } /* fresh file or a 200 restart */
+	if (!live_ok || offset != live_hashed) { live_ok = 0; return; }
+	md5_update(&live_md5, data, n);
+	live_hashed += n;
+}
+
 static int verify_md5(const char *path)
 {
+	if (live_ok && (int64_t)live_hashed == plat_file_size(path)) {
+		char hex[33];
+		md5_hex(&live_md5, hex);
+		live_ok = 0;
+		for (int i = 0; i < 32; i++)
+			if ((hex[i] | 0x20) != (C.job.md5[i] | 0x20)) return 1;
+		return 0;
+	}
+	live_ok = 0;
 	enum { MD5_BUF = 16384 };
 	unsigned char *buf = (unsigned char *)plat_alloc(MD5_BUF);
 	if (!buf) return -1;
@@ -176,6 +201,8 @@ static void run(void)
 	if (cat(part, sizeof(part), C.job.dest, ".part", "")) { set(JS_FAILED, "dest path too long"); return; }
 
 	/* the file may already be fully downloaded (crash between rename and state save) */
+	live_ok = 0;
+	dl_on_data = C.job.md5[0] ? live_md5_data : NULL;
 	int have_file = plat_file_size(C.job.dest) >= 0 && (C.job.size == 0 || (uint64_t)plat_file_size(C.job.dest) == C.job.size);
 	if (!have_file) {
 		int tries = 0, rc = DL_E_NET, http = 0;

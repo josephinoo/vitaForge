@@ -498,6 +498,7 @@ pub fn start(entry: AppEntry) -> (watch::Receiver<Progress>, Arc<AtomicBool>) {
     let tx_spawn = tx.clone();
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_worker = cancel.clone();
+    let dedup_key = format!("install:{}", entry.id);
     // Own thread at default (UI-level) priority like VitaDB-Downloader: on the
     // below-UI tokio workers the TLS decrypt starved behind the 60Hz repaint.
     let install = async move {
@@ -547,27 +548,28 @@ pub fn start(entry: AppEntry) -> (watch::Receiver<Progress>, Arc<AtomicBool>) {
         drop(_awake);
         let _ = tx.send(final_state);
     };
-    let spawned = std::thread::Builder::new()
-        .name("install".into())
-        .stack_size(1024 * 1024)
-        .spawn(move || {
+    let cancel_token = crate::bg_engine::CancelToken::from_flag(cancel.clone());
+    let submitted = crate::bg_engine::global().submit(
+        crate::bg_engine::JobKind::Install,
+        crate::bg_engine::JobPriority::High,
+        Some(dedup_key),
+        cancel_token,
+        move |rt, _token| {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("failed to build the install runtime")
-                    .block_on(install)
+                rt.block_on(install)
             }));
             if result.is_err() && !tx_failure.borrow().is_finished() {
                 log_file("Install thread panicked; see ux0:data/vitaforge/panic.log");
                 let _ = tx_failure.send(Progress::Failed(
                     "installer stopped unexpectedly; see ux0:data/vitaforge/panic.log".to_owned(),
                 ));
+                return Err("install panicked".to_owned());
             }
-        });
-    // Low memory can refuse a 1 MB stack: fail this install instead of killing the app.
-    if let Err(err) = spawned {
-        log_file(&format!("install thread spawn failed: {err}"));
+            Ok(())
+        },
+    );
+    if let Err(err) = submitted {
+        log_file(&format!("install submit failed: {err}"));
         let _ = tx_spawn.send(Progress::Failed(format!("couldn't start the installer: {err}")));
     }
     (rx, cancel)
