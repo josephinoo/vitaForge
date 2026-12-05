@@ -176,7 +176,7 @@ pub fn snapshot() -> Vec<BgDownloadRow> {
             let n = &native[idx];
             // A progress-only card (1 MB stand-in) says nothing about the real job: the plugin
             // downloads it either way, so neither its bytes nor its failure apply.
-            let mirror = n.total < total;
+            let mirror = n.total == bg_jobs::MIRROR_SIZE;
             if !mirror && matches!(status, Status::Downloading | Status::Queued) {
                 (done_bytes, total_bytes) = (n.downloaded, n.total);
                 section = Section::Active;
@@ -269,6 +269,10 @@ pub fn snapshot() -> Vec<BgDownloadRow> {
 
 struct Cache {
     at: Option<Instant>,
+    /// A disk read is running on its own thread.
+    busy: bool,
+    /// refresh() came while a read was running: that read may predate the action.
+    dirty: bool,
     rows: Vec<BgDownloadRow>,
     /// key -> (when, bytes, smoothed speed, last time the bytes grew)
     seen: HashMap<String, (Instant, u64, f64, Option<Instant>)>,
@@ -276,7 +280,7 @@ struct Cache {
 
 fn cache() -> &'static Mutex<Cache> {
     static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(Cache { at: None, rows: Vec::new(), seen: HashMap::new() }))
+    CACHE.get_or_init(|| Mutex::new(Cache { at: None, busy: false, dirty: false, rows: Vec::new(), seen: HashMap::new() }))
 }
 
 /// Rows in display order (active, queued, recent). Cached 1s so the modal doesn't hit the
@@ -290,9 +294,29 @@ pub fn in_flight(name: &str) -> Option<BgDownloadRow> {
 
 pub fn grouped() -> Vec<BgDownloadRow> {
     let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
-    if c.at.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+    // snapshot() lists the queue and every LiveArea card on the card: a stall of several
+    // frames that made Home flicker under the open modal (2026-12-05). Read it off the UI thread.
+    if !c.busy && c.at.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+        c.busy = true;
+        let spawned = std::thread::Builder::new().name("dl-rows".into()).spawn(|| {
+            let rows = snapshot();
+            let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
+            apply(&mut c, rows);
+            c.busy = false;
+            if std::mem::take(&mut c.dirty) {
+                c.at = None;
+            }
+        });
+        if spawned.is_err() {
+            c.busy = false;
+        }
+    }
+    c.rows.clone()
+}
+
+fn apply(c: &mut Cache, mut rows: Vec<BgDownloadRow>) {
+    {
         let now = Instant::now();
-        let mut rows = snapshot();
         let mut seen = HashMap::new();
         for row in &mut rows {
             let mut speed = 0.0;
@@ -320,12 +344,13 @@ pub fn grouped() -> Vec<BgDownloadRow> {
         c.rows = rows;
         c.at = Some(now);
     }
-    c.rows.clone()
 }
 
 /// Drops the cached rows so the next frame reads fresh state (on open and after an action).
 pub fn refresh() {
-    cache().lock().unwrap_or_else(|e| e.into_inner()).at = None;
+    let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
+    c.at = None;
+    c.dirty = c.busy;
 }
 
 /// What ✕ does on a row.
