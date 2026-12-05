@@ -735,28 +735,47 @@ async fn run_psp(
     );
     Ok(Progress::Done)
 }
+const BGDL_ICON: &str = "ux0:data/vitaforge/bgdl_icon.png";
+
 /// LiveArea notifications show a 128x128 PNG (like `ux0:bgdl/icon0.png`); a 256px or JPEG
 /// icon made the 50% notice fall back to another app's logo on device (2026-12-05).
 fn write_bgdl_icon(bytes: &[u8]) {
     let _ = std::fs::create_dir_all("ux0:data/vitaforge");
     let Ok(img) = image::load_from_memory(bytes) else { return };
     let img = img.resize_exact(128, 128, image::imageops::FilterType::Triangle).to_rgb8();
-    let _ = img.save_with_format("ux0:data/vitaforge/bgdl_icon.png", image::ImageFormat::Png);
+    let _ = img.save_with_format(BGDL_ICON, image::ImageFormat::Png);
 }
+
+/// Stages this app's art as the next background job's notification icon. The previous app's
+/// icon is removed first, so a failed fetch falls back to VitaForge's icon instead of showing
+/// another game's. Uses the icon cache when it has the art; decode/encode run off the async
+/// workers (there are only two).
+async fn stage_icon_url(url: Option<&str>) {
+    let _ = std::fs::remove_file(BGDL_ICON);
+    let Some(url) = url else { return };
+    let owned = url.to_owned();
+    let cached = tokio::task::spawn_blocking(move || crate::app::icons::cached_bytes(&owned)).await.ok().flatten();
+    let bytes = match cached {
+        Some(bytes) => bytes,
+        None => {
+            let request = crate::net::client()
+                .get(url)
+                .timeout(std::time::Duration::from_millis(1500))
+                .header("User-Agent", "VitaForge")
+                .send();
+            let Ok(response) = request.await else { return };
+            if !response.status().is_success() {
+                return;
+            }
+            let Ok(bytes) = response.bytes().await else { return };
+            bytes.to_vec()
+        }
+    };
+    let _ = tokio::task::spawn_blocking(move || write_bgdl_icon(&bytes)).await;
+}
+
 async fn stage_bgdl_icon(entry: &AppEntry) {
-    let Some(url) = entry.icon_url.as_deref().or(entry.cover_url.as_deref()) else {
-        return;
-    };
-    let request = crate::net::client()
-        .get(url)
-        .timeout(std::time::Duration::from_millis(1500))
-        .header("User-Agent", "VitaForge")
-        .send();
-    let Ok(response) = request.await else { return };
-    let Ok(bytes) = response.bytes().await else {
-        return;
-    };
-    write_bgdl_icon(&bytes);
+    stage_icon_url(entry.icon_url.as_deref().or(entry.cover_url.as_deref())).await;
 }
 async fn run_plugin(
     entry: &AppEntry,
@@ -1270,6 +1289,17 @@ async fn try_queue_native_bg_vita(
 /// The card's own size is a 1 MB stand-in, so the title carries the real size.
 /// No card (shell refused it) still leaves the download running.
 async fn queue_with_card(dir: &Path, job: &bg_jobs::Job) -> Result<String> {
+    // Native bar: LiveArea fetches the bytes itself (through the plugin's proxy) and shows the
+    // real size and progress; it needs the size up front. Otherwise the plugin downloads and
+    // the card only mirrors its progress.
+    if crate::data::settings::bg_native_bar() && job.size > 0 {
+        let (id, local) = bg_jobs::enqueue_native(dir, job)?;
+        if let Err(err) = queue_livearea_install(&job.name, &local, None, bgdl::BGDL_TYPE_PHOTO).await {
+            bg_jobs::discard(dir, &id);
+            return Err(err.context("LiveArea refused the download"));
+        }
+        return Ok(id);
+    }
     let (id, local) = bg_jobs::enqueue_mirror(dir, job)?;
     let title = if job.size > 0 {
         format!("{} · {}", job.name, crate::data::cache_manager::format_bytes(job.size))
@@ -1284,6 +1314,22 @@ async fn queue_with_card(dir: &Path, job: &bg_jobs::Job) -> Result<String> {
 
 /// Re-queues a failed native-bar job with the same download, then drops the old one.
 pub async fn retry_native_job(id: String) -> Result<()> {
+    // ✕ pressed twice before the old job is forgotten (after an await) queued it twice
+    static RETRYING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    {
+        let mut busy = RETRYING.lock().unwrap_or_else(|e| e.into_inner());
+        if busy.contains(&id) {
+            return Ok(());
+        }
+        busy.push(id.clone());
+    }
+    let result = retry_native_job_once(&id).await;
+    RETRYING.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| *x != id);
+    result
+}
+
+async fn retry_native_job_once(id: &str) -> Result<()> {
+    let id = id.to_owned();
     let dir = Path::new(bg_jobs::QUEUE_DIR);
     let job = bg_jobs::read_job(dir, &id).context("the download is no longer in the queue")?;
     let _ = std::fs::remove_file(&job.dest);
@@ -1324,20 +1370,7 @@ pub async fn try_queue_native_bg_rom(
         ));
         return Ok(false);
     }
-    let icon_fut = async {
-        if let Some(iurl) = icon_url {
-            if let Ok(resp) = crate::net::client()
-                .get(iurl)
-                .timeout(std::time::Duration::from_millis(1500))
-                .header("User-Agent", "VitaForge")
-                .send()
-                .await
-                && let Ok(bytes) = resp.bytes().await
-            {
-                write_bgdl_icon(&bytes);
-            }
-        }
-    };
+    let icon_fut = stage_icon_url(icon_url);
     let (size_opt, ()) = tokio::join!(probe_content_length(url, size_hint), icon_fut);
     let Some(size) = size_opt else {
         return Ok(false);

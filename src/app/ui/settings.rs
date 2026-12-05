@@ -33,6 +33,7 @@ pub enum Row {
     PspTarget,
     PspStorage,
     BgDownloadMode,
+    BgTransfer,
     Theme,
     /// Index into `roms::ROM_CONSOLES`.
     RomsDir(u8),
@@ -62,8 +63,6 @@ pub enum SubPage {
     Backups,
     /// Saved plugin setups: save the current one, apply or delete another.
     Profiles,
-    /// Background downloads queue & native LiveArea BGDL manager.
-    Downloads,
 }
 
 /// Sections in rail order with the focusable rows each one holds.
@@ -81,7 +80,7 @@ pub const SECTIONS: [(Section, &[Row]); 6] = [
             Row::AccountVerifier,
         ],
     ),
-    (Section::General, &[Row::Language, Row::Notifications, Row::SoundEffects, Row::BgDownloadMode, Row::PspTarget]),
+    (Section::General, &[Row::Language, Row::Notifications, Row::SoundEffects, Row::BgDownloadMode, Row::BgTransfer, Row::PspTarget]),
     (Section::Appearance, &[Row::Theme]),
     (
         Section::Plugins,
@@ -160,7 +159,7 @@ impl SettingsNav {
         match self.sub {
             Some(SubPage::Language) => Language::ALL.len(),
             Some(SubPage::Theme) => ThemeId::ALL.len(),
-            Some(SubPage::Plugins | SubPage::Config | SubPage::Backups | SubPage::Profiles | SubPage::Downloads) => self.list_len,
+            Some(SubPage::Plugins | SubPage::Config | SubPage::Backups | SubPage::Profiles) => self.list_len,
             None => 0,
         }
     }
@@ -253,6 +252,7 @@ pub(crate) struct PluginsView<'a> {
     /// △ in the plugin list or ✕ in the backups waits for a second press.
     pub armed: bool,
     pub notice: Option<&'a str>,
+    pub notice_error: bool,
 }
 
 const RAIL_WIDTH: f32 = 196.0;
@@ -431,10 +431,6 @@ fn content(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCommand
             config_view(ui, view);
             return;
         }
-        Some(SubPage::Downloads) => {
-            crate::app::ui::downloads::render(ui, view.lang);
-            return;
-        }
         Some(SubPage::Backups) => {
             backup_list(ui, view, commands);
             return;
@@ -520,7 +516,7 @@ fn content(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCommand
                     if armed {
                         pill(ui, lang.settings_purge_confirm(), pal().danger, None);
                     } else if let Some(notice) = notice {
-                        pill(ui, notice, pal().success, Some(ChromeIcon::Check));
+                        notice_pill(ui, notice, false);
                     }
                 })
             }
@@ -580,32 +576,46 @@ fn content(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCommand
                 setting_row(
                     ui,
                     ChromeIcon::Downloads,
-                    "Background Downloads",
-                    "Download & install VPKs and Game Data in the background",
+                    &lang.tr("set-bg-mode"),
+                    &lang.tr("set-bg-mode-hint"),
                     focused,
                     false,
                     |ui| {
-                        value(ui, mode.label());
+                        value(ui, &lang.tr(match mode {
+                            crate::data::settings::BackgroundDownloadMode::DownloadAndInstall => "bg-mode-full",
+                            crate::data::settings::BackgroundDownloadMode::DownloadOnly => "bg-mode-download",
+                            crate::data::settings::BackgroundDownloadMode::Off => "bg-mode-off",
+                        }));
                     },
                 )
+            }
+            Row::BgTransfer => {
+                let native = crate::data::settings::bg_native_bar();
+                setting_row(ui, ChromeIcon::Downloads, &lang.tr("set-bg-transfer"), &lang.tr("set-bg-transfer-hint"), focused, false, |ui| {
+                    if let Some(notice) = view.plugins.notice.filter(|_| focused) {
+                        notice_pill(ui, notice, view.plugins.notice_error);
+                    } else {
+                        value(ui, &lang.tr(if native { "bg-transfer-native" } else { "bg-transfer-fast" }));
+                    }
+                })
             }
             Row::BgDownloadPlugin => {
                 use crate::install::bg_plugin::{self, PluginStatus};
                 let (label, color) = match bg_plugin::status() {
-                    PluginStatus::Active => ("Active", pal().success),
-                    PluginStatus::NeedsReboot => ("Reboot required", pal().warning),
-                    PluginStatus::UpdateAvailable => ("Update available", pal().accent),
-                    PluginStatus::NotInstalled => ("Install", pal().accent),
+                    PluginStatus::Active => (lang.tr("bgp-active"), pal().success),
+                    PluginStatus::NeedsReboot => (lang.tr("bgp-needs-reboot"), pal().warning),
+                    PluginStatus::UpdateAvailable => (lang.tr("bgp-update-available"), pal().accent),
+                    PluginStatus::NotInstalled => (lang.tr("bgp-install"), pal().accent),
                 };
                 setting_row(
                     ui,
                     ChromeIcon::Downloads,
-                    "Background Downloads Plugin",
-                    "Download & install VPKs and Game Data via LiveArea",
+                    &lang.tr("set-bg-plugin"),
+                    &lang.tr("set-bg-plugin-hint"),
                     focused,
                     false,
                     |ui| {
-                        pill(ui, label, color, None);
+                        pill(ui, &label, color, None);
                     },
                 )
             }
@@ -613,8 +623,8 @@ fn content(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCommand
                 setting_row(
                     ui,
                     ChromeIcon::Downloads,
-                    "Downloads Manager",
-                    "View, pause, cancel or clean up background downloads",
+                    &lang.tr("set-bg-manager"),
+                    &lang.tr("set-bg-manager-hint"),
                     focused,
                     false,
                     |ui| {
@@ -628,7 +638,7 @@ fn content(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCommand
                     if plugins.reboot_armed {
                         pill(ui, &lang.tr("settings-reboot-confirm"), pal().danger, None);
                     } else if let Some(notice) = plugins.notice.filter(|_| focused) {
-                        pill(ui, notice, pal().success, Some(ChromeIcon::Check));
+                        notice_pill(ui, notice, plugins.notice_error);
                     } else if plugins.pending_reboot {
                         pill(ui, &lang.tr("tai-pending-reboot-short"), pal().warning, None);
                     }
@@ -1403,7 +1413,7 @@ fn backup_list(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCom
             if focused && plugins.armed {
                 pill(ui, &lang.tr("tai-restore-confirm"), pal().danger, None);
             } else if let Some(notice) = plugins.notice.filter(|_| focused) {
-                pill(ui, notice, pal().success, Some(ChromeIcon::Check));
+                notice_pill(ui, notice, plugins.notice_error);
             }
         });
         if clicked {
@@ -1422,7 +1432,7 @@ fn profile_list(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCo
     let focused = view.nav.sub_index == 0;
     let clicked = setting_row(ui, ChromeIcon::Check, &lang.tr("tai-profile-save"), &lang.tr("tai-profile-save-hint"), focused, false, |ui| {
         if let Some(notice) = plugins.notice.filter(|_| focused) {
-            pill(ui, notice, pal().success, Some(ChromeIcon::Check));
+            notice_pill(ui, notice, plugins.notice_error);
         }
     });
     if clicked {
@@ -1439,7 +1449,7 @@ fn profile_list(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCo
             if focused && plugins.armed {
                 pill(ui, &lang.tr("tai-profile-confirm"), pal().danger, None);
             } else if let Some(notice) = plugins.notice.filter(|_| focused) {
-                pill(ui, notice, pal().success, Some(ChromeIcon::Check));
+                notice_pill(ui, notice, plugins.notice_error);
             }
         });
         if clicked {
@@ -1451,7 +1461,7 @@ fn profile_list(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCo
         let focused = index == view.nav.sub_index;
         let clicked = setting_row(ui, ChromeIcon::Storage, &profile.name, &lang.tr("tai-profile-import-hint"), focused, false, |ui| {
             if let Some(notice) = plugins.notice.filter(|_| focused) {
-                pill(ui, notice, pal().success, Some(ChromeIcon::Check));
+                notice_pill(ui, notice, plugins.notice_error);
             }
         });
         if clicked {
@@ -1535,6 +1545,7 @@ mod tests {
                                 reboot_armed: armed,
                                 armed,
                                 notice: Some("ok"),
+                                notice_error: false,
                             },
                             appear: 1.0,
                             auth_form: &crate::app::AuthForm::default(),
@@ -1585,7 +1596,7 @@ mod tests {
                         psp_install_target: crate::data::settings::PspInstallTarget::Adrenaline,
                         psp_storage: crate::data::settings::PspStorage::Ux0, roms_dirs: &[], purge_armed: false,
                         plugins: PluginsView { tai: Some(&snapshot), outdated: &[], pending_reboot: false,
-                            reboot_armed: false, armed: false, notice: None },
+                            reboot_armed: false, armed: false, notice: None, notice_error: false },
                         appear: 1.0,
                         auth_form: &crate::app::AuthForm::default(),
                         auth_busy: false,
@@ -1637,5 +1648,14 @@ mod tests {
             let homes = SECTIONS.iter().filter(|(_, rows)| rows.contains(&row)).count();
             assert_eq!(homes, 1, "{row:?}");
         }
+    }
+}
+
+/// A Settings result: green with a check for success, red for a failure.
+fn notice_pill(ui: &mut egui::Ui, notice: &str, error: bool) {
+    if error {
+        pill(ui, notice, pal().danger, None);
+    } else {
+        pill(ui, notice, pal().success, Some(ChromeIcon::Check));
     }
 }

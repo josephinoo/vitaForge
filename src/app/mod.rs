@@ -869,6 +869,8 @@ pub struct App {
     pub chat_client: Option<crate::data::chat::Client>,
     social_rx: Option<oneshot::Receiver<(String, data::api::Social)>>,
     cache_stats_rx: Option<oneshot::Receiver<data::cache_manager::CacheStats>>,
+    /// A cache clear running off the UI thread: its notice, and whether the catalog needs a refetch.
+    cache_clear_rx: Option<oneshot::Receiver<(String, bool)>>,
     audio: crate::audio::AudioEngine,
     pub cache_stats: data::cache_manager::CacheStats,
     pub cache_notice: Option<String>,
@@ -922,6 +924,8 @@ pub struct App {
     /// △ remove in the plugin list / ✕ restore in the backups: the first press arms.
     pub tai_armed: bool,
     pub tai_notice: Option<String>,
+    /// The notice reports a failure (drawn red, not as a green success).
+    pub tai_notice_error: bool,
     /// config.txt as it was when □ picked a line up; the reorder is saved on ✕.
     tai_move_base: Option<String>,
     refresh_due_at: std::time::Instant,
@@ -936,6 +940,8 @@ pub struct RomsUiState {
     pub loading: bool,
     pub failed: bool,
     pub entries: Vec<crate::roms::RomEntry>,
+    /// Bumped on every change to `entries`: the UI's filter memo keys on it.
+    pub entries_gen: u64,
     /// `entries` as grid tiles, same order.
     tiles: Vec<AppEntry>,
     pub genre_counts: Vec<(String, usize)>,
@@ -960,6 +966,7 @@ impl RomsUiState {
             loading: false,
             failed: false,
             entries: Vec::new(),
+            entries_gen: 0,
             tiles: Vec::new(),
             genre_counts: Vec::new(),
             region_counts: Vec::new(),
@@ -982,6 +989,7 @@ impl RomsUiState {
             loading: self.loading,
             failed: self.failed,
             entries: &self.entries,
+            entries_gen: self.entries_gen,
             tiles: &self.tiles,
             genre_counts: &self.genre_counts,
             region_counts: &self.region_counts,
@@ -1079,6 +1087,7 @@ impl RomsUiState {
                         let dir = crate::roms::storage_dir_for(&self.rom_type);
                         self.tiles = entries.iter().map(|e| e.to_app_entry_in(&self.rom_type, &dir)).collect();
                         self.entries = entries;
+                        self.entries_gen += 1;
                         if etag.is_some() {
                             self.etag = etag;
                         }
@@ -1167,6 +1176,7 @@ impl App {
             chat_client: None,
             social_rx: None,
             cache_stats_rx: None,
+            cache_clear_rx: None,
             audio: crate::audio::AudioEngine::new(settings.sound_effects),
             cache_stats: data::cache_manager::CacheStats::default(),
             cache_notice: None,
@@ -1209,6 +1219,7 @@ impl App {
             reboot_armed: false,
             tai_armed: false,
             tai_notice: None,
+            tai_notice_error: false,
             tai_move_base: None,
             refresh_due_at: std::time::Instant::now() + CATALOG_REFRESH_EVERY,
             updatable_cache: std::sync::Mutex::new(None),
@@ -1550,7 +1561,7 @@ impl App {
             self.auth_busy = false;
             match result {
                 Ok(session) => {
-                    self.auth_status_message = Some((format!("Conectado como {}", session.username), false));
+                    self.auth_status_message = Some((format!("{} {}", self.lang.tr("auth-connected-as"), session.username), false));
                     self.auth_form.password.clear();
                     self.audio.play(crate::audio::Sfx::Activation);
                 }
@@ -1613,14 +1624,28 @@ impl App {
             self.cache_stats = stats;
             ctx.request_repaint();
         }
+        if let Some(rx) = &mut self.cache_clear_rx
+            && let Ok((notice, refetch_catalog)) = rx.try_recv()
+        {
+            self.cache_clear_rx = None;
+            self.cache_notice = Some(notice);
+            if refetch_catalog {
+                self.spawn_catalog_fetch();
+            }
+            self.refresh_cache_stats();
+        }
         self.page_themes(ctx);
+        self.clamp_hidden_focus();
         // The version probe is one small request; the snapshot is only downloaded when it changed.
         if self.load_rx.is_none()
             && matches!(self.state, AppState::Catalog(_))
             && !self.install_busy()
             && std::time::Instant::now() >= self.refresh_due_at
         {
-            self.refresh_due_at = std::time::Instant::now() + CATALOG_REFRESH_EVERY;
+            // no catalog at all (offline first start): keep retrying every 10 s, not every refresh period
+            let empty = matches!(&self.state, AppState::Catalog(c) if c.apps.is_empty());
+            let every = if empty { std::time::Duration::from_secs(10) } else { CATALOG_REFRESH_EVERY };
+            self.refresh_due_at = std::time::Instant::now() + every;
             self.spawn_catalog_fetch();
         }
         let Some(rx) = &mut self.load_rx else { return Ok(()) };
@@ -1703,6 +1728,42 @@ impl App {
         }
     }
     /// ✕ inside Settings: enter the rows, open a choice list, or run the row.
+    /// The cursor must not stay on a button that stopped being drawn (last update installed,
+    /// dependency resolved, verification no longer allowed): ✕ would act on something invisible.
+    fn clamp_hidden_focus(&mut self) {
+        let has_updates = self.installed.counts().1 > 0;
+        let can_verify = |id: &str| self.verification.as_ref().is_some_and(|(v_id, v)| v_id == id && v.can_verify);
+        match &mut self.state {
+            AppState::Catalog(catalog) => {
+                if catalog.focus_pane == FocusPane::HomeLead(HomeLeadFocus::Updates) && !has_updates {
+                    catalog.focus_pane = FocusPane::HomeLead(HomeLeadFocus::Library);
+                }
+            }
+            AppState::Detail { app, previous, detail_focus, .. } => {
+                let hidden = match *detail_focus {
+                    DetailFocus::Requirements => {
+                        self.installed.state(app) == crate::install::installed::InstallState::Absent
+                            || crate::install::requirements::cached_missing_dependency(&app.id, &previous.apps).is_none()
+                    }
+                    DetailFocus::Verify => !can_verify(&app.id),
+                    _ => false,
+                };
+                if hidden {
+                    *detail_focus = DetailFocus::Primary;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn tai_ok(&mut self, notice: String) {
+        self.tai_notice = Some(notice);
+        self.tai_notice_error = false;
+    }
+    fn tai_error(&mut self, notice: String) {
+        self.tai_notice = Some(notice);
+        self.tai_notice_error = true;
+    }
     fn settings_confirm(&mut self) -> Result<()> {
         use ui::settings::{Row, SubPage};
         use ui::theme::ThemeId;
@@ -1721,9 +1782,6 @@ impl App {
                     Ok(())
                 }
                 SubPage::Config => Ok(()),
-                SubPage::Downloads => {
-                    return Ok(());
-                }
                 SubPage::Backups => {
                     self.tai_restore(index);
                     Ok(())
@@ -1798,11 +1856,18 @@ impl App {
                 }
                 return Ok(());
             }
+            Some(Row::BgTransfer) => {
+                let native = !crate::data::settings::bg_native_bar();
+                crate::data::settings::set_bg_native_bar(native);
+                // say what changes: speed vs. the real LiveArea bar; queued jobs keep their mode
+                self.tai_ok(self.lang.tr(if native { "bg-transfer-native-notice" } else { "bg-transfer-fast-notice" }));
+                return Ok(());
+            }
             Some(Row::BgDownloadPlugin) => {
                 use crate::install::bg_plugin::{self, PluginStatus};
                 match bg_plugin::status() {
                     PluginStatus::Active | PluginStatus::NeedsReboot => {
-                        self.tai_notice = Some("Already installed — use Plugin Manager to disable".to_owned());
+                        self.tai_ok(self.lang.tr("bgp-already-installed"));
                     }
                     PluginStatus::NotInstalled | PluginStatus::UpdateAvailable => {
                         self.bg_plugin_prompt = Some(crate::data::settings::load().bg_download_mode);
@@ -1811,11 +1876,9 @@ impl App {
                 }
                 return Ok(());
             }
-            Some(Row::BgDownloadsManager) => {
-                nav.sub = Some(SubPage::Downloads);
-                nav.sub_index = 0;
-                return Ok(());
-            }
+            // The queue lives in the Downloads modal (pad-driven); the old Settings subpage
+            // drew it without focus and its Clear button was touch-only.
+            Some(Row::BgDownloadsManager) => return self.handle_command(AppCommand::OpenDownloads),
             Some(Row::Reboot) => {
                 // Destructive: the first press only arms it, the second one reboots.
                 self.reboot_armed = !self.reboot_armed;
@@ -1823,7 +1886,7 @@ impl App {
                     && let Err(err) = crate::install::lifecycle::reboot()
                 {
                     let reason = format!("{err:#}");
-                    self.tai_notice = Some(self.lang.tr_args("tai-reboot-failed", &[("reason", &reason)]));
+                    self.tai_error(self.lang.tr_args("tai-reboot-failed", &[("reason", &reason)]));
                 }
                 return Ok(());
             }
@@ -1970,12 +2033,12 @@ impl App {
             Ok(_) => {
                 self.pending_reboot = true;
                 REBOOT_PENDING.store(true, std::sync::atomic::Ordering::Relaxed);
-                self.tai_notice = Some(notice);
+                self.tai_ok(notice);
             }
             Err(err) => {
                 let reason = format!("{err:#}");
                 crate::install::log_file(&format!("config.txt edit failed: {reason}"));
-                self.tai_notice = Some(self.lang.tr_args("tai-error", &[("reason", &reason)]));
+                self.tai_error(self.lang.tr_args("tai-error", &[("reason", &reason)]));
             }
         }
         self.refresh_tai();
@@ -2086,14 +2149,14 @@ impl App {
             self.tai_armed = false;
             let Some(tai) = &self.tai else { return };
             let mut n = tai.profiles.len() + 1;
-            while tai.profiles.iter().any(|p| p.name == format!("Profile {n}")) {
+            while tai.profiles.iter().any(|p| p.name == self.lang.tr_args("tai-profile-default", &[("n", &n.to_string())])) {
                 n += 1;
             }
-            let saved = profile::save(dir, &profile::capture(&format!("Profile {n}"), &tai.config));
+            let saved = profile::save(dir, &profile::capture(&self.lang.tr_args("tai-profile-default", &[("n", &n.to_string())]), &tai.config));
             let notice = self.lang.tr("tai-profile-saved");
             match saved {
-                Ok(()) => self.tai_notice = Some(notice),
-                Err(err) => self.tai_notice = Some(self.lang.tr_args("tai-error", &[("reason", &format!("{err:#}"))])),
+                Ok(()) => self.tai_ok(notice),
+                Err(err) => self.tai_error(self.lang.tr_args("tai-error", &[("reason", &format!("{err:#}"))])),
             }
             self.refresh_tai();
             self.audio.play(crate::audio::Sfx::Activation);
@@ -2106,8 +2169,8 @@ impl App {
             let result = profile::import(&path, dir);
             let notice = self.lang.tr("tai-profile-imported");
             match result {
-                Ok(_) => self.tai_notice = Some(notice),
-                Err(err) => self.tai_notice = Some(self.lang.tr_args("tai-error", &[("reason", &format!("{err:#}"))])),
+                Ok(_) => self.tai_ok(notice),
+                Err(err) => self.tai_error(self.lang.tr_args("tai-error", &[("reason", &format!("{err:#}"))])),
             }
             self.refresh_tai();
             self.audio.play(crate::audio::Sfx::Activation);
@@ -2141,8 +2204,8 @@ impl App {
         }
         let result = crate::install::tai::profile::delete(std::path::Path::new(crate::install::tai::profile::PROFILE_DIR), &name);
         match result {
-            Ok(()) => self.tai_notice = Some(self.lang.tr("tai-profile-deleted")),
-            Err(err) => self.tai_notice = Some(self.lang.tr_args("tai-error", &[("reason", &format!("{err:#}"))])),
+            Ok(()) => self.tai_ok(self.lang.tr("tai-profile-deleted")),
+            Err(err) => self.tai_error(self.lang.tr_args("tai-error", &[("reason", &format!("{err:#}"))])),
         }
         self.refresh_tai();
     }
@@ -2165,8 +2228,8 @@ impl App {
         }
         let result = crate::install::tai::profile::rename(std::path::Path::new(crate::install::tai::profile::PROFILE_DIR), old, new);
         match result {
-            Ok(()) => self.tai_notice = Some(self.lang.tr("tai-profile-renamed")),
-            Err(err) => self.tai_notice = Some(self.lang.tr_args("tai-error", &[("reason", &format!("{err:#}"))])),
+            Ok(()) => self.tai_ok(self.lang.tr("tai-profile-renamed")),
+            Err(err) => self.tai_error(self.lang.tr_args("tai-error", &[("reason", &format!("{err:#}"))])),
         }
         self.refresh_tai();
     }
@@ -2180,8 +2243,8 @@ impl App {
             std::path::Path::new(crate::install::tai::profile::EXPORT_DIR),
         );
         match result {
-            Ok(_) => self.tai_notice = Some(self.lang.tr("tai-profile-exported")),
-            Err(err) => self.tai_notice = Some(self.lang.tr_args("tai-error", &[("reason", &format!("{err:#}"))])),
+            Ok(_) => self.tai_ok(self.lang.tr("tai-profile-exported")),
+            Err(err) => self.tai_error(self.lang.tr_args("tai-error", &[("reason", &format!("{err:#}"))])),
         }
         self.refresh_tai();
     }
@@ -2466,10 +2529,10 @@ impl App {
                     crate::install::bg_plugin::invalidate();
                     if result.is_ok() {
                         crate::data::settings::set_bg_download_mode(target_mode);
-                        self.tai_finish(Ok(()), "Background plugin installed — rebooting...".to_owned());
+                        self.tai_finish(Ok(()), self.lang.tr("bgp-installed-rebooting"));
                         if let Err(err) = crate::install::lifecycle::reboot() {
                             let reason = format!("{err:#}");
-                            self.tai_notice = Some(self.lang.tr_args("tai-reboot-failed", &[("reason", &reason)]));
+                            self.tai_error(self.lang.tr_args("tai-reboot-failed", &[("reason", &reason)]));
                         }
                     } else {
                         self.tai_finish(result, String::new());
@@ -2921,8 +2984,8 @@ impl App {
                     && let crate::install::Progress::Failed(reason) = &job.progress
                 {
                     self.report_notice = Some(match crate::install::write_report(app, reason) {
-                        Ok(path) => format!("Report saved to {path}"),
-                        Err(err) => format!("Couldn't save the report: {err:#}"),
+                        Ok(path) => self.lang.tr_args("report-saved", &[("path", &path.to_string())]),
+                        Err(err) => self.lang.tr_args("report-save-failed", &[("reason", &format!("{err:#}"))]),
                     });
                 }
             }
@@ -3108,19 +3171,13 @@ impl App {
                         DataStep::Method => AppCommand::InstallAppOnly,
                     });
                 }
-                if let AppState::Detail { uninstall_prompt: true, prompt_confirm_focused, .. } = &self.state {
-                    return self.handle_command(if *prompt_confirm_focused {
-                        AppCommand::ConfirmUninstall
-                    } else {
-                        AppCommand::CancelUninstall
-                    });
+                // ✕ always confirms and ○ always cancels, like every other modal: the chips read
+                // "✕ Uninstall · ○ Cancel", so ✕ meaning Cancel (focus started there) was a trap.
+                if let AppState::Detail { uninstall_prompt: true, .. } = &self.state {
+                    return self.handle_command(AppCommand::ConfirmUninstall);
                 }
-                if let AppState::Detail { clash_prompt: Some(_), prompt_confirm_focused, .. } = &self.state {
-                    return self.handle_command(if *prompt_confirm_focused {
-                        AppCommand::ConfirmClash
-                    } else {
-                        AppCommand::CancelClash
-                    });
+                if let AppState::Detail { clash_prompt: Some(_), .. } = &self.state {
+                    return self.handle_command(AppCommand::ConfirmClash);
                 }
                 if let AppState::Detail { lightbox: None, app, detail_focus, previous, comments, verified_tab, .. } = &self.state {
                     match *detail_focus {
@@ -3618,6 +3675,7 @@ impl App {
                     self.roms.region_counts.clear();
                     self.roms.selected = 0;
                     self.roms.entries.clear();
+                    self.roms.entries_gen += 1;
                     self.roms.tiles.clear();
                     self.roms.scroll_to_selected = true;
                     self.roms.etag = None;
@@ -3887,12 +3945,14 @@ impl App {
                 data::settings::set_psp_storage(self.psp_storage);
             }
             AppCommand::ClearIconCache => {
-                let freed = data::cache_manager::clear_icon_cache();
+                // Walking and deleting thousands of icon files froze the UI for seconds.
                 self.icons.clear_disk_index();
                 self.icons_need_clear = true;
-                self.refresh_cache_stats();
-                self.cache_notice =
-                    Some(self.lang.settings_cleared_icons(&data::cache_manager::format_bytes(freed)));
+                let lang = self.lang;
+                self.cache_clear_rx = Some(spawn_cache_clear(move || {
+                    let freed = data::cache_manager::clear_icon_cache();
+                    (lang.settings_cleared_icons(&data::cache_manager::format_bytes(freed)), false)
+                }));
             }
             AppCommand::ClearCatalogCache => {
                 let _ = data::cache_manager::clear_catalog_cache();
@@ -3906,13 +3966,14 @@ impl App {
                 if self.purge_armed {
                     return Ok(());
                 }
-                let freed = data::cache_manager::purge_all_cache();
                 self.icons.clear_disk_index();
                 self.icons_need_clear = true;
-                self.spawn_catalog_fetch();
-                self.refresh_cache_stats();
-                self.cache_notice =
-                    Some(self.lang.settings_purged_all(&data::cache_manager::format_bytes(freed)));
+                let lang = self.lang;
+                // the catalog refetch waits for the purge, or the purge would delete its result
+                self.cache_clear_rx = Some(spawn_cache_clear(move || {
+                    let freed = data::cache_manager::purge_all_cache();
+                    (lang.settings_purged_all(&data::cache_manager::format_bytes(freed)), true)
+                }));
             }
             AppCommand::ToggleLike => {
                 if let AppState::Detail { app, .. } = &mut self.state {
@@ -4183,14 +4244,27 @@ impl App {
             self.audio.play(crate::audio::Sfx::ShowModal);
             return;
         }
-        if let AppState::Detail { app, data_language, .. } = &self.state
-            && !busy
-        {
-            let entry = data::with_data_language(app, *data_language);
-            if crate::install::space_shortfall(&entry).is_none() {
-                self.start_install(entry);
-            }
+        let Some(entry) = (match &self.state {
+            AppState::Detail { app, data_language, .. } => Some(data::with_data_language(app, *data_language)),
+            _ => None,
+        }) else {
+            return;
+        };
+        // Both used to return silently: ✕ looked dead.
+        if busy {
+            self.report_notice = Some(self.lang.install_in_progress().to_owned());
+            self.audio.play(crate::audio::Sfx::ToggleOff);
+            return;
         }
+        if let Some((required, _)) = crate::install::space_shortfall(&entry) {
+            self.report_notice = Some(self.lang.no_space(&data::cache_manager::format_bytes(required)));
+            self.audio.play(crate::audio::Sfx::ToggleOff);
+            if let AppState::Detail { data_prompt, .. } = &mut self.state {
+                *data_prompt = false;
+            }
+            return;
+        }
+        self.start_install(entry);
     }
     fn start_install(&mut self, entry: AppEntry) {
         let app_id = entry.id.clone();
@@ -4202,6 +4276,8 @@ impl App {
             crate::install::start(entry)
         };
         let progress = rx.borrow().clone();
+        // the duplicate guard (`downloads::in_flight`) must see a job queued just now
+        crate::app::ui::downloads::refresh();
         self.install = Some(InstallJob {
             app_id,
             app_id_title,
@@ -4832,4 +4908,15 @@ mod home_tests {
             assert!(ContentTypeGroup::Home.contains(included), "{included:?} should appear in Home");
         }
     }
+}
+
+/// Runs a cache clear on the blocking pool; the receiver yields its notice when done.
+fn spawn_cache_clear(
+    work: impl FnOnce() -> (String, bool) + Send + 'static,
+) -> oneshot::Receiver<(String, bool)> {
+    let (tx, rx) = oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let _ = tx.send(work());
+    });
+    rx
 }

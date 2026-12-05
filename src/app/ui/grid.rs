@@ -513,16 +513,18 @@ pub(crate) fn catalog_grid(
             let prefetch_start = min_row.saturating_sub(1) * columns;
             let prefetch_end =
                 ((max_row + 1) * columns + ART_LOOKAHEAD).min(filtered_indices.len());
-            let mut warm = Vec::new();
-            for item_index in prefetch_start..prefetch_end {
-                if let Some(&real_index) = filtered_indices.get(item_index)
-                    && let Some(entry) = apps.get(real_index)
-                    && let Some(url) = tile_art_url(entry)
-                {
-                    warm.push(url.to_owned());
+            if icons.can_prefetch() {
+                let mut warm = Vec::new();
+                for item_index in prefetch_start..prefetch_end {
+                    if let Some(&real_index) = filtered_indices.get(item_index)
+                        && let Some(entry) = apps.get(real_index)
+                        && let Some(url) = tile_art_url(entry)
+                    {
+                        warm.push(url.to_owned());
+                    }
                 }
+                icons.prefetch_urls(ui.ctx(), warm);
             }
-            icons.prefetch_urls(ui.ctx(), warm);
             if let Some(delay) = art_wakeup {
                 ui.ctx().request_repaint_after(delay);
             }

@@ -216,7 +216,7 @@ pub fn snapshot() -> Vec<BgDownloadRow> {
             launch,
             folder,
             id: Some(id),
-            title: if job.name.is_empty() { "Background job".into() } else { job.name },
+            title: if job.name.is_empty() { "…".into() } else { job.name },
             phase,
             fraction,
             done_bytes,
@@ -296,7 +296,11 @@ pub fn grouped() -> Vec<BgDownloadRow> {
     let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
     // snapshot() lists the queue and every LiveArea card on the card: a stall of several
     // frames that made Home flicker under the open modal (2026-12-05). Read it off the UI thread.
-    if !c.busy && c.at.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+    // Nothing moving: the queue only changes through our own actions (which call refresh())
+    // or the plugin finishing, so re-read every 10 s instead of every second.
+    let idle = !c.rows.iter().any(|r| matches!(r.section, Section::Active | Section::Queued));
+    let every = Duration::from_secs(if idle { 10 } else { 1 });
+    if !c.busy && c.at.is_none_or(|t| t.elapsed() >= every) {
         c.busy = true;
         let spawned = std::thread::Builder::new().name("dl-rows".into()).spawn(|| {
             let rows = snapshot();
@@ -590,24 +594,6 @@ fn plugin_badge(ui: &mut egui::Ui, lang: Language) {
     ui.painter().galley(egui::pos2(rect.left() + 19.0, rect.center().y - galley.size().y / 2.0), galley, color);
 }
 
-/// Renders the Background Downloads Manager inside a Settings subpage.
-pub fn render(ui: &mut egui::Ui, lang: Language) {
-    ui.horizontal(|ui| {
-        plugin_badge(ui, lang);
-        ui.add_space(8.0);
-        if ui.button(lang.tr("dl-clear")).clicked() {
-            clear_finished();
-        }
-    });
-    ui.add_space(8.0);
-    let rows = grouped();
-    if rows.is_empty() {
-        empty_state(ui, lang);
-    } else {
-        render_list(ui, lang, &rows, None, &mut Vec::new());
-    }
-}
-
 /// Centered glass modal: active downloads, what's up next, and recent results.
 pub fn modal(ctx: &egui::Context, lang: Language, cursor: usize, commands: &mut Vec<crate::input::AppCommand>) {
     use crate::app::ui::detail::prompt_chip;
@@ -692,7 +678,9 @@ pub fn modal(ctx: &egui::Context, lang: Language, cursor: usize, commands: &mut 
                                 commands.push(AppCommand::DownloadsAct(false));
                             }
                             let square = if row.active { "dl-cancel" } else { "dl-remove" };
-                            if prompt_chip(ui, Glyph::Square, &lang.tr(square), false) {
+                            // another app's LiveArea card: nothing of ours to remove unless it failed
+                            let foreign = row.id.is_none() && row.tone != Tone::Bad;
+                            if !foreign && prompt_chip(ui, Glyph::Square, &lang.tr(square), false) {
                                 commands.push(AppCommand::DownloadsAct(true));
                             }
                         }

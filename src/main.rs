@@ -88,7 +88,9 @@ fn run() -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
-        .max_blocking_threads(2)
+        // 2 decode permits used both; cache writes, cache clears and other blocking work
+        // queued behind icon decodes
+        .max_blocking_threads(4)
         .thread_stack_size(256 * 1024)
         .on_thread_start(lower_background_priority)
         .build()?;

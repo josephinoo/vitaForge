@@ -65,11 +65,17 @@ impl FrameProf {
         // Wall-clock fps includes the vsync wait that `total` (CPU work) leaves out.
         let fps = self.frames as f32 / window.elapsed().as_secs_f32().max(0.001);
         let mem = crate::app::sysinfo::memory_summary();
+        // A ux0 write every 2 s was itself a periodic hitch (and ~43k lines a day): log once a
+        // minute, or at once when this window had a real stall.
+        static WINDOWS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = WINDOWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n % 30 == 0 || self.worst >= Duration::from_millis(100) {
         crate::install::log_file(&format!(
             "perf/frame fps {fps:.0} worst {:.1}ms · avg ms: total {:.1} pre {:.1} tick {:.1} run {:.1} tess {:.1} clear {:.1} paint {:.1} · {mem}",
             self.worst.as_secs_f32() * 1000.0,
             ms(self.total), ms(self.pre), ms(self.tick), ms(self.run), ms(self.tess), ms(self.clear), ms(self.paint)
         ));
+        }
         let line = format!(
             "{fps:.0} fps · worst {:.0} ms · cpu {:.1} ms\n{mem}",
             self.worst.as_secs_f32() * 1000.0,
