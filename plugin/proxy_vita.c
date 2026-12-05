@@ -74,7 +74,7 @@ static void serve_mirror(slot_t *s, const preq_t *r, int len)
 			last = now;
 		}
 		if (sent > end) break;
-		sceKernelDelayThread(500 * 1000);
+		sceKernelDelayThread(2000 * 1000); /* a bar step every 2 s is plenty; fewer wakeups */
 	}
 	plat_log("mirror: card complete", 0);
 }
@@ -92,6 +92,11 @@ static void serve(slot_t *s)
 	}
 	static const char pong[] = "HTTP/1.1 200 OK\r\nX-VitaForge-BG: 1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
 	if (!strncmp(s->req, "GET /ping ", 10)) {
+		send_all(s->sock, pong, sizeof(pong) - 1);
+		return;
+	}
+	if (!strncmp(s->req, "GET /kick ", 10)) {
+		bg_kick();
 		send_all(s->sock, pong, sizeof(pong) - 1);
 		return;
 	}

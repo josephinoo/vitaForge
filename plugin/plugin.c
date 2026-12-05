@@ -10,6 +10,9 @@
 #include "plat.h"
 #include "notify_vita.h"
 #include "proxy_vita.h"
+
+static SceUID kick_evf = -1;
+void bg_kick(void) { if (kick_evf >= 0) sceKernelSetEventFlag(kick_evf, 1); }
 #ifdef WITH_QM /* Quick Menu row: off by default, it hung the shell at boot once */
 #include "qmr/qm_reborn.h"
 #endif
@@ -67,15 +70,22 @@ static int worker_thread(SceSize args, void *argp)
 	notify_init();
 	/* "hook" exists only while the native bar can really deliver; VitaForge checks it */
 	sceIoRemove(QDIR "hook");
+	kick_evf = sceKernelCreateEventFlag("vitaforge_kick", 0, 0, NULL);
 	if (proxy_start(QDIR) >= 0 && hook_start(QDIR)) {
 		SceUID fd = sceIoOpen(QDIR "hook", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
 		if (fd >= 0) sceIoClose(fd);
 	}
-	/* idle cost per pass: one dir listing (+ reads of unfinished jobs only); heartbeat every ~10 s,
-	 * VitaForge treats it as alive for 30 s */
-	for (unsigned n = 0;; n++) {
-		if (n % 2 == 0) worker_heartbeat(QDIR);
-		if (!worker_tick(QDIR)) sceKernelDelayThread(5 * 1000 * 1000); /* idle */
+	/* Event-driven queue: idle, the worker sleeps until VitaForge kicks it (GET /kick on the
+	 * proxy after queueing or controlling a job). The 5 min timeout is only a safety net for a
+	 * lost kick, so an idle plugin costs one dir listing + heartbeat write per 5 min, not per 5 s.
+	 * VitaForge asks the proxy first; the heartbeat fallback is alive for ALIVE_SECS (bg_jobs.rs). */
+	for (;;) {
+		worker_heartbeat(QDIR);
+		if (!worker_tick(QDIR)) {
+			SceUInt timeout = 300u * 1000 * 1000;
+			if (kick_evf >= 0) sceKernelWaitEventFlag(kick_evf, 1, SCE_EVENT_WAITOR | SCE_EVENT_WAITCLEAR, NULL, &timeout);
+			else sceKernelDelayThread(15 * 1000 * 1000);
+		}
 	}
 	return 0;
 }
