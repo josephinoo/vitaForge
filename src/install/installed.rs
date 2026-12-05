@@ -125,7 +125,7 @@ pub struct InstalledIndex {
     scanned_at: Arc<Mutex<Option<Instant>>>,
     scanning: Arc<AtomicBool>,
     summary: Arc<Mutex<String>>,
-    version_cache: Arc<Mutex<HashMap<String, Option<String>>>>,
+    version_cache: Arc<Mutex<HashMap<String, InstalledVersionInfo>>>,
     counts: Arc<Mutex<(usize, usize)>>,
 }
 fn count_states(states: &HashMap<String, InstallState>) -> (usize, usize) {
@@ -218,13 +218,12 @@ impl InstalledIndex {
         if key.is_empty() || self.state_by_key(&key) == InstallState::Absent {
             return None;
         }
-        if let Some(app_ver) = self.version_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-            return Some(InstalledVersionInfo {
-                app_ver: app_ver.clone(),
-                installed_at: installed_at(&key),
-            });
+        // Cached with its date: this runs every frame on the detail page, and the date used to
+        // be a metadata() call on ux0 from the UI thread each time.
+        if let Some(info) = self.version_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return Some(info.clone());
         }
-        self.version_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), None); // placeholder: lookup in flight
+        self.version_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), InstalledVersionInfo::default()); // placeholder: lookup in flight
         let psp = matches!(
             entry.platform,
             Platform::Psp | Platform::NpsPsp | Platform::NpsPsx
@@ -245,13 +244,11 @@ impl InstalledIndex {
                 )))
             });
             let app_ver = resolve_version(read_version_file(&stamped_key), sfo_ver);
-            index.version_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, app_ver);
+            let info = InstalledVersionInfo { app_ver, installed_at: installed_at(&stamped_key) };
+            index.version_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, info);
             ctx.request_repaint();
         });
-        Some(InstalledVersionInfo {
-            app_ver: None,
-            installed_at: installed_at(&index_key(entry)),
-        })
+        Some(InstalledVersionInfo::default())
     }
     pub fn is_scanning(&self) -> bool {
         self.scanning.load(Ordering::Acquire)
