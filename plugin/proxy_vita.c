@@ -45,14 +45,14 @@ static int relay(const void *data, int n, void *u)
 }
 
 /* Progress-only card (BG_MIRROR): hand SceDownload the bytes the real job's progress
- * allows, a keep-alive byte every 5 s while it stalls, the rest once it completes. */
+ * allows, MIRROR_TRICKLE bytes a second while it stalls, the rest once it completes. */
 static void serve_mirror(slot_t *s, const preq_t *r, int len)
 {
 	char path[600];
 	sceClibSnprintf(path, sizeof(path), "%s%s.state", qdir_, r->id);
 	if (send_all(s->sock, s->head, len)) return;
 	uint64_t sent = r->has_range ? r->start : 0, end = MIRROR_SIZE - 1, target;
-	uint64_t last = sceKernelGetProcessTimeWide();
+	uint64_t last = 0; /* first trickle goes out at once */
 	memset(s->io, 0, sizeof(s->io));
 	while (sent <= end) {
 		int fd = plat_open(path, PLAT_R), n = 0;
@@ -62,7 +62,10 @@ static void serve_mirror(slot_t *s, const preq_t *r, int len)
 		int st = bg_mirror_target(s->job, &target);
 		if (st < 0) { plat_log("mirror: job failed, dropping card", 0); return; }
 		uint64_t now = sceKernelGetProcessTimeWide();
-		if (target <= sent && sent < end && now - last > 5000000ull) target = sent + 1;
+		if (target <= sent && sent < end && now - last >= 1000000ull) {
+			target = sent + MIRROR_TRICKLE;
+			if (target > end) target = end; /* the last byte only on completion */
+		}
 		if (target > end + 1) target = end + 1;
 		while (sent < target) {
 			int k = target - sent > sizeof(s->io) ? (int)sizeof(s->io) : (int)(target - sent);

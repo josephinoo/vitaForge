@@ -1270,7 +1270,7 @@ async fn try_queue_native_bg_vita(
 }
 
 /// The plugin downloads the job at full speed; a LiveArea card only mirrors its progress.
-/// The card's own size is a 100 KB stand-in, so the title carries the real size.
+/// The card's own size is a 1 MB stand-in, so the title carries the real size.
 /// No card (shell refused it) still leaves the download running.
 async fn queue_with_card(dir: &Path, job: &bg_jobs::Job) -> Result<String> {
     let (id, local) = bg_jobs::enqueue_mirror(dir, job)?;

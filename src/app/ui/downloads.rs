@@ -174,9 +174,10 @@ pub fn snapshot() -> Vec<BgDownloadRow> {
         if let Some(idx) = matched_idx {
             used_native[idx] = true;
             let n = &native[idx];
-            // a progress-only card (100 KB stand-in) must not replace the real job's bytes
-            let mirror_ok = n.total < total && n.status_code & 0x8000_0000 == 0;
-            if !mirror_ok && matches!(status, Status::Downloading | Status::Queued) {
+            // A progress-only card (1 MB stand-in) says nothing about the real job: the plugin
+            // downloads it either way, so neither its bytes nor its failure apply.
+            let mirror = n.total < total;
+            if !mirror && matches!(status, Status::Downloading | Status::Queued) {
                 (done_bytes, total_bytes) = (n.downloaded, n.total);
                 section = Section::Active;
                 if n.status_code & 0x8000_0000 != 0 {

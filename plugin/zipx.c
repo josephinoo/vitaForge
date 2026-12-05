@@ -6,7 +6,7 @@
 #include <zlib.h>
 
 /* bigger ux0 requests are faster on stock firmware; two of these live during an extract */
-#define CHUNK (128 * 1024)
+#define CHUNK (64 * 1024) /* smaller slices: each one holds the card and CPU away from SceShell */
 static char name_buf[1024], path_buf[PLAT_PATH_MAX];
 
 static uint32_t u16(const unsigned char *p) { return p[0] | p[1] << 8; }
