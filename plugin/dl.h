@@ -12,6 +12,9 @@ typedef int (*dl_progress)(uint64_t have, uint64_t total, void *user);
  * ignores Range and sends the whole file, the part file is truncated first.
  * Returns DL_OK when the file is complete. Implemented by dl_vita.c (sceHttp)
  * and dl_host.c (local files, for tests). */
+/* Set by the worker: sees every block dl_get appends, at its file offset (streaming md5). */
+extern void (*dl_on_data)(const void *data, uint32_t n, uint64_t offset);
+
 int dl_get(const char *url, const char *part_path, dl_progress cb, void *user, int *http_status);
 /* Loads the net/http stack; 0 ok. */
 int dl_init(void);

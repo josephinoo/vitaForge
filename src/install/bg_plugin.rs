@@ -36,11 +36,21 @@ pub fn status() -> PluginStatus {
     let stale = c.0.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)) || INVALIDATED.swap(false, Ordering::Relaxed);
     if stale && !c.2 {
         c.2 = true;
-        std::thread::spawn(move || {
-            let fresh = compute();
-            let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
-            *c = (Some(Instant::now()), fresh, false);
-        });
+        let submitted = crate::bg_engine::global().submit(
+            crate::bg_engine::JobKind::Metadata,
+            crate::bg_engine::JobPriority::Low,
+            Some("bg_plugin_status".to_owned()),
+            crate::bg_engine::CancelToken::new(),
+            move |_rt, _token| {
+                let fresh = compute();
+                let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+                *c = (Some(Instant::now()), fresh, false);
+                Ok(())
+            },
+        );
+        if submitted.is_err() {
+            c.2 = false;
+        }
     }
     c.1
 }
@@ -71,13 +81,34 @@ fn compute() -> PluginStatus {
 }
 
 fn bundled_differs() -> bool {
-    let Ok(bundled) = std::fs::read(BUNDLED_PATH) else {
+    use std::io::Read;
+    let Ok(mut bundled) = std::fs::File::open(BUNDLED_PATH) else {
         return false;
     };
-    let Ok(installed) = std::fs::read(INSTALLED_PATH) else {
+    let Ok(mut installed) = std::fs::File::open(INSTALLED_PATH) else {
         return true;
     };
-    bundled != installed
+    if let (Ok(bm), Ok(im)) = (bundled.metadata(), installed.metadata()) {
+        if bm.len() != im.len() {
+            return true;
+        }
+    }
+    let mut buf_a = [0u8; 4096];
+    let mut buf_b = [0u8; 4096];
+    loop {
+        let Ok(na) = bundled.read(&mut buf_a) else {
+            return false;
+        };
+        let Ok(nb) = installed.read(&mut buf_b) else {
+            return true;
+        };
+        if na != nb || buf_a[..na] != buf_b[..nb] {
+            return true;
+        }
+        if na == 0 {
+            return false;
+        }
+    }
 }
 
 /// Copies `app0:assets/plugins/vitaforge_bg.suprx` to `ur0:tai/vitaforge_bg.suprx`

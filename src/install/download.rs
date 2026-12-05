@@ -590,80 +590,52 @@ impl std::io::Seek for PartsReader {
 /// Md5s every byte of the stream exactly once, in order, while the zip reader
 /// reads it in roughly that order; `finish` hashes whatever it skipped
 /// (the central directory, any gaps) from the first unhashed byte to the end.
+///
+/// Uses inline incremental hashing with a bounded 64 KiB scratch buffer instead
+/// of spawning a dedicated OS thread per extraction.
 pub struct HashingReader<R> {
     inner: R,
     pos: u64,
     pub(crate) hashed: u64,
-    hasher: Md5Worker,
+    hasher: md5::Md5,
+    scratch: Vec<u8>,
 }
-struct Md5Worker {
-    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
-    rx_free: std::sync::mpsc::Receiver<Vec<u8>>,
-    handle: std::thread::JoinHandle<String>,
-}
-impl Md5Worker {
-    fn new() -> Self {
-        const SLOTS: usize = 4;
-        const BUF_SIZE: usize = 64 * 1024;
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(SLOTS);
-        let (tx_free, rx_free) = std::sync::mpsc::sync_channel::<Vec<u8>>(SLOTS);
-        for _ in 0..SLOTS {
-            let _ = tx_free.send(vec![0u8; BUF_SIZE]);
-        }
-        let handle = std::thread::spawn(move || {
-            use md5::Digest;
-            let mut hasher = md5::Md5::new();
-            for mut chunk in rx {
-                hasher.update(&chunk);
-                if chunk.capacity() >= BUF_SIZE {
-                    chunk.clear();
-                    let _ = tx_free.try_send(chunk);
-                }
-            }
-            format!("{:x}", hasher.finalize())
-        });
-        Self { tx, rx_free, handle }
-    }
-    fn update(&self, data: &[u8]) {
-        let mut buf = self.rx_free.try_recv().unwrap_or_default();
-        buf.clear();
-        buf.extend_from_slice(data);
-        if self.tx.send(buf).is_err() {
-            // worker has stopped or panicked
-        }
-    }
-    fn finalize(self) -> std::io::Result<String> {
-        drop(self.tx);
-        self.handle.join().map_err(|_| std::io::Error::other("md5 worker panicked"))
-    }
-}
+const HASH_BUF_SIZE: usize = 64 * 1024;
 impl<R: std::io::Read + std::io::Seek> HashingReader<R> {
     pub fn new(inner: R) -> Self {
-        Self { inner, pos: 0, hashed: 0, hasher: Md5Worker::new() }
+        use md5::Digest;
+        Self {
+            inner,
+            pos: 0,
+            hashed: 0,
+            hasher: md5::Md5::new(),
+            scratch: vec![0u8; HASH_BUF_SIZE],
+        }
     }
     pub fn finish(
         mut self,
         mut on_progress: impl FnMut(u32) -> std::io::Result<()>,
     ) -> std::io::Result<String> {
+        use md5::Digest;
         let total = self.inner.seek(SeekFrom::End(0))?;
         self.inner.seek(SeekFrom::Start(self.hashed))?;
         on_progress((self.hashed.saturating_mul(100) / total.max(1)).min(100) as u32)?;
-        let mut buf = vec![0u8; 1024 * 1024];
         loop {
-            let n = self.inner.read(&mut buf)?;
+            let n = self.inner.read(&mut self.scratch)?;
             if n == 0 {
                 break;
             }
-            self.hasher.update(&buf[..n]);
+            self.hasher.update(&self.scratch[..n]);
             self.hashed += n as u64;
             on_progress((self.hashed.saturating_mul(100) / total.max(1)).min(100) as u32)?;
         }
         on_progress(100)?;
-        self.hasher.finalize()
+        Ok(format!("{:x}", self.hasher.finalize()))
     }
 }
 impl<R: std::io::Read> std::io::Read for HashingReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use md5::Digest;
         let n = self.inner.read(buf)?;
         let end = self.pos + n as u64;
         if self.pos <= self.hashed && self.hashed < end {
@@ -676,14 +648,15 @@ impl<R: std::io::Read> std::io::Read for HashingReader<R> {
 }
 impl<R: std::io::Read + std::io::Seek> std::io::Seek for HashingReader<R> {
     fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        use md5::Digest;
         let target = self.inner.seek(to)?;
         // zip skips each entry's name/extra field with a seek; hash that small gap
         // now, or `hashed` stalls at the first entry and finish() re-reads the whole file.
-        if target > self.hashed && target - self.hashed <= 64 * 1024 && self.pos >= self.hashed {
+        if target > self.hashed && target - self.hashed <= HASH_BUF_SIZE as u64 && self.pos >= self.hashed {
             self.inner.seek(SeekFrom::Start(self.hashed))?;
-            let mut gap = vec![0u8; (target - self.hashed) as usize];
-            self.inner.read_exact(&mut gap)?;
-            self.hasher.update(&gap);
+            let gap_len = (target - self.hashed) as usize;
+            self.inner.read_exact(&mut self.scratch[..gap_len])?;
+            self.hasher.update(&self.scratch[..gap_len]);
             self.hashed = target;
         }
         self.pos = target;

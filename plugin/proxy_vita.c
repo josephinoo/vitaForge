@@ -63,7 +63,8 @@ static void serve_mirror(slot_t *s, const preq_t *r, int len)
 		if (st < 0) { plat_log("mirror: job failed, dropping card", 0); return; }
 		uint64_t now = sceKernelGetProcessTimeWide();
 		if (target <= sent && sent < end && now - last >= 1000000ull) {
-			target = sent + MIRROR_TRICKLE;
+			/* same 32 B/s keep-alive rate as before, sent per 5 s wake-up */
+			target = sent + MIRROR_TRICKLE * 5;
 			if (target > end) target = end; /* the last byte only on completion */
 		}
 		if (target > end + 1) target = end + 1;
@@ -74,7 +75,7 @@ static void serve_mirror(slot_t *s, const preq_t *r, int len)
 			last = now;
 		}
 		if (sent > end) break;
-		sceKernelDelayThread(2000 * 1000); /* a bar step every 2 s is plenty; fewer wakeups */
+		sceKernelDelayThread(5000 * 1000); /* a bar step every 5 s: fewer wake-ups and state reads */
 	}
 	plat_log("mirror: card complete", 0);
 }

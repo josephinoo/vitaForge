@@ -25,6 +25,7 @@ int dl_get(const char *url, const char *part, dl_progress cb, void *user, int *s
 	plat_seek(in, have, 0);
 	for (int n; (n = plat_read(in, buf, sizeof(buf))) > 0;) {
 		if (plat_write(out, buf, (uint32_t)n) != n) { plat_close(in); plat_close(out); return DL_E_IO; }
+		if (dl_on_data) dl_on_data(buf, (uint32_t)n, (uint64_t)have);
 		have += n;
 		if (cb && cb((uint64_t)have, (uint64_t)total, user)) { plat_close(in); plat_close(out); return DL_E_CANCEL; }
 	}

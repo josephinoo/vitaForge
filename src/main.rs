@@ -2,6 +2,7 @@
 use vita_newlib_shims as _;
 mod app;
 mod audio;
+pub mod bg_engine;
 mod data;
 mod input;
 mod install;
