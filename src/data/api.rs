@@ -18,6 +18,16 @@ fn image_format_for(path: &str) -> &'static str {
     }
 }
 fn optimize_external_image(url: &str, max_side: u32, is_icon: bool) -> String {
+    resize_external(url, max_side, if is_icon { "png" } else { "jpg" }, "cover")
+}
+
+/// Backgrounds and screenshots: shrunk to fit (no crop). Full-size external art was stored
+/// and decoded at its original resolution every time.
+fn shrink_external_image(url: &str) -> String {
+    resize_external(url, crate::app::icons::MAX_SCREENSHOT_SIDE, "jpg", "inside")
+}
+
+fn resize_external(url: &str, max_side: u32, output: &str, fit: &str) -> String {
     let api_base = api_url().trim_end_matches('/');
     if url.starts_with(api_base) || url.contains("wsrv.nl") {
         return url.to_owned();
@@ -25,9 +35,8 @@ fn optimize_external_image(url: &str, max_side: u32, is_icon: bool) -> String {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return url.to_owned();
     }
-    let output = if is_icon { "png" } else { "jpg" };
     format!(
-        "http://wsrv.nl/?url={}&w={max_side}&h={max_side}&fit=cover&output={output}&q=82&maxage=1y",
+        "http://wsrv.nl/?url={}&w={max_side}&h={max_side}&fit={fit}&output={output}&q=82&maxage=1y",
         urlencoding_encode(url)
     )
 }
@@ -355,12 +364,12 @@ impl RawApp {
             kind: self.kind.clone(),
             icon_url,
             cover_url,
-            background_url: self.background_url.as_ref().map(|u| absolute(u)),
+            background_url: self.background_url.as_ref().map(|u| shrink_external_image(&absolute(u))),
             screenshot_urls: self
                 .screenshot_urls
                 .iter()
                 .take(MAX_SCREENSHOTS_KEPT)
-                .map(|u| absolute(u))
+                .map(|u| shrink_external_image(&absolute(u)))
                 .collect(),
             download_url: self.download_url.clone(),
             source: source.filter(|s| s.contains("github.com")),

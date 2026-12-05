@@ -204,7 +204,7 @@ async fn queue_livearea_install(
 ) -> Result<()> {
     let (done, wait) = oneshot::channel();
     {
-        let mut queue = PENDING_BGDL.lock().unwrap();
+        let mut queue = PENDING_BGDL.lock().unwrap_or_else(|e| e.into_inner());
         queue.push_back(PendingBgdl {
             title: title.to_owned(),
             url: url.to_owned(),
@@ -212,7 +212,7 @@ async fn queue_livearea_install(
             bgdl_type,
             done,
         });
-        let mut delay = PENDING_BGDL_DELAY.lock().unwrap();
+        let mut delay = PENDING_BGDL_DELAY.lock().unwrap_or_else(|e| e.into_inner());
         if *delay < 2 {
             *delay = 2;
         }
@@ -230,14 +230,14 @@ pub fn process_pending_bgdl() {
         });
     }
     {
-        let mut delay = PENDING_BGDL_DELAY.lock().unwrap();
+        let mut delay = PENDING_BGDL_DELAY.lock().unwrap_or_else(|e| e.into_inner());
         if *delay > 0 {
             *delay -= 1;
             return;
         }
     }
     loop {
-        let Some(pending) = PENDING_BGDL.lock().unwrap().pop_front() else {
+        let Some(pending) = PENDING_BGDL.lock().unwrap_or_else(|e| e.into_inner()).pop_front() else {
             return;
         };
         // The waiter was cancelled: don't queue what the user backed out of.
@@ -257,14 +257,22 @@ pub fn process_pending_bgdl() {
     }
 }
 pub fn log_file(msg: &str) {
-    let _ = std::fs::create_dir_all("ux0:data/vitaforge");
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("ux0:data/vitaforge/vitaforge.log")
-    {
+    // One handle for the app's life: it is called from the UI thread, and mkdir+open per line costs ms on ux0.
+    static LOG: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+    let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
+    if log.is_none() {
+        let _ = std::fs::create_dir_all("ux0:data/vitaforge");
+        *log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("ux0:data/vitaforge/vitaforge.log")
+            .ok();
+    }
+    if let Some(f) = log.as_mut() {
         use std::io::Write;
-        let _ = writeln!(f, "{} [LOG] {msg}", crate::app::sysinfo::log_stamp());
+        if writeln!(f, "{} [LOG] {msg}", crate::app::sysinfo::log_stamp()).is_err() {
+            *log = None; // reopen next time (card removed, file deleted over FTP)
+        }
     }
 }
 fn check_cancelled(cancel: &AtomicBool) -> Result<()> {
@@ -487,8 +495,10 @@ pub fn start(entry: AppEntry) -> (watch::Receiver<Progress>, Arc<AtomicBool>) {
     ));
     let (tx, rx) = watch::channel(Progress::Resolving);
     let tx_failure = tx.clone();
+    let tx_spawn = tx.clone();
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_worker = cancel.clone();
+    let dedup_key = format!("install:{}", entry.id);
     // Own thread at default (UI-level) priority like VitaDB-Downloader: on the
     // below-UI tokio workers the TLS decrypt starved behind the 60Hz repaint.
     let install = async move {
@@ -538,25 +548,30 @@ pub fn start(entry: AppEntry) -> (watch::Receiver<Progress>, Arc<AtomicBool>) {
         drop(_awake);
         let _ = tx.send(final_state);
     };
-    std::thread::Builder::new()
-        .name("install".into())
-        .stack_size(1024 * 1024)
-        .spawn(move || {
+    let cancel_token = crate::bg_engine::CancelToken::from_flag(cancel.clone());
+    let submitted = crate::bg_engine::global().submit(
+        crate::bg_engine::JobKind::Install,
+        crate::bg_engine::JobPriority::High,
+        Some(dedup_key),
+        cancel_token,
+        move |rt, _token| {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("failed to build the install runtime")
-                    .block_on(install)
+                rt.block_on(install)
             }));
             if result.is_err() && !tx_failure.borrow().is_finished() {
                 log_file("Install thread panicked; see ux0:data/vitaforge/panic.log");
                 let _ = tx_failure.send(Progress::Failed(
                     "installer stopped unexpectedly; see ux0:data/vitaforge/panic.log".to_owned(),
                 ));
+                return Err("install panicked".to_owned());
             }
-        })
-        .expect("failed to spawn the install thread");
+            Ok(())
+        },
+    );
+    if let Err(err) = submitted {
+        log_file(&format!("install submit failed: {err}"));
+        let _ = tx_spawn.send(Progress::Failed(format!("couldn't start the installer: {err}")));
+    }
     (rx, cancel)
 }
 async fn run(
@@ -722,21 +737,47 @@ async fn run_psp(
     );
     Ok(Progress::Done)
 }
-async fn stage_bgdl_icon(entry: &AppEntry) {
-    let Some(url) = entry.icon_url.as_deref().or(entry.cover_url.as_deref()) else {
-        return;
-    };
-    let request = crate::net::client()
-        .get(url)
-        .timeout(std::time::Duration::from_millis(1500))
-        .header("User-Agent", "VitaForge")
-        .send();
-    let Ok(response) = request.await else { return };
-    let Ok(bytes) = response.bytes().await else {
-        return;
-    };
+const BGDL_ICON: &str = "ux0:data/vitaforge/bgdl_icon.png";
+
+/// LiveArea notifications show a 128x128 PNG (like `ux0:bgdl/icon0.png`); a 256px or JPEG
+/// icon made the 50% notice fall back to another app's logo on device (2026-12-05).
+fn write_bgdl_icon(bytes: &[u8]) {
     let _ = std::fs::create_dir_all("ux0:data/vitaforge");
-    let _ = std::fs::write("ux0:data/vitaforge/bgdl_icon.png", &bytes);
+    let Ok(img) = image::load_from_memory(bytes) else { return };
+    let img = img.resize_exact(128, 128, image::imageops::FilterType::Triangle).to_rgb8();
+    let _ = img.save_with_format(BGDL_ICON, image::ImageFormat::Png);
+}
+
+/// Stages this app's art as the next background job's notification icon. The previous app's
+/// icon is removed first, so a failed fetch falls back to VitaForge's icon instead of showing
+/// another game's. Uses the icon cache when it has the art; decode/encode run off the async
+/// workers (there are only two).
+async fn stage_icon_url(url: Option<&str>) {
+    let _ = std::fs::remove_file(BGDL_ICON);
+    let Some(url) = url else { return };
+    let owned = url.to_owned();
+    let cached = tokio::task::spawn_blocking(move || crate::app::icons::cached_bytes(&owned)).await.ok().flatten();
+    let bytes = match cached {
+        Some(bytes) => bytes,
+        None => {
+            let request = crate::net::client()
+                .get(url)
+                .timeout(std::time::Duration::from_millis(1500))
+                .header("User-Agent", "VitaForge")
+                .send();
+            let Ok(response) = request.await else { return };
+            if !response.status().is_success() {
+                return;
+            }
+            let Ok(bytes) = response.bytes().await else { return };
+            bytes.to_vec()
+        }
+    };
+    let _ = tokio::task::spawn_blocking(move || write_bgdl_icon(&bytes)).await;
+}
+
+async fn stage_bgdl_icon(entry: &AppEntry) {
+    stage_icon_url(entry.icon_url.as_deref().or(entry.cover_url.as_deref())).await;
 }
 async fn run_plugin(
     entry: &AppEntry,
@@ -1121,9 +1162,12 @@ fn apply_self_update(stage: &Path, dest: &Path, backup: &Path) -> Result<()> {
     Ok(())
 }
 async fn probe_content_length(url: &str, known_size: u64) -> Option<u64> {
-    if known_size > 0 {
-        return Some(known_size);
-    }
+    // Ask the server first: the plugin's proxy promises this exact size to SceDownload and
+    // bg_claim rejects any other, so a stale catalog size meant a failed download every time.
+    let asked = probe_remote_length(url).await;
+    asked.or((known_size > 0).then_some(known_size))
+}
+async fn probe_remote_length(url: &str) -> Option<u64> {
     let resp = crate::net::client()
         .head(url)
         .timeout(std::time::Duration::from_secs(4))
@@ -1131,7 +1175,13 @@ async fn probe_content_length(url: &str, known_size: u64) -> Option<u64> {
         .send()
         .await
         .ok()?;
-    resp.content_length().filter(|&n| n > 0)
+    // HEAD has an empty body, so read the header itself rather than the body's size hint.
+    resp.status().is_success().then_some(())?;
+    resp.headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
 }
 
 /// Routes a Vita VPK (and optional Game Data ZIP) through Sony's native LiveArea
@@ -1224,34 +1274,71 @@ async fn try_queue_native_bg_vita(
     };
 
     let _ = std::fs::remove_file(&vpk_job.dest);
-    let (id, local) = bg_jobs::enqueue_native(dir, &vpk_job)?;
-    if let Err(err) = queue_livearea_install(&vpk_job.name, &local, None, bgdl::BGDL_TYPE_PHOTO).await {
-        bg_jobs::discard(dir, &id);
-        return Err(err).context("Failed to queue background VPK download");
-    }
+    // The plugin downloads it itself: Sony's bar caps a relay at ~166 KB/s (measured
+    // 2026-12-04) while the plugin pulls 7 MB/s. Progress lives in Downloads + notifications.
+    queue_with_card(dir, &vpk_job).await.context("Failed to queue background VPK download")?;
     if let Some(djob) = data_job {
+        // distinct id (ids are millisecond stamps) and FIFO after the VPK
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         let _ = std::fs::remove_file(&djob.dest);
-        let (did, dlocal) = bg_jobs::enqueue_native(dir, &djob)?;
-        if let Err(err) = queue_livearea_install(&djob.name, &dlocal, None, bgdl::BGDL_TYPE_PHOTO).await {
-            bg_jobs::discard(dir, &did);
-            return Err(err).context("Failed to queue background data download");
-        }
+        queue_with_card(dir, &djob).await.context("Failed to queue background data download")?;
     }
     log_file(&format!("Queued '{}' for native background download", entry.name));
     Ok(true)
 }
 
+/// The plugin downloads the job at full speed; a LiveArea card only mirrors its progress.
+/// The card's own size is a 1 MB stand-in, so the title carries the real size.
+/// No card (shell refused it) still leaves the download running.
+async fn queue_with_card(dir: &Path, job: &bg_jobs::Job) -> Result<String> {
+    // Native bar: LiveArea fetches the bytes itself (through the plugin's proxy) and shows the
+    // real size and progress; it needs the size up front. Otherwise the plugin downloads and
+    // the card only mirrors its progress.
+    if crate::data::settings::bg_native_bar() && job.size > 0 {
+        let (id, local) = bg_jobs::enqueue_native(dir, job)?;
+        if let Err(err) = queue_livearea_install(&job.name, &local, None, bgdl::BGDL_TYPE_PHOTO).await {
+            bg_jobs::discard(dir, &id);
+            return Err(err.context("LiveArea refused the download"));
+        }
+        return Ok(id);
+    }
+    let (id, local) = bg_jobs::enqueue_mirror(dir, job)?;
+    let title = if job.size > 0 {
+        format!("{} · {}", job.name, crate::data::cache_manager::format_bytes(job.size))
+    } else {
+        job.name.clone()
+    };
+    if let Err(err) = queue_livearea_install(&title, &local, None, bgdl::BGDL_TYPE_PHOTO).await {
+        log_file(&format!("LiveArea progress card not created for '{}': {err:#}", job.name));
+    }
+    Ok(id)
+}
+
 /// Re-queues a failed native-bar job with the same download, then drops the old one.
 pub async fn retry_native_job(id: String) -> Result<()> {
+    // ✕ pressed twice before the old job is forgotten (after an await) queued it twice
+    static RETRYING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    {
+        let mut busy = RETRYING.lock().unwrap_or_else(|e| e.into_inner());
+        if busy.contains(&id) {
+            return Ok(());
+        }
+        busy.push(id.clone());
+    }
+    let result = retry_native_job_once(&id).await;
+    RETRYING.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| *x != id);
+    result
+}
+
+async fn retry_native_job_once(id: &str) -> Result<()> {
+    let id = id.to_owned();
     let dir = Path::new(bg_jobs::QUEUE_DIR);
     let job = bg_jobs::read_job(dir, &id).context("the download is no longer in the queue")?;
     let _ = std::fs::remove_file(&job.dest);
-    let (new_id, local) = bg_jobs::enqueue_native(dir, &job)?;
-    if let Err(err) = queue_livearea_install(&job.name, &local, None, bgdl::BGDL_TYPE_PHOTO).await {
-        bg_jobs::discard(dir, &new_id);
-        return Err(err).context("Failed to re-queue the background download");
-    }
+    let new_id = queue_with_card(dir, &job).await.context("Failed to re-queue the background download")?;
+    // keep this game's icon, not whichever game was staged last
+    let _ = std::fs::copy(dir.join(format!("{id}.png")), dir.join(format!("{new_id}.png")));
+    let _ = std::fs::copy(dir.join(format!("{id}.png")), format!("ux0:bgdl/vitaforge_{new_id}.png"));
     bg_jobs::forget(dir, &id);
     log_file(&format!("Retried background download '{}'", job.name));
     Ok(())
@@ -1285,21 +1372,7 @@ pub async fn try_queue_native_bg_rom(
         ));
         return Ok(false);
     }
-    let icon_fut = async {
-        if let Some(iurl) = icon_url {
-            if let Ok(resp) = crate::net::client()
-                .get(iurl)
-                .timeout(std::time::Duration::from_millis(1500))
-                .header("User-Agent", "VitaForge")
-                .send()
-                .await
-                && let Ok(bytes) = resp.bytes().await
-            {
-                let _ = std::fs::create_dir_all("ux0:data/vitaforge");
-                let _ = std::fs::write("ux0:data/vitaforge/bgdl_icon.png", &bytes);
-            }
-        }
-    };
+    let icon_fut = stage_icon_url(icon_url);
     let (size_opt, ()) = tokio::join!(probe_content_length(url, size_hint), icon_fut);
     let Some(size) = size_opt else {
         return Ok(false);
@@ -1328,11 +1401,7 @@ pub async fn try_queue_native_bg_rom(
         title_id: String::new(),
     };
     let _ = std::fs::remove_file(&job.dest);
-    let (id, local) = bg_jobs::enqueue_native(dir, &job)?;
-    if let Err(err) = queue_livearea_install(&job.name, &local, None, bgdl::BGDL_TYPE_PHOTO).await {
-        bg_jobs::discard(dir, &id);
-        return Err(err).context("Failed to queue background ROM download");
-    }
+    queue_with_card(dir, &job).await.context("Failed to queue background ROM download")?;
     log_file(&format!("Queued ROM '{}' for native background download", title));
     Ok(true)
 }

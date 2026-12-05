@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 pub struct QueueSummary {
     pub active: usize,
     pub failed: usize,
+    /// Finished rows; App rescans installed apps when this grows (a background install landed).
+    pub finished: usize,
     pub progress: Option<f32>,
 }
 
@@ -49,6 +51,7 @@ pub fn cached_summary() -> QueueSummary {
     let rows = grouped(); // same corrections as the modal (a retrying download is not "failed")
     let mut active = 0usize;
     let mut failed = 0usize;
+    let mut finished = 0usize;
     let mut sum = 0.0_f32;
     let mut count = 0usize;
     for r in &rows {
@@ -60,10 +63,12 @@ pub fn cached_summary() -> QueueSummary {
             }
         } else if r.tone == Tone::Bad {
             failed += 1;
+        } else if r.tone == Tone::Good {
+            finished += 1;
         }
     }
     let progress = (count > 0).then(|| (sum / count as f32).clamp(0.0, 1.0));
-    let summary = QueueSummary { active, failed, progress };
+    let summary = QueueSummary { active, failed, finished, progress };
     *guard = (Instant::now(), summary.clone());
     summary
 }
@@ -169,7 +174,10 @@ pub fn snapshot() -> Vec<BgDownloadRow> {
         if let Some(idx) = matched_idx {
             used_native[idx] = true;
             let n = &native[idx];
-            if matches!(status, Status::Downloading | Status::Queued) {
+            // A progress-only card (1 MB stand-in) says nothing about the real job: the plugin
+            // downloads it either way, so neither its bytes nor its failure apply.
+            let mirror = n.total == bg_jobs::MIRROR_SIZE;
+            if !mirror && matches!(status, Status::Downloading | Status::Queued) {
                 (done_bytes, total_bytes) = (n.downloaded, n.total);
                 section = Section::Active;
                 if n.status_code & 0x8000_0000 != 0 {
@@ -208,7 +216,7 @@ pub fn snapshot() -> Vec<BgDownloadRow> {
             launch,
             folder,
             id: Some(id),
-            title: if job.name.is_empty() { "Background job".into() } else { job.name },
+            title: if job.name.is_empty() { "…".into() } else { job.name },
             phase,
             fraction,
             done_bytes,
@@ -261,6 +269,10 @@ pub fn snapshot() -> Vec<BgDownloadRow> {
 
 struct Cache {
     at: Option<Instant>,
+    /// A disk read is running on its own thread.
+    busy: bool,
+    /// refresh() came while a read was running: that read may predate the action.
+    dirty: bool,
     rows: Vec<BgDownloadRow>,
     /// key -> (when, bytes, smoothed speed, last time the bytes grew)
     seen: HashMap<String, (Instant, u64, f64, Option<Instant>)>,
@@ -268,16 +280,47 @@ struct Cache {
 
 fn cache() -> &'static Mutex<Cache> {
     static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(Cache { at: None, rows: Vec::new(), seen: HashMap::new() }))
+    CACHE.get_or_init(|| Mutex::new(Cache { at: None, busy: false, dirty: false, rows: Vec::new(), seen: HashMap::new() }))
 }
 
 /// Rows in display order (active, queued, recent). Cached 1s so the modal doesn't hit the
 /// disk every frame; `refresh` forces a re-read. Speeds come from the byte delta between reads.
+/// The running or queued background download of title `name`, if any (detail button, duplicate guard).
+pub fn in_flight(name: &str) -> Option<BgDownloadRow> {
+    grouped().into_iter().find(|r| {
+        r.title == name && matches!(r.section, Section::Active | Section::Queued) && matches!(r.tone, Tone::Busy | Tone::Paused)
+    })
+}
+
 pub fn grouped() -> Vec<BgDownloadRow> {
     let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
-    if c.at.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+    // snapshot() lists the queue and every LiveArea card on the card: a stall of several
+    // frames that made Home flicker under the open modal (2026-12-05). Read it off the UI thread.
+    // Nothing moving: the queue only changes through our own actions (which call refresh())
+    // or the plugin finishing, so re-read every 10 s instead of every second.
+    let idle = !c.rows.iter().any(|r| matches!(r.section, Section::Active | Section::Queued));
+    let every = Duration::from_secs(if idle { 10 } else { 1 });
+    if !c.busy && c.at.is_none_or(|t| t.elapsed() >= every) {
+        c.busy = true;
+        let spawned = std::thread::Builder::new().name("dl-rows".into()).spawn(|| {
+            let rows = snapshot();
+            let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
+            apply(&mut c, rows);
+            c.busy = false;
+            if std::mem::take(&mut c.dirty) {
+                c.at = None;
+            }
+        });
+        if spawned.is_err() {
+            c.busy = false;
+        }
+    }
+    c.rows.clone()
+}
+
+fn apply(c: &mut Cache, mut rows: Vec<BgDownloadRow>) {
+    {
         let now = Instant::now();
-        let mut rows = snapshot();
         let mut seen = HashMap::new();
         for row in &mut rows {
             let mut speed = 0.0;
@@ -305,12 +348,13 @@ pub fn grouped() -> Vec<BgDownloadRow> {
         c.rows = rows;
         c.at = Some(now);
     }
-    c.rows.clone()
 }
 
 /// Drops the cached rows so the next frame reads fresh state (on open and after an action).
 pub fn refresh() {
-    cache().lock().unwrap_or_else(|e| e.into_inner()).at = None;
+    let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
+    c.at = None;
+    c.dirty = c.busy;
 }
 
 /// What ✕ does on a row.
@@ -550,24 +594,6 @@ fn plugin_badge(ui: &mut egui::Ui, lang: Language) {
     ui.painter().galley(egui::pos2(rect.left() + 19.0, rect.center().y - galley.size().y / 2.0), galley, color);
 }
 
-/// Renders the Background Downloads Manager inside a Settings subpage.
-pub fn render(ui: &mut egui::Ui, lang: Language) {
-    ui.horizontal(|ui| {
-        plugin_badge(ui, lang);
-        ui.add_space(8.0);
-        if ui.button(lang.tr("dl-clear")).clicked() {
-            clear_finished();
-        }
-    });
-    ui.add_space(8.0);
-    let rows = grouped();
-    if rows.is_empty() {
-        empty_state(ui, lang);
-    } else {
-        render_list(ui, lang, &rows, None, &mut Vec::new());
-    }
-}
-
 /// Centered glass modal: active downloads, what's up next, and recent results.
 pub fn modal(ctx: &egui::Context, lang: Language, cursor: usize, commands: &mut Vec<crate::input::AppCommand>) {
     use crate::app::ui::detail::prompt_chip;
@@ -615,6 +641,10 @@ pub fn modal(ctx: &egui::Context, lang: Language, cursor: usize, commands: &mut 
                             if speed > 0 {
                                 sub += &format!(" · {}/s", format_bytes(speed));
                             }
+                            if let Some((used, total)) = crate::app::sysinfo::storage("ux0:") {
+                                sub += " · ";
+                                sub += &lang.tr_args("dl-free", &[("size", &format_bytes(total.saturating_sub(used)))]);
+                            }
                             ui.label(egui::RichText::new(sub).size(FONT_SMALL).color(pal().text_dim));
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| plugin_badge(ui, lang));
@@ -648,7 +678,9 @@ pub fn modal(ctx: &egui::Context, lang: Language, cursor: usize, commands: &mut 
                                 commands.push(AppCommand::DownloadsAct(false));
                             }
                             let square = if row.active { "dl-cancel" } else { "dl-remove" };
-                            if prompt_chip(ui, Glyph::Square, &lang.tr(square), false) {
+                            // another app's LiveArea card: nothing of ours to remove unless it failed
+                            let foreign = row.id.is_none() && row.tone != Tone::Bad;
+                            if !foreign && prompt_chip(ui, Glyph::Square, &lang.tr(square), false) {
                                 commands.push(AppCommand::DownloadsAct(true));
                             }
                         }
@@ -705,7 +737,7 @@ mod tests {
 
     #[test]
     fn tile_label_mixes_active_and_failed() {
-        let s = QueueSummary { active: 2, failed: 1, progress: Some(0.4) };
+        let s = QueueSummary { active: 2, failed: 1, finished: 0, progress: Some(0.4) };
         assert_eq!(s.label(Language::English), "2 active · 40% · 1 failed");
         assert_eq!(QueueSummary::default().label(Language::Spanish), "Descargas");
     }

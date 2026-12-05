@@ -40,14 +40,33 @@ int main(int argc, char **argv)
 	snprintf(body, sizeof(body), "url=x\ndest=%s\nsize=4\n", dest); /* not a native-bar job */
 	put(job, body);
 	put(payload, "data");
-	assert(!bg_claim(q, dir) && plat_exists(payload));
+	assert(!bg_claim(q, dir, NULL, 0) && plat_exists(payload));
 	snprintf(body, sizeof(body), "url=x\ndest=%s\nsize=9\nbgdl=1\n", dest); /* truncated download */
 	put(job, body);
-	assert(!bg_claim(q, dir) && plat_exists(payload));
+	assert(!bg_claim(q, dir, NULL, 0) && plat_exists(payload));
 	snprintf(body, sizeof(body), "url=x\ndest=%s\nsize=4\nbgdl=1\n", dest);
 	put(job, body);
-	assert(bg_claim(q, dir) && !plat_exists(payload) && plat_file_size(dest) == 4);
-	assert(!bg_claim(q, dir));
+	assert(bg_claim(q, dir, NULL, 0) && !plat_exists(payload) && plat_file_size(dest) == 4);
+	assert(!bg_claim(q, dir, NULL, 0));
+
+	/* mirror: the shell's tiny file is dropped, dest untouched, folder recorded */
+	char id[16] = { 0 }, folder[700];
+	plat_remove(dest);
+	snprintf(body, sizeof(body), "url=x\ndest=%s\nsize=999999\nbgdl=2\n", dest);
+	put(job, body);
+	put(payload, "tiny");
+	assert(bg_claim(q, dir, id, sizeof(id)) == BG_MIRROR && !strcmp(id, "a1"));
+	snprintf(folder, sizeof(folder), "%sa1.folder", q);
+	assert(!plat_exists(payload) && !plat_exists(dest) && plat_exists(folder));
+
+	uint64_t t = 1;
+	assert(bg_mirror_target("", &t) == 0);
+	assert(bg_mirror_target("status=downloading\ndownloaded=50\ntotal=100\n", &t) == 0
+	       && t == (MIRROR_SIZE - MIRROR_RESERVE) * 450 / 1000);
+	assert(bg_mirror_target("status=extracting\ndownloaded=100\ntotal=100\nextract_done=1\nextract_total=1\n", &t) == 0
+	       && t == MIRROR_SIZE - MIRROR_RESERVE);
+	assert(bg_mirror_target("status=completed\n", &t) == 1 && t == MIRROR_SIZE);
+	assert(bg_mirror_target("status=failed\n", &t) < 0);
 	puts("bgproxy: all passed");
 	return 0;
 }

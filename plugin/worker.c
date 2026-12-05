@@ -100,9 +100,13 @@ static int cancel_requested(void)
 	return C.ctl != 0;
 }
 
+static const char *job_icon(void);
 static int dl_cb(uint64_t have, uint64_t total, void *u)
 {
 	(void)u;
+	/* one mid-way notice for big downloads only; crossing (not >=) so a resume past half stays quiet */
+	if (total > 200ull * 1024 * 1024 && C.st.downloaded * 2 < total && have * 2 >= total)
+		notify_send(C.job.name, "Downloading: 50%", job_icon());
 	C.st.downloaded = have;
 	if (total) C.st.total = total;
 	save(0);
@@ -115,7 +119,9 @@ static int ex_cb(uint64_t done, uint64_t total, void *u)
 	C.st.extract_done = done;
 	C.st.extract_total = total;
 	save(0);
-	plat_sleep_ms(1); /* inflate is pure CPU inside SceShell: give the shell a slice */
+	/* inflate + card writes inside SceShell made the whole Vita sluggish (2026-12-05) with 1 ms:
+	 * ~4 ms per 64 KB leaves the shell and the game room; costs ~2.5 min per 2.4 GB */
+	plat_sleep_ms(4);
 	return cancel_requested();
 }
 
@@ -131,8 +137,33 @@ static const char *zerr(int rc)
 	}
 }
 
+/* Streaming md5: hashed while downloading so a finished file is never read back in full
+ * (minutes of disk + CPU on GB game data). Valid only if every byte from 0 went through it;
+ * a resume after a restart or pause falls back to verify_md5's full read. */
+void (*dl_on_data)(const void *data, uint32_t n, uint64_t offset);
+static md5_t live_md5;
+static uint64_t live_hashed;
+static int live_ok;
+
+static void live_md5_data(const void *data, uint32_t n, uint64_t offset)
+{
+	if (offset == 0) { md5_init(&live_md5); live_hashed = 0; live_ok = 1; } /* fresh file or a 200 restart */
+	if (!live_ok || offset != live_hashed) { live_ok = 0; return; }
+	md5_update(&live_md5, data, n);
+	live_hashed += n;
+}
+
 static int verify_md5(const char *path)
 {
+	if (live_ok && (int64_t)live_hashed == plat_file_size(path)) {
+		char hex[33];
+		md5_hex(&live_md5, hex);
+		live_ok = 0;
+		for (int i = 0; i < 32; i++)
+			if ((hex[i] | 0x20) != (C.job.md5[i] | 0x20)) return 1;
+		return 0;
+	}
+	live_ok = 0;
 	enum { MD5_BUF = 16384 };
 	unsigned char *buf = (unsigned char *)plat_alloc(MD5_BUF);
 	if (!buf) return -1;
@@ -157,12 +188,21 @@ static int verify_md5(const char *path)
 /* Returns when the job reached a terminal state, was paused, or was cancelled. */
 static const char *Q; /* queue dir of the running tick */
 
+/* <queue>/<id>.png, staged by the app per job so each card shows its own game */
+static const char *job_icon(void)
+{
+	static char p[600];
+	return cat(p, sizeof(p), "ux0:bgdl/vitaforge_", C.id, ".png") ? NULL : p;
+}
+
 static void run(void)
 {
 	char part[600], tid[16] = { 0 };
 	if (cat(part, sizeof(part), C.job.dest, ".part", "")) { set(JS_FAILED, "dest path too long"); return; }
 
 	/* the file may already be fully downloaded (crash between rename and state save) */
+	live_ok = 0;
+	dl_on_data = C.job.md5[0] ? live_md5_data : NULL;
 	int have_file = plat_file_size(C.job.dest) >= 0 && (C.job.size == 0 || (uint64_t)plat_file_size(C.job.dest) == C.job.size);
 	if (!have_file) {
 		int tries = 0, rc = DL_E_NET, http = 0;
@@ -183,9 +223,19 @@ static void run(void)
 			}
 		}
 		if (rc == DL_E_CANCEL) goto interrupted;
-		if (rc == DL_E_HTTP) { set(JS_FAILED, "server refused the download (HTTP error)"); return; }
-		if (rc == DL_E_IO) { set(JS_FAILED, "couldn't write the download (disk full?)"); return; }
-		if (rc != DL_OK) { set(JS_FAILED, "network error: gave up after 5 retries"); return; }
+		/* like 201/207 below, say so on the console too: these used to fail silently */
+		if (rc == DL_E_HTTP) {
+			char msg[64] = "Server refused the download (HTTP ";
+			char *e = msg + strlen(msg);
+			int code = http > 0 && http < 1000 ? http : 0;
+			e[0] = (char)('0' + code / 100); e[1] = (char)('0' + code / 10 % 10); e[2] = (char)('0' + code % 10);
+			e[3] = ')'; e[4] = 0;
+			set(JS_FAILED, msg);
+			notify_send(C.job.name, msg, job_icon());
+			return;
+		}
+		if (rc == DL_E_IO) { set(JS_FAILED, "couldn't write the download (disk full?)"); notify_send(C.job.name, "Download failed: disk full?", job_icon()); return; }
+		if (rc != DL_OK) { set(JS_FAILED, "network error: gave up after 5 retries"); notify_send(C.job.name, "Download failed: network error", job_icon()); return; }
 		if (plat_rename(part, C.job.dest)) { set(JS_FAILED, "couldn't finalise the download"); return; }
 	}
 	if (C.job.md5[0]) {
@@ -198,18 +248,18 @@ static void run(void)
 		set(JS_EXTRACTING, NULL);
 		int rc = zipx_extract(C.job.dest, C.job.extract_to, C.job.overwrite, ex_cb, NULL);
 		if (rc == ZIPX_E_CANCEL) goto interrupted;
-		if (rc) { set(JS_FAILED, zerr(rc)); notify_send(C.job.name, zerr(rc)); return; }
+		if (rc) { set(JS_FAILED, zerr(rc)); notify_send(C.job.name, zerr(rc), job_icon()); return; }
 		plat_remove(C.job.dest);
 	} else if (!strcmp(C.job.kind, "vpk")) {
 		set(JS_EXTRACTING, NULL);
 		int rc = vpk_install(C.job.dest, ex_cb, NULL, tid);
 		if (rc == ZIPX_E_CANCEL) goto interrupted;
-		if (rc) { set(JS_FAILED, "vpk install failed"); notify_send(C.job.name, "Install failed"); return; }
+		if (rc) { set(JS_FAILED, "vpk install failed"); notify_send(C.job.name, "Install failed", job_icon()); return; }
 		plat_remove(C.job.dest);
 	}
 	set(JS_COMPLETED, NULL);
 	notify_completed(Q, C.id, tid);
-	notify_send(C.job.name, !strcmp(C.job.kind, "vpk_only") ? "Ready to install" : "Installed");
+	notify_send(C.job.name, !strcmp(C.job.kind, "vpk_only") ? "Ready to install" : "Installed", job_icon());
 	return;
 
 interrupted:

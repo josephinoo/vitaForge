@@ -115,7 +115,7 @@ void notify_mark_claimed(void)
 	g_last_claim_us = sceKernelGetProcessTimeWide();
 }
 
-void notify_send(const char *title, const char *msg)
+void notify_send(const char *title, const char *msg, const char *job_icon)
 {
 	if (!g_init || !g_set_utf8 || !g_clean || !g_send) return;
 
@@ -127,9 +127,10 @@ void notify_send(const char *title, const char *msg)
 	else
 		sceClibSnprintf(text, sizeof(text), "VitaForge background download finished");
 
-	const char *icon = "ux0:data/vitaforge/bgdl_icon.png";
 	SceIoStat st;
-	if (sceIoGetstat(icon, &st) < 0) icon = "ux0:bgdl/icon0.png";
+	const char *icon = job_icon && sceIoGetstat(job_icon, &st) >= 0 ? job_icon : "ux0:data/vitaforge/bgdl_icon.png";
+	/* never ux0:bgdl/icon0.png: other stores (PSVitaHub) leave their logo there */
+	if (icon != job_icon && sceIoGetstat(icon, &st) < 0) icon = "ux0:app/VITAFORGE/sce_sys/icon0.png";
 
 	uint8_t data[0x100];
 	memset(data, 0, sizeof(data));

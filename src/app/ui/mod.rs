@@ -79,18 +79,35 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
             verified_tab,
             previous,
         } => {
+            let foreground = app.install.as_ref().is_some_and(|job| job.app_id == entry.id);
             let progress = app
                 .install
                 .as_ref()
                 .filter(|job| job.app_id == entry.id)
-                .map(shown_progress);
+                .map(|job| shown_progress(job).clone())
+                // a background job for this title shows on the same button, so it no longer reads "Install"
+                .or_else(|| {
+                    downloads::in_flight(&entry.name).map(|row| {
+                        // paused in the queue: say so ("queued"), not a frozen "downloading"
+                        if row.paused {
+                            crate::install::Progress::Queued
+                        } else {
+                            crate::install::Progress::Downloading {
+                                received: row.done_bytes,
+                                total: (row.total_bytes > 0).then_some(row.total_bytes),
+                                elapsed_secs: 0,
+                            }
+                        }
+                    })
+                });
             let mut commands = detail_screen(
                 ctx,
                 &app.icons,
                 &app.installed,
                 app.lang,
                 entry,
-                progress,
+                progress.as_ref(),
+                foreground,
                 app.navigation_locked(),
                 app.cancel_armed(),
                 *scroll_delta,
@@ -103,7 +120,7 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
                 *data_language,
                 *data_step,
                 *uninstall_prompt,
-                *prompt_confirm_focused,
+                clash_prompt.is_some() || app.downloads_modal,
                 app.report_notice.as_deref(),
                 &previous.apps,
                 app.install
@@ -146,6 +163,7 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
                         reboot_armed: app.reboot_armed,
                         armed: app.tai_armed,
                         notice: app.tai_notice.as_deref(),
+                        notice_error: app.tai_notice_error,
                     },
                     auth_form: &app.auth_form,
                     auth_busy: app.auth_busy,
@@ -163,10 +181,13 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
     if app.downloads_modal {
         downloads::modal(ctx, app.lang, app.downloads_cursor, &mut commands);
     }
+    if let Some(cursor) = app.bg_transfer_modal {
+        bg_transfer_modal(ctx, app.lang, cursor, &mut commands);
+    }
     if app.bg_plugin_prompt.is_some() {
         let is_update = crate::install::bg_plugin::status()
             == crate::install::bg_plugin::PluginStatus::UpdateAvailable;
-        bg_plugin_modal(ctx, is_update, &mut commands);
+        bg_plugin_modal(ctx, app.lang, is_update, &mut commands);
     }
     app.icons.maintain(ctx);
     if app.icons.rate_limited_for().is_some() {
@@ -198,7 +219,120 @@ fn shown_progress(job: &crate::app::InstallJob) -> &crate::install::Progress {
     }
 }
 
-fn bg_plugin_modal(ctx: &egui::Context, is_update: bool, commands: &mut Vec<AppCommand>) {
+fn bg_transfer_modal(ctx: &egui::Context, lang: Language, cursor: usize, commands: &mut Vec<AppCommand>) {
+    use crate::input::InputCommand;
+    let active = usize::from(crate::data::settings::bg_native_bar());
+    let pal = theme::pal();
+    egui::Area::new(egui::Id::new("bg_transfer_modal_scrim"))
+        .fixed_pos(egui::Pos2::ZERO)
+        .order(egui::Order::Middle)
+        .show(ctx, |ui| {
+            let screen = ui.ctx().screen_rect();
+            let (bg, response) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            ui.painter().rect_filled(bg, 0.0, egui::Color32::from_black_alpha(175));
+            if response.clicked() {
+                commands.push(AppCommand::Input(InputCommand::Back));
+            }
+        });
+    egui::Area::new(egui::Id::new("bg_transfer_modal"))
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            egui::Frame::window(&ctx.style())
+                .fill(theme::glass_modal(pal.bg_card))
+                .stroke(egui::Stroke::new(1.5_f32, pal.accent))
+                .corner_radius(theme::RADIUS_LG)
+                .inner_margin(egui::vec2(26.0, 20.0))
+                .show(ui, |ui| {
+                    ui.set_width(540.0);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new(lang.tr("set-bg-transfer"))
+                                .size(theme::FONT_LARGE)
+                                .strong()
+                                .color(pal.text),
+                        );
+                        ui.add_space(12.0);
+                        let options = [
+                            ("bg-transfer-fast", "bg-transfer-fast-detail"),
+                            ("bg-transfer-native", "bg-transfer-native-detail"),
+                        ];
+                        for (idx, (title_key, detail_key)) in options.iter().enumerate() {
+                            let focused = idx == cursor;
+                            let selected = idx == active;
+                            let fill = if focused { pal.bg_card_hover } else { pal.bg_header };
+                            let stroke = if focused {
+                                egui::Stroke::new(1.5_f32, pal.accent)
+                            } else {
+                                egui::Stroke::new(1.0_f32, pal.separator)
+                            };
+                            let resp = egui::Frame::NONE
+                                .fill(fill)
+                                .stroke(stroke)
+                                .corner_radius(theme::RADIUS_MD)
+                                .inner_margin(egui::vec2(14.0, 10.0))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                                        let center = dot_rect.center();
+                                        ui.painter().circle_stroke(
+                                            center,
+                                            6.0,
+                                            egui::Stroke::new(1.5_f32, if selected || focused { pal.accent } else { pal.text_faint }),
+                                        );
+                                        if selected {
+                                            ui.painter().circle_filled(center, 3.5, pal.accent);
+                                        }
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            egui::RichText::new(lang.tr(title_key))
+                                                .size(theme::FONT_BODY)
+                                                .strong()
+                                                .color(if focused { pal.text } else { pal.text_dim }),
+                                        );
+                                    });
+                                    ui.add_space(4.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(lang.tr(detail_key))
+                                                .size(theme::FONT_SMALL)
+                                                .color(pal.text_dim),
+                                        )
+                                        .wrap(),
+                                    );
+                                })
+                                .response
+                                .interact(egui::Sense::click());
+                            if resp.clicked() {
+                                commands.push(AppCommand::Input(if focused { InputCommand::Confirm } else { InputCommand::MoveDown }));
+                            }
+                            ui.add_space(8.0);
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(lang.tr("bg-transfer-applies-new"))
+                                    .size(theme::FONT_SMALL)
+                                    .color(pal.text_faint),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(14.0);
+                        crate::app::ui::widgets::centered_row(ui, |ui| {
+                            if self::detail::prompt_chip(ui, self::widgets::Glyph::Cross, &lang.tr("btn-choose"), true) {
+                                commands.push(AppCommand::Input(InputCommand::Confirm));
+                            }
+                            ui.add_space(12.0);
+                            if self::detail::prompt_chip(ui, self::widgets::Glyph::Circle, lang.cancel_btn(), false) {
+                                commands.push(AppCommand::Input(InputCommand::Back));
+                            }
+                        });
+                    });
+                });
+        });
+}
+
+fn bg_plugin_modal(ctx: &egui::Context, lang: Language, is_update: bool, commands: &mut Vec<AppCommand>) {
     use crate::input::InputCommand;
     egui::Area::new(egui::Id::new("bg_plugin_modal_scrim"))
         .fixed_pos(egui::Pos2::ZERO)
@@ -224,11 +358,7 @@ fn bg_plugin_modal(ctx: &egui::Context, is_update: bool, commands: &mut Vec<AppC
                 .show(ui, |ui| {
                     ui.set_width(400.0);
                     ui.vertical_centered(|ui| {
-                        let title = if is_update {
-                            "Update Background Plugin"
-                        } else {
-                            "Install Background Plugin"
-                        };
+                        let title = lang.tr(if is_update { "bgp-title-update" } else { "bgp-title-install" });
                         ui.label(
                             egui::RichText::new(title)
                                 .size(theme::FONT_LARGE)
@@ -237,47 +367,19 @@ fn bg_plugin_modal(ctx: &egui::Context, is_update: bool, commands: &mut Vec<AppC
                         );
                         ui.add_space(10.0);
                         ui.label(
-                            egui::RichText::new(
-                                "Installs vitaforge_bg.suprx into ur0:tai/ with an automatic backup of config.txt so downloads continue after closing VitaForge. A console reboot is required.",
-                            )
+                            egui::RichText::new(lang.tr("bgp-body"))
                             .size(theme::FONT_BODY)
                             .color(theme::pal().text_dim),
                         );
                         ui.add_space(18.0);
-                        ui.horizontal(|ui| {
-                            let confirm = if is_update {
-                                "✕ Update & Reboot"
-                            } else {
-                                "✕ Install & Reboot"
-                            };
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new(confirm)
-                                            .size(theme::FONT_BODY)
-                                            .strong()
-                                            .color(theme::pal().text),
-                                    )
-                                    .fill(theme::pal().accent)
-                                    .corner_radius(theme::RADIUS_SM),
-                                )
-                                .clicked()
-                            {
+                        crate::app::ui::widgets::centered_row(ui, |ui| {
+                            // drawn button icons: the UI font has no ✕ ○ glyphs (showed as a box and an "O")
+                            let confirm = lang.tr(if is_update { "bgp-confirm-update" } else { "bgp-confirm-install" });
+                            if self::detail::prompt_chip(ui, self::widgets::Glyph::Cross, &confirm, true) {
                                 commands.push(AppCommand::Input(InputCommand::Confirm));
                             }
                             ui.add_space(12.0);
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new("○ Cancel")
-                                            .size(theme::FONT_BODY)
-                                            .color(theme::pal().text_dim),
-                                    )
-                                    .fill(theme::pal().bg_card_hover)
-                                    .corner_radius(theme::RADIUS_SM),
-                                )
-                                .clicked()
-                            {
+                            if self::detail::prompt_chip(ui, self::widgets::Glyph::Circle, lang.cancel_btn(), false) {
                                 commands.push(AppCommand::Input(InputCommand::Back));
                             }
                         });
@@ -337,7 +439,7 @@ fn self_update_modal(
                         );
                         ui.add_space(20.0);
                         ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
-                            ui.horizontal(|ui| {
+                            crate::app::ui::widgets::centered_row(ui, |ui| {
                                 if crate::app::ui::detail::prompt_chip(ui, Glyph::Cross, lang.update(), true) {
                                     commands.push(AppCommand::SelfUpdate);
                                 }
@@ -679,6 +781,12 @@ fn catalog_screen(
                                 .color(pal().text_dim),
                         );
                         ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+                    } else if apps.is_empty() && !crate::net::is_online() {
+                        // No catalog and no network: say so, instead of "try changing filters".
+                        ui.add_space(18.0);
+                        ui.label(egui::RichText::new(lang.tr("catalog-offline")).size(FONT_LARGE).color(pal().text_dim));
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new(lang.tr("catalog-offline-sub")).size(FONT_BODY).color(pal().text_faint));
                     } else if filtered_indices.is_empty() {
                         ui.add_space(18.0);
                         let empty = match tab {

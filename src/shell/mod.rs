@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 use surface::{FramePaintStats, HEIGHT, VitaSurface, WIDTH};
 const UI_SCALE: f32 = 1.3;
 const ACTIVE_FRAME_TIME: Duration = Duration::from_millis(16);
+const IDLE_CLOCK_AFTER: Duration = Duration::from_secs(30);
 const STICK_REPEAT_DELAY: Duration = Duration::from_millis(200);
 const STICK_REPEAT_INTERVAL: Duration = Duration::from_millis(70);
 /// Per-phase frame cost, logged every 120 frames to ux0:data/vitaforge/vitaforge.log.
@@ -46,21 +47,42 @@ struct FrameProf {
     tess: Duration,
     paint: Duration,
     total: Duration,
+    worst: Duration,
     frames: u32,
+    window: Option<Instant>,
 }
 impl FrameProf {
-    fn report(&mut self, frame: Duration) {
+    /// Returns the overlay line once per 120-frame window.
+    fn report(&mut self, frame: Duration) -> Option<String> {
+        let window = *self.window.get_or_insert_with(Instant::now);
         self.total += frame;
+        self.worst = self.worst.max(frame);
         self.frames += 1;
         if self.frames < 120 {
-            return;
+            return None;
         }
         let ms = |d: Duration| d.as_secs_f32() * 1000.0 / self.frames as f32;
+        // Wall-clock fps includes the vsync wait that `total` (CPU work) leaves out.
+        let fps = self.frames as f32 / window.elapsed().as_secs_f32().max(0.001);
+        let mem = crate::app::sysinfo::memory_summary();
+        // A ux0 write every 2 s was itself a periodic hitch (and ~43k lines a day): log once a
+        // minute, or at once when this window had a real stall.
+        static WINDOWS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = WINDOWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n % 30 == 0 || self.worst >= Duration::from_millis(100) {
         crate::install::log_file(&format!(
-            "perf/frame avg ms: total {:.1} pre {:.1} tick {:.1} run {:.1} tess {:.1} clear {:.1} paint {:.1}",
+            "perf/frame fps {fps:.0} worst {:.1}ms · avg ms: total {:.1} pre {:.1} tick {:.1} run {:.1} tess {:.1} clear {:.1} paint {:.1} · {mem}",
+            self.worst.as_secs_f32() * 1000.0,
             ms(self.total), ms(self.pre), ms(self.tick), ms(self.run), ms(self.tess), ms(self.clear), ms(self.paint)
         ));
-        *self = Self::default();
+        }
+        let line = format!(
+            "{fps:.0} fps · worst {:.0} ms · cpu {:.1} ms\n{mem}",
+            self.worst.as_secs_f32() * 1000.0,
+            ms(self.total)
+        );
+        *self = Self { window: Some(Instant::now()), ..Self::default() };
+        Some(line)
     }
 }
 struct ImeSession {
@@ -93,6 +115,10 @@ pub fn run(mut app: App) -> Result<()> {
     let mut stalled_frames = 0u32;
     let mut in_background = false;
     let mut prof = FrameProf::default();
+    let mut perf_overlay = false;
+    let mut first_frame_logged = false;
+    let mut clocks_low = false;
+    let mut perf_line = String::from("measuring…");
     loop {
         let frame_start = Instant::now();
         let mut egui_events = Vec::new();
@@ -141,6 +167,15 @@ pub fn run(mut app: App) -> Result<()> {
             pointer.map_event(&event, screen_points, UI_SCALE, &mut egui_events);
             if egui_events.len() > prev_pointer_events {
                 app.last_input_at = Instant::now();
+            }
+            // L + R + SELECT toggles the perf overlay (FPS, frame time, memory) without a settings row.
+            if let sdl2::event::Event::ControllerButtonDown { button: sdl2::controller::Button::Back, .. } = event {
+                if controller.as_ref().is_some_and(|c| {
+                    c.button(sdl2::controller::Button::LeftShoulder) && c.button(sdl2::controller::Button::RightShoulder)
+                }) {
+                    perf_overlay = !perf_overlay;
+                    continue;
+                }
             }
             if let Some(command) = map_controller_button_event(&event) {
                 app.last_input_at = Instant::now();
@@ -244,6 +279,16 @@ pub fn run(mut app: App) -> Result<()> {
         for command in direct_commands {
             app.handle_command(command)?;
         }
+        // Idle with nothing installing: drop the ARM clock to save battery; any input restores 444 the same frame.
+        let idle = !app.install_busy() && app.last_input_at.elapsed() >= IDLE_CLOCK_AFTER;
+        if idle != clocks_low {
+            clocks_low = idle;
+            #[cfg(target_os = "vita")]
+            unsafe {
+                vitasdk_sys::scePowerSetArmClockFrequency(if idle { 333 } else { 444 });
+            }
+            crate::install::log_file(if idle { "power: idle, arm 333" } else { "power: active, arm 444" });
+        }
         let pending_gpu = surface.pending_texture_uploads();
         app.icons.set_gpu_backlog(pending_gpu);
         prof.pre += frame_start.elapsed();
@@ -296,6 +341,14 @@ pub fn run(mut app: App) -> Result<()> {
         let t_run = Instant::now();
         let full_output = egui_ctx.run(raw_input, |ctx| {
             ui_commands = build_ui(ctx, &app);
+            if perf_overlay {
+                let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Debug, egui::Id::new("perf")));
+                let pos = egui::pos2(screen_points.0 - 6.0, 6.0);
+                let galley = painter.layout_no_wrap(perf_line.clone(), egui::FontId::monospace(11.0), egui::Color32::WHITE);
+                let rect = egui::Align2::RIGHT_TOP.anchor_size(pos, galley.size()).expand(4.0);
+                painter.rect_filled(rect, 4.0, egui::Color32::from_black_alpha(190));
+                painter.galley(rect.min + egui::vec2(4.0, 4.0), galley, egui::Color32::WHITE);
+            }
         });
         prof.run += t_run.elapsed();
         app.clear_one_shot_ui_state();
@@ -317,7 +370,13 @@ pub fn run(mut app: App) -> Result<()> {
             &full_output.textures_delta,
         )?;
         prof.paint += t_paint.elapsed();
-        prof.report(frame_start.elapsed());
+        if !first_frame_logged {
+            first_frame_logged = true;
+            crate::install::log_file(&format!("boot: first frame after {} ms in shell", start_time.elapsed().as_millis()));
+        }
+        if let Some(line) = prof.report(frame_start.elapsed()) {
+            perf_line = line;
+        }
         app.icons.set_gpu_backlog(surface.pending_texture_uploads());
         let mut dropped = surface.take_dropped_textures();
         if paint_stats.draw_calls == 0 && paint_stats.missing_textures == 0 {

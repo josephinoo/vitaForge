@@ -12,7 +12,7 @@ pub const QUEUE_DIR: &str = "ux0:data/vitaforge/bg";
 /// Loopback port the plugin serves native-bar downloads on (`proxy_vita.h`).
 pub const PROXY_PORT: u16 = 19851;
 /// The plugin is considered running if its heartbeat is newer than this.
-const ALIVE_SECS: u64 = 30;
+const ALIVE_SECS: u64 = 330; // idle plugin heartbeats every 5 min (plugin.c); the proxy ping is checked first
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -115,34 +115,68 @@ fn write_atomic(target: &Path, body: &str) -> Result<()> {
 }
 
 /// Queues a job; returns its id. The plugin picks it up within ~2 s.
-#[allow(dead_code)]
-pub fn enqueue(dir: &Path, job: &Job) -> Result<String> {
-    enqueue_with(dir, job, false)
+/// SceShell draws notification icons from ux0:bgdl/ (PSVitaHub's path); one under
+/// ux0:data showed another app's logo on device (2026-12-05). Mirrors plugin worker.c job_icon().
+fn notice_icon(id: &str) -> String {
+    format!("ux0:bgdl/vitaforge_{id}.png")
 }
+
+fn stage_icon(dir: &Path, id: &str) {
+    let _ = std::fs::copy("ux0:data/vitaforge/bgdl_icon.png", path(dir, id, "png"));
+    let _ = std::fs::copy("ux0:data/vitaforge/bgdl_icon.png", notice_icon(id));
+}
+
 
 /// Queues a job whose bytes the native download bar fetches; returns the id and the
 /// loopback URL to hand to SceDownload. The size is required: the proxy announces it.
 pub fn enqueue_native(dir: &Path, job: &Job) -> Result<(String, String)> {
     anyhow::ensure!(job.size > 0, "a native-bar download needs its size");
-    let id = enqueue_with(dir, job, true)?;
+    let id = enqueue_with(dir, job, 1)?;
+    // Per-job notification icon: the shared staged icon is overwritten by the next enqueue.
+    stage_icon(dir, &id);
     let url = format!("http://127.0.0.1:{PROXY_PORT}/dl/{id}.jpg");
     Ok((id, url))
 }
 
+/// Size of the stand-in file a progress-only LiveArea card downloads (plugin bgproxy.h MIRROR_SIZE).
+pub const MIRROR_SIZE: u64 = 1024 * 1024;
+
+/// Queues a job the plugin downloads itself, plus a LiveArea card fed only its progress
+/// (`bgdl=2`, plugin `serve_mirror`): returns the id and the loopback URL for SceDownload.
+pub fn enqueue_mirror(dir: &Path, job: &Job) -> Result<(String, String)> {
+    let id = enqueue_with(dir, job, 2)?;
+    stage_icon(dir, &id);
+    Ok((id.clone(), format!("http://127.0.0.1:{PROXY_PORT}/dl/{id}.jpg")))
+}
+
 /// Removes every file of job `id` (job, plugin state, native-bar folder record).
 pub fn forget(dir: &Path, id: &str) {
-    for ext in ["job", "state", "folder", "ctl"] {
+    for ext in ["job", "state", "folder", "ctl", "png"] {
         let _ = std::fs::remove_file(path(dir, id, ext));
     }
+    let _ = std::fs::remove_file(notice_icon(id));
 }
 
 /// Forgets a job that SceDownload refused.
 pub fn discard(dir: &Path, id: &str) {
     let _ = std::fs::remove_file(path(dir, id, "job"));
+    let _ = std::fs::remove_file(path(dir, id, "png"));
+    let _ = std::fs::remove_file(notice_icon(id));
 }
 
 /// Clock-independent loopback handshake to verify `vitaforge_bg.suprx` is listening.
 pub fn proxy_ping() -> bool {
+    proxy_get("/ping")
+}
+
+/// Wakes the plugin's idle worker so a new job or command is seen at once; the plugin
+/// sleeps until kicked (5 min safety timeout) instead of polling the queue.
+pub fn kick() {
+    #[cfg(target_os = "vita")]
+    let _ = proxy_get("/kick");
+}
+
+fn proxy_get(what: &str) -> bool {
     use std::io::{Read, Write};
     use std::net::{Ipv4Addr, SocketAddr, TcpStream};
     use std::time::Duration;
@@ -153,7 +187,7 @@ pub fn proxy_ping() -> bool {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
     if stream
-        .write_all(b"GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .write_all(format!("GET {what} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").as_bytes())
         .is_err()
     {
         return false;
@@ -178,7 +212,7 @@ pub fn native_ready(dir: &Path, now_unix: u64) -> bool {
     }
 }
 
-fn enqueue_with(dir: &Path, job: &Job, native: bool) -> Result<String> {
+fn enqueue_with(dir: &Path, job: &Job, bgdl: u8) -> Result<String> {
     std::fs::create_dir_all(dir).with_context(|| format!("couldn't create {}", dir.display()))?;
     let id = format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis());
     let body = format!(
@@ -196,10 +230,11 @@ fn enqueue_with(dir: &Path, job: &Job, native: bool) -> Result<String> {
         job.size,
         u8::from(job.overwrite),
         id,
-        u8::from(native),
+        bgdl,
         one_line(&job.title_id)?,
     );
     write_atomic(&path(dir, &id, "job"), &body)?;
+    kick();
     Ok(id)
 }
 
@@ -255,7 +290,9 @@ pub fn control(dir: &Path, id: &str, action: Control) -> Result<()> {
         Control::Cancel => "cancel",
     };
     // plain write: replacing an existing .ctl via rename isn't reliable on ux0, and it is 5 bytes
-    std::fs::write(path(dir, id, "ctl"), word).context("couldn't send the command to the background worker")
+    std::fs::write(path(dir, id, "ctl"), word).context("couldn't send the command to the background worker")?;
+    kick();
+    Ok(())
 }
 
 /// True if the plugin refreshed its heartbeat recently.
@@ -419,7 +456,7 @@ mod tests {
     #[test]
     fn job_round_trips_through_its_file() {
         let dir = scratch("job");
-        let id = enqueue(&dir, &job()).unwrap();
+        let (id, _) = enqueue_mirror(&dir, &job()).unwrap();
         assert_eq!(read_job(&dir, &id), Some(job()));
         assert_eq!(list(&dir), vec![id]);
         let _ = std::fs::remove_dir_all(&dir);
@@ -430,7 +467,7 @@ mod tests {
         let dir = scratch("nl");
         let mut bad = job();
         bad.name = "evil\nurl=http://x".into();
-        assert!(enqueue(&dir, &bad).is_err());
+        assert!(enqueue_mirror(&dir, &bad).is_err());
         assert!(list(&dir).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -476,7 +513,7 @@ mod tests {
         assert!(!plugin_alive(&dir, 1000), "no heartbeat file");
         std::fs::write(dir.join("heartbeat"), "990").unwrap();
         assert!(plugin_alive(&dir, 1000));
-        assert!(!plugin_alive(&dir, 1100), "stale for 110 s");
+        assert!(!plugin_alive(&dir, 990 + ALIVE_SECS + 1), "stale past ALIVE_SECS");
         std::fs::write(dir.join("heartbeat"), "garbage").unwrap();
         assert!(!plugin_alive(&dir, 1000));
         let _ = std::fs::remove_dir_all(&dir);
