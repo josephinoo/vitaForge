@@ -87,8 +87,9 @@ int job_read(const char *path, job_t *j)
 	kv_get(buf, "extract_to", j->extract_to, sizeof(j->extract_to));
 	kv_get(buf, "name", j->name, sizeof(j->name));
 	kv_get(buf, "md5", j->md5, sizeof(j->md5));
+	kv_get(buf, "title_id", j->title_id, sizeof(j->title_id));
 	if (!kv_get(buf, "kind", j->kind, sizeof(j->kind))) strcpy(j->kind, "data");
-	if (strcmp(j->kind, "data") && strcmp(j->kind, "vpk")) return -2;
+	if (strcmp(j->kind, "data") && strcmp(j->kind, "vpk") && strcmp(j->kind, "vpk_only")) return -2;
 	if (kv_get(buf, "size", t, sizeof(t))) j->size = to_u64(t);
 	if (kv_get(buf, "overwrite", t, sizeof(t))) j->overwrite = t[0] == '1';
 	if (kv_get(buf, "bgdl", t, sizeof(t))) j->bgdl = t[0] == '1';

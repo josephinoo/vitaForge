@@ -1266,11 +1266,7 @@ async fn try_queue_native_bg_vita(
         extract_to: String::new(),
         name: entry.name.clone(),
         md5: String::new(),
-        kind: if bg_mode == crate::data::settings::BackgroundDownloadMode::DownloadOnly {
-            bg_jobs::Kind::VpkOnly
-        } else {
-            bg_jobs::Kind::Vpk
-        },
+        kind: bg_jobs::Kind::Vpk,
         size: vpk_size,
         overwrite: true,
         title_id: entry.titleid.trim().to_owned(),
@@ -1290,13 +1286,10 @@ async fn try_queue_native_bg_vita(
     Ok(true)
 }
 
-/// The plugin downloads the job at full speed; a LiveArea card only mirrors its progress.
-/// The card's own size is a 1 MB stand-in, so the title carries the real size.
-/// No card (shell refused it) still leaves the download running.
+/// Queues a background job: the plugin downloads it (fast path), or LiveArea's bar does (native).
 async fn queue_with_card(dir: &Path, job: &bg_jobs::Job) -> Result<String> {
     // Native bar: LiveArea fetches the bytes itself (through the plugin's proxy) and shows the
-    // real size and progress; it needs the size up front. Otherwise the plugin downloads and
-    // the card only mirrors its progress.
+    // real size and progress; it needs the size up front.
     if crate::data::settings::bg_native_bar() && job.size > 0 {
         let (id, local) = bg_jobs::enqueue_native(dir, job)?;
         if let Err(err) = queue_livearea_install(&job.name, &local, None, bgdl::BGDL_TYPE_PHOTO).await {
@@ -1305,16 +1298,8 @@ async fn queue_with_card(dir: &Path, job: &bg_jobs::Job) -> Result<String> {
         }
         return Ok(id);
     }
-    let (id, local) = bg_jobs::enqueue_mirror(dir, job)?;
-    let title = if job.size > 0 {
-        format!("{} · {}", job.name, crate::data::cache_manager::format_bytes(job.size))
-    } else {
-        job.name.clone()
-    };
-    if let Err(err) = queue_livearea_install(&title, &local, None, bgdl::BGDL_TYPE_PHOTO).await {
-        log_file(&format!("LiveArea progress card not created for '{}': {err:#}", job.name));
-    }
-    Ok(id)
+    // The plugin downloads and shows its own progress notification with the real size.
+    bg_jobs::enqueue(dir, job)
 }
 
 /// Re-queues a failed native-bar job with the same download, then drops the old one.

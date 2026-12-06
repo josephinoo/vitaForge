@@ -12,12 +12,13 @@ enum job_status { JS_QUEUED, JS_DOWNLOADING, JS_PAUSED, JS_VERIFYING, JS_EXTRACT
 
 typedef struct {
 	char url[1024], dest[512], extract_to[512], name[128], md5[33];
-	char kind[8];            /* "data": zip saved at dest, extracted into extract_to, then deleted;
-                                "vpk": file kept at dest */
+	char kind[12];           /* "data": zip saved at dest, extracted into extract_to, then deleted;
+                                "vpk": installed; "vpk_only": file kept at dest (ROMs) */
 	uint64_t size;           /* 0 = unknown */
 	int overwrite;
 	int bgdl;                /* downloaded by the native bar; the hook delivers `dest` */
 	uint64_t created;
+	char title_id[16];        /* the game's, for the notification icon; may be empty */
 } job_t;
 
 typedef struct {

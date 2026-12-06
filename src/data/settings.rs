@@ -57,15 +57,15 @@ impl PspStorage {
 pub enum BackgroundDownloadMode {
     #[default]
     Off,
-    DownloadOnly,
+    /// "download_only" was removed: old settings files load as install.
+    #[serde(alias = "download_only")]
     DownloadAndInstall,
 }
 
 impl BackgroundDownloadMode {
     pub const fn cycle(self) -> Self {
         match self {
-            Self::DownloadAndInstall => Self::DownloadOnly,
-            Self::DownloadOnly => Self::Off,
+            Self::DownloadAndInstall => Self::Off,
             Self::Off => Self::DownloadAndInstall,
         }
     }
@@ -73,7 +73,6 @@ impl BackgroundDownloadMode {
     pub const fn label(self) -> &'static str {
         match self {
             Self::DownloadAndInstall => "Download & Install",
-            Self::DownloadOnly => "Download Only",
             Self::Off => "Off (In-App)",
         }
     }
@@ -188,8 +187,7 @@ pub fn bg_download_mode() -> BackgroundDownloadMode {
     }
     match BG_MODE.load(Relaxed) {
         0 => BackgroundDownloadMode::Off,
-        1 => BackgroundDownloadMode::DownloadOnly,
-        2 => BackgroundDownloadMode::DownloadAndInstall,
+        1 => BackgroundDownloadMode::DownloadAndInstall,
         _ => {
             let mode = load().bg_download_mode;
             BG_MODE.store(mode as u8, Relaxed);

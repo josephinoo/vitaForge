@@ -186,7 +186,7 @@ static int promote_dir(const char *stage)
 			for (int polls = 0; polls < 6000; polls++) {
 				int state = 0;
 				if (scePromoterUtilityGetState(&state) < 0 || state == 0) break;
-				sceKernelDelayThread(15 * 1000);
+				sceKernelDelayThread(250 * 1000); /* 15 ms polls woke SceShell's core 66x a second through the whole install */
 			}
 			int op_res = 0;
 			scePromoterUtilityGetResult(&op_res);
@@ -209,7 +209,9 @@ int vpk_install(const char *vpk_path, zipx_progress cb, void *user, char tid[16]
 {
 	rm_tree(VPK_STAGE, 0);
 	sceIoMkdir(VPK_STAGE, 0777);
+	plat_log("vpk extract start", 0);
 	int rc = zipx_extract(vpk_path, VPK_STAGE, 1, cb, user);
+	plat_log("vpk extract done", rc);
 	if (rc) {
 		rm_tree(VPK_STAGE, 0);
 		return rc;

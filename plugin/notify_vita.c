@@ -23,6 +23,8 @@ static SceUID          g_lsdb_hook = -1;
 static tai_hook_ref_t  g_lsdb_ref;
 static volatile int    g_sending_own;
 static volatile uint64_t g_last_claim_us;
+static tai_hook_ref_t st_ref; /* progress notification owner hook, below */
+static SceUID st_hook = -1;
 
 static const char *paf_cstr(const void *base, size_t off)
 {
@@ -104,6 +106,7 @@ void notify_init(void)
 
 void notify_stop(void)
 {
+	if (st_hook >= 0) { taiHookRelease(st_hook, st_ref); st_hook = -1; }
 	if (g_lsdb_hook >= 0) {
 		taiHookRelease(g_lsdb_hook, g_lsdb_ref);
 		g_lsdb_hook = -1;
@@ -147,4 +150,115 @@ void notify_send(const char *title, const char *msg, const char *job_icon)
 	g_send(data, 1);
 	g_sending_own = 0;
 	g_clean(data);
+}
+
+/* ── Progress notification (SceNotificationUtilProgress) ──
+ * Layout from playstation-shell-companion's on-device notes: two lines of 63 UTF-16
+ * units + 0 each; Begin sends 0x570 bytes (a third line at 0x4F0 is the cancel question);
+ * Begin's event handler is the word at 0x4E8 and must not be 0; progress is 0-100. */
+#include <psp2/sysmodule.h>
+#define NOTIFY_LIB 0x75602769u
+typedef int (*prog_fn)(void *);
+static prog_fn p_begin, p_update, p_finish;
+static int p_found, p_live; /* p_found: 0 not looked, 1 ok, -1 unavailable */
+typedef struct { uint16_t text[63]; int16_t s0; uint16_t sub[63]; int16_t s1; } ptext_t;
+static union {
+	struct { ptext_t t; uint8_t rest[0x4F0 - sizeof(ptext_t)]; uint16_t cancel[63]; int16_t s2; } begin;
+	struct { ptext_t t; float progress; uint8_t reserved[0x38]; } update;
+	struct { ptext_t t; char path[0x3E8]; } finish;
+} P;
+
+static void p_event(int id) { (void)id; }
+
+/* The notification's icon is its owner's bubble: SceShell asks sceAppMgrGetStatusByAppId
+ * (0x47958DE5) about the caller right after Begin; the caller is SceShell (no app), so no icon.
+ * For that one lookup, within 5 s of Begin, answer with our title id (title at 0xC, kind byte
+ * at 0x70 = 0 app). A real app's answer is left alone. */
+static char owner[12];
+static volatile SceUInt64 owner_until;
+
+static int status_as_owner(int app_id, uint8_t *st)
+{
+	int ret = TAI_CONTINUE(int, st_ref, app_id, st);
+	SceUInt64 until = owner_until;
+	if (!until || !st || sceKernelGetProcessTimeWide() > until) return ret;
+	if (ret >= 0 && st[0x70] == 0 && strncmp((const char *)st + 0xC, "NPXS", 4)) return ret; /* an app's own */
+	owner_until = 0;
+	if (!owner[0]) return ret;
+	if (ret < 0) memset(st, 0, 0x74);
+	st[0x70] = 0;
+	memset(st + 0xC, 0, 10);
+	memcpy(st + 0xC, owner, strlen(owner) < 9 ? strlen(owner) : 9);
+	plat_log("notify owner set", 1);
+	return 0;
+} /* "cancel" question: nothing to do, VitaForge pauses */
+
+static int p_find(void)
+{
+	if (p_found) return p_found > 0;
+	p_found = -1;
+	uintptr_t f = 0;
+	if (taiGetModuleExportFunc("SceNotificationUtil", NOTIFY_LIB, 0xFD0769B0u, &f) < 0 &&
+	    sceSysmoduleLoadModule(SCE_SYSMODULE_NOTIFICATION_UTIL) < 0) return 0;
+	if (taiGetModuleExportFunc("SceNotificationUtil", NOTIFY_LIB, 0xFD0769B0u, (uintptr_t *)&p_begin) < 0 ||
+	    taiGetModuleExportFunc("SceNotificationUtil", NOTIFY_LIB, 0xD9890A65u, (uintptr_t *)&p_update) < 0 ||
+	    taiGetModuleExportFunc("SceNotificationUtil", NOTIFY_LIB, 0x8CD688A1u, (uintptr_t *)&p_finish) < 0) return 0;
+	p_found = 1;
+	return 1;
+}
+
+/* UTF-8 (BMP) into a 63-unit line */
+static void line16(uint16_t *to, const char *s)
+{
+	const unsigned char *p = (const unsigned char *)(s ? s : "");
+	int n = 0;
+	while (*p && n < 63) {
+		uint32_t c = *p++;
+		if (c >= 0xE0 && p[0] && p[1]) { c = (c & 0x0F) << 12 | (p[0] & 0x3F) << 6 | (p[1] & 0x3F); p += 2; }
+		else if (c >= 0xC0 && p[0]) { c = (c & 0x1F) << 6 | (p[0] & 0x3F); p++; }
+		else if (c >= 0x80) c = '?';
+		to[n++] = (uint16_t)c;
+	}
+	while (n < 63) to[n++] = 0;
+}
+
+void notify_progress(const char *title, const char *sub, float percent, const char *title_id)
+{
+	if (!p_find()) return;
+	if (st_hook < 0)
+		st_hook = taiHookFunctionImport(&st_ref, TAI_MAIN_MODULE, TAI_ANY_LIBRARY, 0x47958DE5u, status_as_owner);
+	memset(&P, 0, sizeof(P));
+	if (!p_live) {
+		line16(P.begin.t.text, title);
+		line16(P.begin.t.sub, sub);
+		line16(P.begin.cancel, "VitaForge");
+		void (*h)(int) = p_event;
+		memcpy((uint8_t *)&P.begin + 0x4E8, &h, sizeof(h));
+		/* the game's bubble once installed (updates), else VitaForge's */
+		char app[24];
+		SceIoStat ist;
+		sceClibSnprintf(app, sizeof(app), "ux0:app/%s", title_id ? title_id : "");
+		const char *o = title_id && strlen(title_id) == 9 && sceIoGetstat(app, &ist) >= 0 ? title_id : "VITAFORGE";
+		sceClibSnprintf(owner, sizeof(owner), "%s", o);
+		owner_until = sceKernelGetProcessTimeWide() + 5000000ull;
+		int rc = p_begin(&P.begin);
+		plat_log("progress notify begin", rc);
+		if (rc < 0) { p_found = -1; return; } /* not tried again this boot */
+		p_live = 1;
+		return;
+	}
+	line16(P.update.t.text, title);
+	line16(P.update.t.sub, sub);
+	P.update.progress = percent < 0 ? 0 : percent > 100 ? 100 : percent;
+	p_update(&P.update);
+}
+
+void notify_progress_end(const char *title, const char *sub)
+{
+	if (!p_live) return;
+	p_live = 0;
+	memset(&P, 0, sizeof(P));
+	line16(P.finish.t.text, title);
+	line16(P.finish.t.sub, sub);
+	plat_log("progress notify finish", p_finish(&P.finish));
 }

@@ -43,6 +43,8 @@ int main(int argc, char **argv)
 		CHECK(job_write(p, &j) == 0);
 		CHECK(job_read(p, &k) == 0);
 		CHECK(!strcmp(k.url, j.url) && !strcmp(k.dest, j.dest) && k.size == j.size && k.overwrite == 1 && !strcmp(k.kind, "data"));
+		strcpy(j.kind, "vpk_only"); /* ROM jobs: once cut to "vpk_onl" and refused */
+		CHECK(job_write(p, &j) == 0 && job_read(p, &k) == 0 && !strcmp(k.kind, "vpk_only"));
 		memset(&s, 0, sizeof s); s.status = JS_EXTRACTING; s.downloaded = 7; s.total = 9; s.extract_done = 3; strcpy(s.error, "boom");
 		snprintf(p, sizeof p, "%s/1.state", argv[1]);
 		CHECK(state_write(p, &s) == 0);

@@ -101,6 +101,33 @@ static int cancel_requested(void)
 }
 
 static const char *job_icon(void);
+
+/* "1.2 GB" / "345 MB" into out */
+static void fmt_size(char *out, size_t cap, uint64_t b)
+{
+	uint64_t mb = b >> 20;
+	if (mb >= 1024) {
+		uint64_t t = (b * 10) >> 30; /* tenths of a GB */
+		plat_snprintf(out, cap, "%u.%u GB", (unsigned)(t / 10), (unsigned)(t % 10));
+	} else plat_snprintf(out, cap, "%u MB", (unsigned)mb);
+}
+
+static uint64_t last_note;
+/* SceShell progress notification, at most once a second: real bytes, not a stand-in */
+static void note(const char *phase, uint64_t have, uint64_t total, int force)
+{
+	uint64_t now = plat_now();
+	if (!force && now == last_note) return;
+	last_note = now;
+	char sub[96], a[24], b[24];
+	unsigned pct = total ? (unsigned)(have * 100 / total) : 0;
+	if (total) {
+		fmt_size(a, sizeof(a), have);
+		fmt_size(b, sizeof(b), total);
+		plat_snprintf(sub, sizeof(sub), "%s %s / %s (%u%%)", phase, a, b, pct);
+	} else plat_snprintf(sub, sizeof(sub), "%s", phase);
+	notify_progress(C.job.name, sub, (float)pct, C.job.title_id);
+}
 static int dl_cb(uint64_t have, uint64_t total, void *u)
 {
 	(void)u;
@@ -109,6 +136,7 @@ static int dl_cb(uint64_t have, uint64_t total, void *u)
 		notify_send(C.job.name, "Downloading: 50%", job_icon());
 	C.st.downloaded = have;
 	if (total) C.st.total = total;
+	note("Downloading", have, total ? total : C.job.size, 0);
 	save(0);
 	return cancel_requested();
 }
@@ -118,10 +146,12 @@ static int ex_cb(uint64_t done, uint64_t total, void *u)
 	(void)u;
 	C.st.extract_done = done;
 	C.st.extract_total = total;
+	note("Installing", done, total, 0);
 	save(0);
 	/* inflate + card writes inside SceShell made the whole Vita sluggish (2026-12-05) with 1 ms:
 	 * ~4 ms per 64 KB leaves the shell and the game room; costs ~2.5 min per 2.4 GB */
-	plat_sleep_ms(4);
+	/* a VPK lands while the user is in the shell or a game: give the shell twice the room */
+	plat_sleep_ms(strcmp(C.job.kind, "data") ? 8 : 4);
 	return cancel_requested();
 }
 
@@ -195,7 +225,7 @@ static const char *job_icon(void)
 	return cat(p, sizeof(p), "ux0:bgdl/vitaforge_", C.id, ".png") ? NULL : p;
 }
 
-static void run(void)
+static void run_job(void)
 {
 	char part[600], tid[16] = { 0 };
 	if (cat(part, sizeof(part), C.job.dest, ".part", "")) { set(JS_FAILED, "dest path too long"); return; }
@@ -267,6 +297,31 @@ interrupted:
 	else set(JS_PAUSED, NULL); /* stays paused until a "resume" ctl arrives */
 }
 
+static char end_title[128], end_how[160], end_key[128];
+static int end_pending;
+
+/* jobs of one game (VPK + data) share a notification; title id, or the name for ROMs */
+static const char *game_key(void) { return C.job.title_id[0] ? C.job.title_id : C.job.name; }
+
+/* every exit of a job ends its progress notification with how it went */
+static void run(void)
+{
+	last_note = 0;
+	/* another game: close the last one's notification so the new one gets its own icon */
+	if (end_pending && strcmp(end_key, game_key())) { end_pending = 0; notify_progress_end(end_title, end_how); }
+	run_job();
+	const char *how = C.st.status == JS_COMPLETED ? (!strcmp(C.job.kind, "vpk_only") ? "Ready to install" : "Installed")
+	                : C.st.status == JS_PAUSED ? "Paused"
+	                : C.st.status == JS_CANCELLED ? "Cancelled"
+	                : C.st.error[0] ? C.st.error : "Failed";
+	/* closed only once the queue is idle: a VPK and its data share one notification */
+	strncpy(end_title, C.job.name, sizeof(end_title) - 1);
+	strncpy(end_how, how, sizeof(end_how) - 1);
+	strncpy(end_key, game_key(), sizeof(end_key) - 1);
+	end_key[sizeof(end_key) - 1] = 0;
+	end_pending = 1;
+}
+
 static int load(const char *q, const char *id)
 {
 	memset(&C, 0, sizeof(C));
@@ -316,6 +371,7 @@ int worker_tick(const char *qdir)
 		run();
 		return 1;
 	}
+	if (end_pending) { end_pending = 0; notify_progress_end(end_title, end_how); }
 	return 0;
 }
 

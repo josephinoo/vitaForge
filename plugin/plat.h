@@ -33,6 +33,14 @@ void     plat_log(const char *tag, int64_t value);
 /* Proxy priority: normal. It only relays network bytes, and starving it (VitaForge or a game in front)
  * stalls SceDownload until it fails with 0x80103a1a; seen at 2 MB of 200 MB with BG_PRIO. */
 #define PROXY_PRIO 0x10000100
+/* SceShell has no libc printf: sceClib's on the Vita */
+#ifdef __vita__
+#include <psp2/kernel/clib.h>
+#define plat_snprintf sceClibSnprintf
+#else
+#include <stdio.h>
+#define plat_snprintf snprintf
+#endif
 void    *plat_alloc(size_t n);
 void     plat_free(void *p);
 #endif

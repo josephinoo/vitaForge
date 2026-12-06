@@ -138,15 +138,15 @@ pub fn enqueue_native(dir: &Path, job: &Job) -> Result<(String, String)> {
     Ok((id, url))
 }
 
-/// Size of the stand-in file a progress-only LiveArea card downloads (plugin bgproxy.h MIRROR_SIZE).
+/// Size of the stand-in file old progress-only LiveArea cards downloaded (plugin bgproxy.h MIRROR_SIZE).
 pub const MIRROR_SIZE: u64 = 1024 * 1024;
 
-/// Queues a job the plugin downloads itself, plus a LiveArea card fed only its progress
-/// (`bgdl=2`, plugin `serve_mirror`): returns the id and the loopback URL for SceDownload.
-pub fn enqueue_mirror(dir: &Path, job: &Job) -> Result<(String, String)> {
-    let id = enqueue_with(dir, job, 2)?;
+/// Queues a job the plugin downloads itself; it shows its own progress notification
+/// (real size, no LiveArea card). Returns the id.
+pub fn enqueue(dir: &Path, job: &Job) -> Result<String> {
+    let id = enqueue_with(dir, job, 0)?;
     stage_icon(dir, &id);
-    Ok((id.clone(), format!("http://127.0.0.1:{PROXY_PORT}/dl/{id}.jpg")))
+    Ok(id)
 }
 
 /// Removes every file of job `id` (job, plugin state, native-bar folder record).
@@ -456,7 +456,7 @@ mod tests {
     #[test]
     fn job_round_trips_through_its_file() {
         let dir = scratch("job");
-        let (id, _) = enqueue_mirror(&dir, &job()).unwrap();
+        let id = enqueue(&dir, &job()).unwrap();
         assert_eq!(read_job(&dir, &id), Some(job()));
         assert_eq!(list(&dir), vec![id]);
         let _ = std::fs::remove_dir_all(&dir);
@@ -467,7 +467,7 @@ mod tests {
         let dir = scratch("nl");
         let mut bad = job();
         bad.name = "evil\nurl=http://x".into();
-        assert!(enqueue_mirror(&dir, &bad).is_err());
+        assert!(enqueue(&dir, &bad).is_err());
         assert!(list(&dir).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }

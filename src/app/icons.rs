@@ -97,6 +97,8 @@ pub struct IconCache {
     completed: Arc<Mutex<VecDeque<CompletedIcon>>>,
     scrolling_until: Arc<Mutex<Instant>>,
     generation: Arc<AtomicUsize>,
+    /// Wall clock of the last frame: a gap means the app was suspended (PS button).
+    last_frame: Arc<Mutex<std::time::SystemTime>>,
 }
 impl IconCache {
     pub fn new() -> Self {
@@ -130,6 +132,7 @@ impl IconCache {
             completed: Arc::new(Mutex::new(VecDeque::new())),
             scrolling_until: Arc::new(Mutex::new(Instant::now())),
             generation: Arc::new(AtomicUsize::new(0)),
+            last_frame: Arc::new(Mutex::new(std::time::SystemTime::now())),
         }
     }
     fn disk_has(&self, digest: &str) -> bool {
@@ -156,6 +159,7 @@ impl IconCache {
         *lock(&self.scrolling_until) > Instant::now()
     }
     pub fn publish_completed(&self, ctx: &egui::Context) {
+        self.forgive_after_suspend();
         if self.gpu_backlog.load(Ordering::Relaxed) >= MAX_GPU_BACKLOG_FOR_PUBLISH {
             return; // results wait in `completed` (bounded) instead of being dropped by the painter
         }
@@ -209,6 +213,23 @@ impl IconCache {
         if !lock(&self.completed).is_empty() {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
+    }
+    /// Suspend kills the sockets: fetches in flight then fail at once and three failures parked
+    /// each icon for 5 minutes, so icons stayed blank until the app was restarted. Wall clock,
+    /// not Instant: process time may stop while suspended.
+    fn forgive_after_suspend(&self) {
+        let now = std::time::SystemTime::now();
+        let gap = {
+            let mut last = lock(&self.last_frame);
+            let gap = now.duration_since(*last).unwrap_or_default();
+            *last = now;
+            gap
+        };
+        if gap < SUSPEND_GAP {
+            return;
+        }
+        *lock(&self.rate_limited_until) = None;
+        forgive(&mut lock(&self.entries));
     }
     fn tick(&self) -> u64 {
         let mut clock = lock(&self.clock);
@@ -878,6 +899,17 @@ enum FetchOutcome {
 const MAX_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
 /// Marks a URL as permanently missing for this session (see `FetchOutcome::Failed::gone`).
 const GONE: u32 = u32::MAX;
+const SUSPEND_GAP: Duration = Duration::from_secs(3);
+
+/// Drops failed/throttled icons (not 404s) so the next frame that shows them asks again.
+fn forgive(entries: &mut HashMap<u32, Bucket>) {
+    for bucket in entries.values_mut() {
+        bucket.retain(|_, st| {
+            !matches!(st, IconState::Throttled { .. })
+                && !matches!(st, IconState::Failed { attempts, .. } if *attempts != GONE)
+        });
+    }
+}
 fn throttle_delay(headers: &reqwest::header::HeaderMap) -> Duration {
     headers
         .get("x-ratelimit-after")
@@ -1070,6 +1102,21 @@ fn decode_image(bytes: &[u8], max_side: u32) -> Option<egui::ColorImage> {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn forgive_keeps_404s_and_ready_but_retries_failures() {
+        use super::*;
+        let mut entries: HashMap<u32, Bucket> = HashMap::new();
+        let b = entries.entry(1).or_default();
+        b.insert("fail".into(), IconState::Failed { at: Instant::now(), attempts: MAX_ATTEMPTS });
+        b.insert("gone".into(), IconState::Failed { at: Instant::now(), attempts: GONE });
+        b.insert("slow".into(), IconState::Throttled { until: Instant::now(), attempts: 1 });
+        b.insert("load".into(), IconState::Loading);
+        forgive(&mut entries);
+        let mut left: Vec<_> = entries[&1].keys().cloned().collect();
+        left.sort();
+        assert_eq!(left, ["gone", "load"]);
+    }
+
     use super::*;
     use reqwest::header::{HeaderMap, HeaderValue};
     #[test]
