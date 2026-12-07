@@ -136,6 +136,15 @@ static void load_strings(void)
 }
 
 static const char *job_icon(void);
+/* "open VitaForge to install" only for PSP/PS1 PKGs (queue/psp_<key>.pkg): VitaForge converts
+ * those on open. A ROM is already in its final place, so it is just done. */
+static int needs_app(void)
+{
+	const char *b = strrchr(C.job.dest, '/');
+	size_t n = strlen(C.job.dest);
+	return !strcmp(C.job.kind, "vpk_only") && b && !strncmp(b + 1, "psp_", 4) && n > 4 && !strcmp(C.job.dest + n - 4, ".pkg");
+}
+
 /* result toast, unless the progress notification is up: its last line already says it */
 static void toast(const char *msg) { if (!notify_progress_live()) notify_send(C.job.name, msg, job_icon()); }
 
@@ -406,7 +415,7 @@ static void run_job(void)
 	}
 	set(JS_COMPLETED, NULL);
 	notify_completed(Q, C.id, tid);
-	toast(!strcmp(C.job.kind, "vpk_only") ? S.ready : S.done);
+	toast(needs_app() ? S.ready : S.done);
 	return;
 
 interrupted:
@@ -428,7 +437,7 @@ static void run(void)
 	/* another game: close the last one's notification so the new one gets its own icon */
 	if (end_pending && strcmp(end_key, game_key())) { end_pending = 0; notify_progress_end(end_title, end_how); }
 	run_job();
-	const char *how = C.st.status == JS_COMPLETED ? (!strcmp(C.job.kind, "vpk_only") ? S.ready : S.done)
+	const char *how = C.st.status == JS_COMPLETED ? (needs_app() ? S.ready : S.done)
 	                : C.st.status == JS_PAUSED ? S.paused
 	                : C.st.status == JS_CANCELLED ? S.cancelled
 	                : S.failed;

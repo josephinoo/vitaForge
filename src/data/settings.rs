@@ -248,10 +248,7 @@ pub fn load() -> Settings {
     let path = settings_path();
     match std::fs::read(&path) {
         Ok(bytes) => match serde_json::from_slice::<Settings>(&bytes) {
-            Ok(settings) => {
-                crate::install::log_file(&format!("settings loaded: theme={:?}", settings.theme));
-                settings
-            }
+            Ok(settings) => settings,
             Err(err) => {
                 crate::install::log_file(&format!("settings json parse failed: {err}"));
                 Settings::default()

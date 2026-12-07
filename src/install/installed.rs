@@ -127,6 +127,9 @@ pub struct InstalledIndex {
     summary: Arc<Mutex<String>>,
     version_cache: Arc<Mutex<HashMap<String, InstalledVersionInfo>>>,
     counts: Arc<Mutex<(usize, usize)>>,
+    /// A forced rescan asked for while one was running (the live catalog arriving during the
+    /// first scan of the cached one): run it after, or its updates are never found.
+    pending: Arc<Mutex<Option<Vec<AppEntry>>>>,
 }
 fn count_states(states: &HashMap<String, InstallState>) -> (usize, usize) {
     let mut installed = 0;
@@ -172,7 +175,14 @@ fn save_installed_cache(states: &HashMap<String, InstallState>) {
         };
         lines.push(format!("{k}={val_str}"));
     }
-    let _ = std::fs::write(INSTALLED_CACHE_FILE, lines.join("\n"));
+    // written off the caller's (often the UI) thread: a ux0 write stalled frames (poll_tai 130-200 ms)
+    // shortcut: two quick saves may land out of order; the next scan rewrites it anyway
+    let body = lines.join("\n");
+    if std::thread::Builder::new().name("installed-cache".into()).spawn(move || {
+        let _ = std::fs::write(INSTALLED_CACHE_FILE, body);
+    }).is_err() {
+        // no thread: skip; the cache is only a startup hint
+    }
 }
 impl InstalledIndex {
     pub fn new() -> Self {
@@ -190,6 +200,7 @@ impl InstalledIndex {
             summary: Arc::new(Mutex::new(summary_text)),
             version_cache: Arc::new(Mutex::new(HashMap::new())),
             counts: Arc::new(Mutex::new(counts)),
+            pending: Arc::new(Mutex::new(None)),
         }
     }
     pub fn counts(&self) -> (usize, usize) {
@@ -254,6 +265,10 @@ impl InstalledIndex {
         self.scanning.load(Ordering::Acquire)
     }
     pub fn force_refresh(&self, ctx: &egui::Context, entries: &[AppEntry]) -> bool {
+        if self.scanning.load(Ordering::Acquire) && !entries.is_empty() {
+            *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(entries.to_vec());
+            return true;
+        }
         *self.scanned_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.refresh(ctx, entries)
     }
@@ -300,6 +315,10 @@ impl InstalledIndex {
                 ctx.request_repaint();
                 *index.scanned_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
                 index.scanning.store(false, Ordering::Release);
+                let pending = index.pending.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(entries) = pending {
+                    index.force_refresh(&ctx, &entries);
+                }
                 ctx.request_repaint();
             });
         if let Err(err) = spawned {
