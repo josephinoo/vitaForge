@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 pub struct QueueSummary {
     pub active: usize,
     pub failed: usize,
-    /// Finished rows; App rescans installed apps when this grows (a background install landed).
+    /// Jobs seen finished so far (only ever grows); App rescans installed apps when it does.
     pub finished: usize,
     pub progress: Option<f32>,
 }
@@ -40,9 +40,9 @@ impl QueueSummary {
 
 /// Cached background queue summary for the Home tile (refreshed at most every 2s).
 pub fn cached_summary() -> QueueSummary {
-    static CACHE: OnceLock<Mutex<(Instant, QueueSummary)>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<(Instant, QueueSummary, std::collections::HashSet<String>)>> = OnceLock::new();
     let lock = CACHE.get_or_init(|| {
-        Mutex::new((Instant::now() - Duration::from_secs(10), QueueSummary::default()))
+        Mutex::new((Instant::now() - Duration::from_secs(10), QueueSummary::default(), Default::default()))
     });
     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     if guard.0.elapsed() < Duration::from_secs(2) {
@@ -51,7 +51,7 @@ pub fn cached_summary() -> QueueSummary {
     let rows = grouped(); // same corrections as the modal (a retrying download is not "failed")
     let mut active = 0usize;
     let mut failed = 0usize;
-    let mut finished = 0usize;
+    let mut finished = guard.1.finished;
     let mut sum = 0.0_f32;
     let mut count = 0usize;
     for r in &rows {
@@ -63,13 +63,15 @@ pub fn cached_summary() -> QueueSummary {
             }
         } else if r.tone == Tone::Bad {
             failed += 1;
-        } else if r.tone == Tone::Good {
+        } else if r.tone == Tone::Good && guard.2.insert(r.key.clone()) {
+            // counted once per job: a row flickering in and out of "finished" must not rescan again
             finished += 1;
         }
     }
     let progress = (count > 0).then(|| (sum / count as f32).clamp(0.0, 1.0));
     let summary = QueueSummary { active, failed, finished, progress };
-    *guard = (Instant::now(), summary.clone());
+    guard.0 = Instant::now();
+    guard.1 = summary.clone();
     summary
 }
 

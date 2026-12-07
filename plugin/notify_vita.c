@@ -222,7 +222,36 @@ static void line16(uint16_t *to, const char *s)
 	while (n < 63) to[n++] = 0;
 }
 
-void notify_progress(const char *title, const char *sub, float percent, const char *title_id)
+/* vitaforge_icon.suprx (plugin/icon) puts the game's picture on the bar's icon. v1 walked
+ * SceShell's UI tree every few frames and froze the Vita (2026-12-07); v2 only acts when SceShell
+ * builds a progress row. Loaded on first use; ur0:tai/vitaforge_icon.off keeps it out. */
+#define ICON_MODULE "ur0:tai/vitaforge_icon.suprx"
+#define ICON_OFF "ur0:tai/vitaforge_icon.off"
+static void (*icon_set)(const char *title, const char *png);
+static int icon_tried;
+static char icon_sent[160 + 256];
+static void icon_show(const char *title, const char *png)
+{
+	if (!icon_tried) {
+		icon_tried = 1;
+		SceIoStat ist;
+		if (sceIoGetstat(ICON_OFF, &ist) >= 0) { plat_log("icon module off", 0); return; }
+		SceUID m = sceKernelLoadStartModule(ICON_MODULE, 0, NULL, 0, NULL, NULL);
+		uintptr_t f = 0;
+		if (m >= 0 && taiGetModuleExportFunc("VitaForgeIcon", 0x56464900u, 0x7DFD36A5u, &f) >= 0)
+			icon_set = (void (*)(const char *, const char *))f;
+		plat_log("icon module", icon_set ? 0 : m);
+	}
+	if (!icon_set) return;
+	/* only on a change: vfi_set reads the PNG, not something to do every second */
+	char key[sizeof(icon_sent)];
+	sceClibSnprintf(key, sizeof(key), "%s|%s", title ? title : "", png ? png : "");
+	if (!strcmp(key, icon_sent)) return;
+	strcpy(icon_sent, key);
+	icon_set(title ? title : "", png ? png : "");
+}
+
+void notify_progress(const char *title, const char *sub, float percent, const char *title_id, const char *icon)
 {
 	if (!p_find()) return;
 	if (st_hook < 0)
@@ -240,6 +269,7 @@ void notify_progress(const char *title, const char *sub, float percent, const ch
 		sceClibSnprintf(app, sizeof(app), "ux0:app/%s", title_id ? title_id : "");
 		const char *o = title_id && strlen(title_id) == 9 && sceIoGetstat(app, &ist) >= 0 ? title_id : "VITAFORGE";
 		sceClibSnprintf(owner, sizeof(owner), "%s", o);
+		icon_show(title, strcmp(o, "VITAFORGE") ? "" : icon); /* an installed game shows its own bubble */
 		owner_until = sceKernelGetProcessTimeWide() + 5000000ull;
 		int rc = p_begin(&P.begin);
 		plat_log("progress notify begin", rc);
@@ -259,6 +289,7 @@ void notify_progress_end(const char *title, const char *sub)
 {
 	if (!p_live) return;
 	p_live = 0;
+	icon_show("", "");
 	memset(&P, 0, sizeof(P));
 	line16(P.finish.t.text, title);
 	line16(P.finish.t.sub, sub);

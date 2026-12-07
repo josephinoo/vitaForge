@@ -1508,9 +1508,6 @@ async fn run_vita(
         }
         None => None,
     };
-    // An update only needs the new VPK: data outside the app folder is still there. Data inside
-    // ux0:app/<id> is replaced along with the app by the promoter, so it comes again.
-    let data_plan = data_plan.filter(|(_, d)| !skip_data_on_update(app_installed(&titleid), d, &titleid));
     let defer = data_plan.as_ref().is_some_and(|(_, d)| data_in_app_dir(d, &titleid));
     if !defer && try_queue_native_bg_vita(entry, &url, resolved_vpk_size, data_plan.as_ref()).await? {
         return Ok(Progress::Queued);
@@ -1810,8 +1807,31 @@ fn app_installed(titleid: &str) -> bool {
     !titleid.is_empty() && (installed::vita_fs::exists(&eboot) || Path::new(&eboot).exists())
 }
 
-fn skip_data_on_update(installed: bool, dest: &Path, titleid: &str) -> bool {
-    installed && !data_in_app_dir(dest, titleid)
+/// For "Update all", which asks nothing: an update only needs the new VPK while the game's data
+/// is still on the card outside the app folder. Data inside ux0:app/<id> is replaced along with
+/// the app by the promoter, so it comes again. A user's own "with data" choice is never overridden.
+pub fn update_skips_data(entry: &AppEntry) -> bool {
+    let titleid = entry.titleid.trim().to_uppercase();
+    let dest = entry.data_extract_path.as_deref().map(str::trim).filter(|p| !p.is_empty()).unwrap_or(DATA_ROOT);
+    entry.data_url.is_some() && skip_data_on_update(app_installed(&titleid), data_present(entry), Path::new(dest), &titleid)
+}
+
+fn skip_data_on_update(installed: bool, data_present: bool, dest: &Path, titleid: &str) -> bool {
+    installed && data_present && !data_in_app_dir(dest, titleid)
+}
+
+/// Whether this game's data is still on the card: every folder its install recorded, else
+/// the catalog's own game folder. Unknown (no record, generic path) counts as missing.
+fn data_present(entry: &AppEntry) -> bool {
+    let non_empty = |dir: &str| std::fs::read_dir(dir.trim()).is_ok_and(|mut d| d.next().is_some());
+    let record = Path::new(DATA_DIRS).join(format!("{}.txt", data_key(entry)));
+    match std::fs::read_to_string(&record) {
+        Ok(text) => {
+            let dirs: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+            !dirs.is_empty() && dirs.iter().all(|d| non_empty(d))
+        }
+        Err(_) => entry.data_extract_path.as_deref().is_some_and(|d| removable_data_dir(d) && non_empty(d)),
+    }
 }
 
 fn data_in_app_dir(dest: &Path, titleid: &str) -> bool {
@@ -2421,9 +2441,11 @@ mod tests {
     #[test]
     fn an_update_skips_data_unless_it_lives_in_the_app_folder() {
         let tid = "PCSE00001";
-        assert!(crate::install::skip_data_on_update(true, std::path::Path::new("ux0:data/game"), tid));
-        assert!(!crate::install::skip_data_on_update(true, std::path::Path::new("ux0:app/PCSE00001/data"), tid));
-        assert!(!crate::install::skip_data_on_update(false, std::path::Path::new("ux0:data/game"), tid));
+        assert!(crate::install::skip_data_on_update(true, true, std::path::Path::new("ux0:data/game"), tid));
+        assert!(!crate::install::skip_data_on_update(true, true, std::path::Path::new("ux0:app/PCSE00001/data"), tid));
+        assert!(!crate::install::skip_data_on_update(false, true, std::path::Path::new("ux0:data/game"), tid));
+        // data deleted by hand (or never finished): the install brings it back
+        assert!(!crate::install::skip_data_on_update(true, false, std::path::Path::new("ux0:data/game"), tid));
     }
 
     use super::{

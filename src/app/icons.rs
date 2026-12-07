@@ -155,13 +155,16 @@ impl IconCache {
     pub fn note_scrolling(&self) {
         *lock(&self.scrolling_until) = Instant::now() + SCROLL_SETTLE_DELAY;
     }
-    fn is_scrolling(&self) -> bool {
+    pub fn is_scrolling(&self) -> bool {
         *lock(&self.scrolling_until) > Instant::now()
     }
     pub fn publish_completed(&self, ctx: &egui::Context) {
         self.forgive_after_suspend();
-        if self.gpu_backlog.load(Ordering::Relaxed) >= MAX_GPU_BACKLOG_FOR_PUBLISH {
-            return; // results wait in `completed` (bounded) instead of being dropped by the painter
+        if self.is_scrolling() || self.gpu_backlog.load(Ordering::Relaxed) >= MAX_GPU_BACKLOG_FOR_PUBLISH {
+            if !lock(&self.completed).is_empty() {
+                ctx.request_repaint_after(SCROLL_SETTLE_DELAY);
+            }
+            return; // results wait in `completed` until scrolling settles / GPU queue drains
         }
         let mut ready = Vec::with_capacity(READY_RESULTS_PER_FRAME);
         {
@@ -387,10 +390,8 @@ impl IconCache {
         let ctx = ctx.clone();
         let url = url.to_owned();
         let generation = self.generation.load(Ordering::Relaxed);
-        let queued_at = Instant::now();
         tokio::spawn(async move {
             let outcome = load_icon(&url, max_side, &cache, skip_disk).await;
-            boot_trace(&url, max_side, from_disk, queued_at, &outcome);
             let completed = match outcome {
                 LoadOutcome::Ready(image) => CompletedResult::Ready { url, max_side, image },
                 LoadOutcome::Deferred { retry_in } => CompletedResult::Deferred { url, max_side, retry_in, attempts: attempts + 1 },
@@ -790,25 +791,6 @@ pub fn cached_bytes(url: &str) -> Option<Vec<u8>> {
 fn cache_path_for_digest(digest: &str) -> Option<PathBuf> {
     disk_lru::file_path(std::path::Path::new(CACHE_DIR), digest)
 }
-/// shortcut: temporary diagnostic for blank icons after a reboot; logs only the first 60 loads.
-fn boot_trace(url: &str, max_side: u32, from_disk: bool, queued_at: Instant, outcome: &LoadOutcome) {
-    static SEEN: AtomicUsize = AtomicUsize::new(0);
-    if SEEN.fetch_add(1, Ordering::Relaxed) >= 60 {
-        return;
-    }
-    let what = match outcome {
-        LoadOutcome::Ready(_) => "ready".to_owned(),
-        LoadOutcome::RateLimited { after } => format!("rate-limited {after:?}"),
-        LoadOutcome::Deferred { retry_in } => format!("deferred {retry_in:?}"),
-        LoadOutcome::Failed { gone } => format!("failed gone={gone}"),
-    };
-    let short: String = url.chars().take(90).collect();
-    crate::install::log_file(&format!(
-        "icon@{max_side} {} {what} in {}ms: {short}",
-        if from_disk { "disk" } else { "net" },
-        queued_at.elapsed().as_millis()
-    ));
-}
 enum LoadOutcome {
     Ready(egui::ColorImage),
     RateLimited { after: Duration },
@@ -829,7 +811,8 @@ async fn load_icon(url: &str, max_side: u32, cache: &IconCache, skip_disk: bool)
                 let path = cache_path_for_digest(&scaled)?;
                 let image = std::fs::read(&path).ok().as_deref().and_then(decode_scaled);
                 if image.is_some() {
-                    lock(&reader.disk_index).touch(&scaled).run();
+                    let pending = lock(&reader.disk_index).touch(&scaled);
+                    pending.run();
                 } else {
                     let _ = std::fs::remove_file(&path);
                     lock(&reader.disk_index).remove(&scaled);

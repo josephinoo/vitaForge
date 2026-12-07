@@ -131,6 +131,8 @@ static int join(const char *dir, const char *name, const char *suffix)
 static void *zalloc_cb(void *o, unsigned items, unsigned size) { (void)o; return plat_alloc((size_t)items * size); }
 static void zfree_cb(void *o, void *p) { (void)o; plat_free(p); }
 
+static char made_dir[512]; /* the last parent made, so its files skip mkdir_p */
+
 static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
                        uint64_t *done, uint64_t total, zipx_progress cb, void *user)
 {
@@ -143,7 +145,18 @@ static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
 	/* make the parent directory */
 	size_t last = strlen(path_buf);
 	while (last && path_buf[last - 1] != '/') last--;
-	if (last > 1) { path_buf[last - 1] = 0; int r = plat_mkdir_p(path_buf); path_buf[last - 1] = '/'; if (r) return ZIPX_E_IO; }
+	if (last > 1) {
+		path_buf[last - 1] = 0;
+		/* mkdir_p opens every level of the path: per file, that was thousands of ux0 directory
+		 * reads for a data zip of small files (0.5 s slices that stalled SceShell, 2026-12-07) */
+		int r = 0;
+		if (strcmp(path_buf, made_dir)) {
+			r = plat_mkdir_p(path_buf);
+			if (!r && strlen(path_buf) < sizeof(made_dir)) strcpy(made_dir, path_buf);
+		}
+		path_buf[last - 1] = '/';
+		if (r) return ZIPX_E_IO;
+	}
 	char final_path[sizeof(path_buf)];
 	strcpy(final_path, path_buf);
 	if (join(dir, name_buf, ".vfpart")) return ZIPX_E_PATH;
@@ -277,6 +290,7 @@ int zipx_extract(const char *zip_path, const char *dest_dir, int overwrite, zipx
 		}
 	}
 	/* pass 2: extract */
+	made_dir[0] = 0;
 	uint64_t done = 0;
 	for (uint64_t i = 0, off = (uint64_t)cd; rc == ZIPX_OK && i < count; i++) {
 		rc = read_entry(fd, (int64_t)off, &e);

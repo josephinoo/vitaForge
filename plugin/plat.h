@@ -21,6 +21,7 @@ int      plat_exists(const char *path);
 int      plat_mkdir_p(const char *path);                 /* 0 ok */
 int64_t  plat_file_size(const char *path);               /* < 0 if missing */
 int64_t  plat_free_space(const char *path);              /* bytes, < 0 unknown */
+uint64_t plat_us(void);                                  /* monotonic-enough microseconds, for perf logs */
 uint64_t plat_now(void);                                 /* unix seconds */
 void     plat_sleep_ms(uint32_t ms);
 /* calls cb(name) for each directory entry (no "." / ".."); 0 ok */

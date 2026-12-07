@@ -176,11 +176,20 @@ static int promote_dir(const char *stage)
 	}
 
 	int ok = 0;
+	uint64_t ti = plat_us();
 	int r_init = scePromoterUtilityInit();
+	plat_log("promoter init ms", (int64_t)((plat_us() - ti) / 1000));
 	plat_log("promoter init", r_init);
 	if (r_init >= 0) {
+		uint64_t t0 = plat_us();
 		int res = scePromoterUtilityPromotePkgWithRif(stage, 1);
-		if (res < 0) res = scePromoterUtilityPromotePkg(stage, 0);
+		plat_log("promoter withrif rc", res);
+		plat_log("promoter withrif ms", (int64_t)((plat_us() - t0) / 1000));
+		if (res < 0) {
+			t0 = plat_us();
+			res = scePromoterUtilityPromotePkg(stage, 0);
+			plat_log("promoter fallback ms", (int64_t)((plat_us() - t0) / 1000));
+		}
 		plat_log("promoter start", res);
 		if (res >= 0) {
 			for (int polls = 0; polls < 6000; polls++) {

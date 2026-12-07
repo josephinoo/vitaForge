@@ -254,8 +254,10 @@ fn banner(
     if let Some(texture) = slide_art(ui, icons, entry) {
         paint_art(ui, &texture, rect, progress, fade);
     }
-    // Asked for early, so the next fade starts with its art in place.
-    if let Some(next) = slide((index + 1) % count) {
+    // Asked for early (only when idle, never mid-scroll), so the next fade starts with its art in place.
+    if !icons.is_scrolling()
+        && let Some(next) = slide((index + 1) % count)
+    {
         slide_art(ui, icons, next);
     }
     ui.painter().rect_filled(rect, RADIUS_LG, egui::Color32::from_black_alpha(120));

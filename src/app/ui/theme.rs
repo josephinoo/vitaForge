@@ -1033,10 +1033,20 @@ pub fn selection_glow(ui: &egui::Ui, icons: &IconCache, entry: &crate::data::App
     let Some(url) = crate::app::tile_art_url(entry) else {
         return;
     };
-    // Crossfade: the previous cover's wash fades out while the new one fades in.
+    // Crossfade only after scrolling settles (150ms): painting two fullscreen
+    // alpha quads per frame while moving saturates the Vita's fill rate.
     let id = egui::Id::new("selection_glow");
     let now = ui.input(|i| i.time);
-    let (prev, since) = match ui.ctx().data(|d| d.get_temp::<(String, Option<String>, f64)>(id)) {
+    let stored = ui.ctx().data(|d| d.get_temp::<(String, Option<String>, f64)>(id));
+    if icons.is_scrolling() {
+        if let Some((shown, ..)) = stored
+            && let Some(texture) = icons.get_sized(ui.ctx(), &shown, GLOW_SIDE)
+        {
+            paint_glow(ui, texture.id(), 0.50);
+        }
+        return;
+    }
+    let (prev, since) = match stored {
         Some((shown, prev, since)) if shown == url => (prev, since),
         Some((shown, ..)) => (Some(shown), now),
         None => (None, now),

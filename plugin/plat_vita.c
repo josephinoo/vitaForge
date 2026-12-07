@@ -78,6 +78,12 @@ int64_t plat_free_space(const char *path)
 	return sceAppMgrGetDevInfo(dev, &max, &free_b) < 0 ? -1 : (int64_t)free_b;
 }
 
+uint64_t plat_us(void)
+{
+	SceRtcTick t;
+	sceRtcGetCurrentTick(&t); /* ticks are microseconds */
+	return t.tick;
+}
 uint64_t plat_now(void)
 {
 	SceRtcTick t;

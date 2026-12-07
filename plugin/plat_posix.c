@@ -60,3 +60,10 @@ int plat_list(const char *dir, void (*cb)(const char *, void *), void *u)
 	return 0;
 }
 void plat_log(const char *tag, int64_t v) { (void)tag; (void)v; }
+
+uint64_t plat_us(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}

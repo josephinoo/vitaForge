@@ -42,6 +42,8 @@ plugin:
 	PATH="$(VITASDK)/bin:$$PATH" plugin/build.sh
 	mkdir -p static/plugins
 	cp target/plugin/vitaforge_bg.suprx static/plugins/vitaforge_bg.suprx
+	PATH="$(VITASDK)/bin:$$PATH" sh plugin/icon/build.sh
+	cp target/plugin/icon/vitaforge_icon.suprx static/plugins/vitaforge_icon.suprx
 vpk: fonts plugin
 	RUSTFLAGS="$(RUSTFLAGS)" $(CARGO_VITA) build vpk --release
 ftp: vpk

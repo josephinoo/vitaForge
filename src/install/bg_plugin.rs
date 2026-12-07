@@ -7,6 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const BUNDLED_PATH: &str = "app0:plugins/vitaforge_bg.suprx";
 pub const INSTALLED_PATH: &str = "ur0:tai/vitaforge_bg.suprx";
+/// Loaded by vitaforge_bg itself (not listed in config.txt): the game's icon on the progress bar.
+const ICON_BUNDLED: &str = "app0:plugins/vitaforge_icon.suprx";
+const ICON_INSTALLED: &str = "ur0:tai/vitaforge_icon.suprx";
 const SECTION: &str = "*main";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,7 +66,7 @@ fn compute() -> PluginStatus {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let installed = Path::new(INSTALLED_PATH).exists();
-    if installed && bundled_differs() {
+    if installed && (differs(BUNDLED_PATH, INSTALLED_PATH) || differs(ICON_BUNDLED, ICON_INSTALLED)) {
         return PluginStatus::UpdateAvailable;
     }
     if bg_jobs::native_ready(queue_dir, now) {
@@ -75,12 +78,12 @@ fn compute() -> PluginStatus {
     PluginStatus::NotInstalled
 }
 
-fn bundled_differs() -> bool {
+fn differs(bundled: &str, installed: &str) -> bool {
     use std::io::Read;
-    let Ok(mut bundled) = std::fs::File::open(BUNDLED_PATH) else {
+    let Ok(mut bundled) = std::fs::File::open(bundled) else {
         return false;
     };
-    let Ok(mut installed) = std::fs::File::open(INSTALLED_PATH) else {
+    let Ok(mut installed) = std::fs::File::open(installed) else {
         return true;
     };
     if let (Ok(bm), Ok(im)) = (bundled.metadata(), installed.metadata()) {
@@ -136,6 +139,10 @@ pub fn install_or_update() -> Result<()> {
         return Err(err).context("couldn't update taiHEN config.txt");
     }
     tai::verify::commit_all(vec![swap]);
+    // optional: without it the bar keeps VitaForge's icon (v2 is event-driven; v1 froze SceShell)
+    if let Err(e) = std::fs::copy(ICON_BUNDLED, ICON_INSTALLED) {
+        super::log_file(&format!("vitaforge_icon.suprx not installed: {e}"));
+    }
     super::log_file("Installed/updated vitaforge_bg.suprx under *main");
     Ok(())
 }
@@ -157,6 +164,7 @@ pub fn uninstall() -> Result<()> {
         Ok(())
     });
     let _ = std::fs::remove_file(INSTALLED_PATH);
+    let _ = std::fs::remove_file(ICON_INSTALLED);
     super::log_file("Uninstalled vitaforge_bg.suprx");
     Ok(())
 }

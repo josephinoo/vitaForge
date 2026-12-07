@@ -154,7 +154,7 @@ static void note(const char *phase, uint64_t have, uint64_t total, int force)
 		fmt_size(b, sizeof(b), total);
 		plat_snprintf(sub, sizeof(sub), "%s %s / %s (%u%%)", phase, a, b, pct);
 	} else plat_snprintf(sub, sizeof(sub), "%s", phase);
-	notify_progress(C.job.name, sub, (float)pct, C.job.title_id);
+	notify_progress(C.job.name, sub, (float)pct, C.job.title_id, job_icon());
 }
 static int dl_cb(uint64_t have, uint64_t total, void *u)
 {
@@ -166,17 +166,54 @@ static int dl_cb(uint64_t have, uint64_t total, void *u)
 	return cancel_requested();
 }
 
+/* Temporary perf log (2026-12-07, "the plugin freezes the Vita"): every 10 s, where the
+ * extraction spent its time. ms values in worker.log are hex. */
+static struct { uint64_t win, last, work, notes, saves, sleeps, slowest, bytes0; unsigned calls; } X;
+static void ex_perf(uint64_t done)
+{
+	uint64_t now = plat_us();
+	if (!X.win) { X.win = X.last = now; X.bytes0 = done; return; }
+	if (now - X.win < 10000000u) return;
+	plat_log("perf ex window ms", (int64_t)((now - X.win) / 1000));
+	plat_log("perf ex inflate+io ms", (int64_t)(X.work / 1000));
+	plat_log("perf ex notify ms", (int64_t)(X.notes / 1000));
+	plat_log("perf ex state-save ms", (int64_t)(X.saves / 1000));
+	plat_log("perf ex sleep ms", (int64_t)(X.sleeps / 1000));
+	plat_log("perf ex slowest slice ms", (int64_t)(X.slowest / 1000));
+	plat_log("perf ex slices", X.calls);
+	plat_log("perf ex KB written", (int64_t)((done - X.bytes0) >> 10));
+	uint64_t keep = X.last;
+	memset(&X, 0, sizeof(X));
+	X.win = now; X.last = keep; X.bytes0 = done;
+}
+
 static int ex_cb(uint64_t done, uint64_t total, void *u)
 {
 	(void)u;
+	uint64_t t0 = plat_us();
+	if (X.last) { uint64_t w = t0 - X.last; X.work += w; if (w > X.slowest) X.slowest = w; }
+	X.calls++;
 	C.st.extract_done = done;
 	C.st.extract_total = total;
 	note(S.inst, done, total, 0);
+	uint64_t t1 = plat_us();
+	X.notes += t1 - t0;
 	save(0);
+	uint64_t t2 = plat_us();
+	X.saves += t2 - t1;
 	/* inflate + card writes inside SceShell made the whole Vita sluggish (2026-12-05) with 1 ms:
 	 * ~4 ms per 64 KB leaves the shell and the game room; costs ~2.5 min per 2.4 GB */
 	/* a VPK lands while the user is in the shell or a game: give the shell twice the room */
-	plat_sleep_ms(strcmp(C.job.kind, "data") ? 8 : 4);
+	/* the fixed 4 ms left the card and CPU busy 86% of the time (perf log 2026-12-07: 8.6 s of
+	 * 10 s inflating, ~35 ms slices) and SceShell crawled: rest as long as the slice worked */
+	{
+		uint32_t worked = X.last ? (uint32_t)((t0 - X.last) / 1000u) : 0;
+		uint32_t floor_ms = strcmp(C.job.kind, "data") ? 8 : 4;
+		plat_sleep_ms(worked < floor_ms ? floor_ms : worked > 50 ? 50 : worked);
+	}
+	X.last = plat_us();
+	X.sleeps += X.last - t2;
+	ex_perf(done);
 	return cancel_requested();
 }
 
@@ -329,13 +366,17 @@ static void run_job(void)
 	}
 	if (!strcmp(C.job.kind, "data")) {
 		set(JS_EXTRACTING, NULL);
+		memset(&X, 0, sizeof(X));
+		uint64_t ex_t0 = plat_us();
 		int rc = zipx_extract(C.job.dest, C.job.extract_to, C.job.overwrite, ex_cb, NULL);
+		plat_log("perf ex total s", (int64_t)((plat_us() - ex_t0) / 1000000u));
 		if (rc == ZIPX_E_CANCEL) goto interrupted;
 		if (rc) { set(JS_FAILED, zerr(rc)); toast(S.failed); return; }
 		record_data_dirs();
 		plat_remove(C.job.dest);
 	} else if (!strcmp(C.job.kind, "vpk")) {
 		set(JS_EXTRACTING, NULL);
+		memset(&X, 0, sizeof(X)); /* else the gap since the last job reads as one slice */
 		int rc = vpk_install(C.job.dest, ex_cb, NULL, tid);
 		if (rc == ZIPX_E_CANCEL) goto interrupted;
 		if (rc) { set(JS_FAILED, "vpk install failed"); toast(S.failed); return; }
