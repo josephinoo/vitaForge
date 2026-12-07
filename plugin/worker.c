@@ -101,6 +101,8 @@ static int cancel_requested(void)
 }
 
 static const char *job_icon(void);
+/* result toast, unless the progress notification is up: its last line already says it */
+static void toast(const char *msg) { if (!notify_progress_live()) notify_send(C.job.name, msg, job_icon()); }
 
 /* "1.2 GB" / "345 MB" into out */
 static void fmt_size(char *out, size_t cap, uint64_t b)
@@ -131,9 +133,6 @@ static void note(const char *phase, uint64_t have, uint64_t total, int force)
 static int dl_cb(uint64_t have, uint64_t total, void *u)
 {
 	(void)u;
-	/* one mid-way notice for big downloads only; crossing (not >=) so a resume past half stays quiet */
-	if (total > 200ull * 1024 * 1024 && C.st.downloaded * 2 < total && have * 2 >= total)
-		notify_send(C.job.name, "Downloading: 50%", job_icon());
 	C.st.downloaded = have;
 	if (total) C.st.total = total;
 	note("Downloading", have, total ? total : C.job.size, 0);
@@ -215,6 +214,34 @@ static int verify_md5(const char *path)
 	return 0;
 }
 
+/* ux0:data/vitaforge/datadirs/<key>.txt: the top-level folders a game's data zip made,
+ * so VitaForge can delete them on uninstall. Key = "<key>_data.zip" (bg_jobs.rs); ROM zips skipped. */
+static int dirs_fd;
+static void dirs_cb(const char *name, void *u)
+{
+	(void)u;
+	char line[600];
+	if (cat(line, sizeof(line), C.job.extract_to, "/", name)) return;
+	plat_write(dirs_fd, line, (uint32_t)strlen(line));
+	plat_write(dirs_fd, "\n", 1);
+}
+static void record_data_dirs(void)
+{
+	const char *base = strrchr(C.job.dest, '/');
+	base = base ? base + 1 : C.job.dest;
+	size_t n = strlen(base), suf = strlen("_data.zip");
+	if (n <= suf || strcmp(base + n - suf, "_data.zip") || n - suf > 100) return;
+	char key[104], path[600];
+	memcpy(key, base, n - suf);
+	key[n - suf] = 0;
+	plat_mkdir_p("ux0:data/vitaforge/datadirs");
+	if (cat(path, sizeof(path), "ux0:data/vitaforge/datadirs/", key, ".txt")) return;
+	dirs_fd = plat_open(path, PLAT_W);
+	if (dirs_fd < 0) return;
+	zipx_top_names(C.job.dest, dirs_cb, NULL);
+	plat_close(dirs_fd);
+}
+
 /* Returns when the job reached a terminal state, was paused, or was cancelled. */
 static const char *Q; /* queue dir of the running tick */
 
@@ -261,11 +288,11 @@ static void run_job(void)
 			e[0] = (char)('0' + code / 100); e[1] = (char)('0' + code / 10 % 10); e[2] = (char)('0' + code % 10);
 			e[3] = ')'; e[4] = 0;
 			set(JS_FAILED, msg);
-			notify_send(C.job.name, msg, job_icon());
+			toast(msg);
 			return;
 		}
-		if (rc == DL_E_IO) { set(JS_FAILED, "couldn't write the download (disk full?)"); notify_send(C.job.name, "Download failed: disk full?", job_icon()); return; }
-		if (rc != DL_OK) { set(JS_FAILED, "network error: gave up after 5 retries"); notify_send(C.job.name, "Download failed: network error", job_icon()); return; }
+		if (rc == DL_E_IO) { set(JS_FAILED, "couldn't write the download (disk full?)"); toast("Download failed: disk full?"); return; }
+		if (rc != DL_OK) { set(JS_FAILED, "network error: gave up after 5 retries"); toast("Download failed: network error"); return; }
 		if (plat_rename(part, C.job.dest)) { set(JS_FAILED, "couldn't finalise the download"); return; }
 	}
 	if (C.job.md5[0]) {
@@ -278,18 +305,19 @@ static void run_job(void)
 		set(JS_EXTRACTING, NULL);
 		int rc = zipx_extract(C.job.dest, C.job.extract_to, C.job.overwrite, ex_cb, NULL);
 		if (rc == ZIPX_E_CANCEL) goto interrupted;
-		if (rc) { set(JS_FAILED, zerr(rc)); notify_send(C.job.name, zerr(rc), job_icon()); return; }
+		if (rc) { set(JS_FAILED, zerr(rc)); toast(zerr(rc)); return; }
+		record_data_dirs();
 		plat_remove(C.job.dest);
 	} else if (!strcmp(C.job.kind, "vpk")) {
 		set(JS_EXTRACTING, NULL);
 		int rc = vpk_install(C.job.dest, ex_cb, NULL, tid);
 		if (rc == ZIPX_E_CANCEL) goto interrupted;
-		if (rc) { set(JS_FAILED, "vpk install failed"); notify_send(C.job.name, "Install failed", job_icon()); return; }
+		if (rc) { set(JS_FAILED, "vpk install failed"); toast("Install failed"); return; }
 		plat_remove(C.job.dest);
 	}
 	set(JS_COMPLETED, NULL);
 	notify_completed(Q, C.id, tid);
-	notify_send(C.job.name, !strcmp(C.job.kind, "vpk_only") ? "Ready to install" : "Installed", job_icon());
+	toast(!strcmp(C.job.kind, "vpk_only") ? "Ready to install" : "Installed");
 	return;
 
 interrupted:

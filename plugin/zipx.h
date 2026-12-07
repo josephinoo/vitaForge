@@ -24,6 +24,9 @@ typedef int (*zipx_progress)(uint64_t done, uint64_t total, void *user);
 int zipx_extract(const char *zip_path, const char *dest_dir, int overwrite,
                  zipx_progress cb, void *user);
 
+/* Calls cb with each distinct first path component ("recvx" for "recvx/a/b.bin"), up to 64. 0 ok. */
+int zipx_top_names(const char *zip_path, void (*cb)(const char *name, void *u), void *u);
+
 /* 1 if the entry name is safe to join under a destination directory. */
 int zipx_name_ok(const char *name, uint32_t len);
 #endif

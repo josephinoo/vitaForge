@@ -2924,10 +2924,14 @@ impl App {
                             let _ = tx.send((key, name, result));
                         });
                     } else {
+                        let game = app.clone();
                         tokio::spawn(async move {
                             let result = crate::install::lifecycle::uninstall(&titleid)
                                 .await
                                 .map_err(|err| format!("{err:#}"));
+                            if result.is_ok() {
+                                let _ = tokio::task::spawn_blocking(move || crate::install::remove_game_data(&game)).await;
+                            }
                             let _ = tx.send((key, name, result));
                         });
                     }

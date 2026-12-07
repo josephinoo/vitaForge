@@ -287,3 +287,36 @@ int zipx_extract(const char *zip_path, const char *dest_dir, int overwrite, zipx
 	plat_close(fd);
 	return rc;
 }
+
+int zipx_top_names(const char *zip_path, void (*cb)(const char *name, void *u), void *u)
+{
+	static char seen[64][64];
+	int nseen = 0;
+	int64_t fsize = plat_file_size(zip_path);
+	if (fsize < 22) return ZIPX_E_FORMAT;
+	int fd = plat_open(zip_path, PLAT_R);
+	if (fd < 0) return ZIPX_E_IO;
+	int64_t cd;
+	uint64_t count;
+	entry_t e;
+	int rc = find_cd(fd, fsize, &cd, &count);
+	for (uint64_t i = 0, off = (uint64_t)cd; rc == ZIPX_OK && i < count; i++) {
+		rc = read_entry(fd, (int64_t)off, &e);
+		if (rc) break;
+		off += e.next_off_delta;
+		if (!zipx_name_ok(name_buf, e.name_len)) continue;
+		uint32_t n = 0;
+		while (n < e.name_len && name_buf[n] != '/' && n < 63) n++;
+		if (!n) continue;
+		char top[64];
+		memcpy(top, name_buf, n);
+		top[n] = 0;
+		int dup = 0;
+		for (int k = 0; k < nseen && !dup; k++) dup = !strcmp(seen[k], top);
+		if (dup || nseen >= 64) continue;
+		memcpy(seen[nseen++], top, n + 1);
+		cb(top, u);
+	}
+	plat_close(fd);
+	return rc;
+}

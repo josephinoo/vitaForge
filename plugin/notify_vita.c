@@ -253,6 +253,8 @@ void notify_progress(const char *title, const char *sub, float percent, const ch
 	p_update(&P.update);
 }
 
+int notify_progress_live(void) { return p_live; }
+
 void notify_progress_end(const char *title, const char *sub)
 {
 	if (!p_live) return;

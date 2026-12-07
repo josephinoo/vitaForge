@@ -7,3 +7,4 @@ void notify_send(const char *title, const char *msg, const char *icon) { (void)t
 void notify_completed(const char *qdir, const char *id, const char *title_id) { (void)qdir; (void)id; (void)title_id; }
 void notify_progress(const char *title, const char *sub, float percent, const char *title_id) { (void)title; (void)sub; (void)percent; (void)title_id; }
 void notify_progress_end(const char *title, const char *sub) { (void)title; (void)sub; }
+int notify_progress_live(void) { return 0; }
