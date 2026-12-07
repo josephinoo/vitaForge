@@ -737,6 +737,50 @@ fn cache_digest(url: &str) -> Option<String> {
     }
     Some(format!("{:x}", md5::Md5::digest(clean_url.as_bytes())))
 }
+/// Disk key for `url` already decoded and shrunk to `max_side`.
+fn scaled_digest(url: &str, max_side: u32) -> Option<String> {
+    use md5::Digest;
+    let digest = md5::Md5::digest(format!("{}@{max_side}", cache_digest(url)?).as_bytes());
+    Some(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+const SCALED_MAGIC: &[u8; 4] = b"VFR1";
+/// `VFR1` + width + height (u32 LE) + premultiplied RGBA.
+fn encode_scaled(image: &egui::ColorImage) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12 + image.pixels.len() * 4);
+    out.extend_from_slice(SCALED_MAGIC);
+    out.extend_from_slice(&(image.size[0] as u32).to_le_bytes());
+    out.extend_from_slice(&(image.size[1] as u32).to_le_bytes());
+    for px in &image.pixels {
+        out.extend_from_slice(&px.to_array());
+    }
+    out
+}
+fn decode_scaled(bytes: &[u8]) -> Option<egui::ColorImage> {
+    if bytes.get(..4)? != SCALED_MAGIC {
+        return None;
+    }
+    let w = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?) as usize;
+    let h = u32::from_le_bytes(bytes.get(8..12)?.try_into().ok()?) as usize;
+    let body = &bytes[12..];
+    if w == 0 || h == 0 || body.len() != w * h * 4 {
+        return None;
+    }
+    let pixels = body.chunks_exact(4).map(|c| egui::Color32::from_rgba_premultiplied(c[0], c[1], c[2], c[3])).collect();
+    Some(egui::ColorImage { size: [w, h], pixels })
+}
+/// Keeps the shrunk copy only when reading it moves fewer bytes than the original
+/// (big PNG covers); small JPEGs stay on the faster hardware decoder.
+fn remember_scaled(cache: &IconCache, url: &str, max_side: u32, original_len: usize, image: &egui::ColorImage) {
+    if image.pixels.len() * 4 + 12 >= original_len {
+        return;
+    }
+    let Some(digest) = scaled_digest(url, max_side) else { return };
+    let Some(path) = cache_path_for_digest(&digest) else { return };
+    let bytes = encode_scaled(image);
+    if write_cache_file(&path, &bytes).is_ok() {
+        cache.disk_remember(digest, bytes.len() as u64);
+    }
+}
 /// The art for `url` if it is already in the disk cache (blocking read).
 pub fn cached_bytes(url: &str) -> Option<Vec<u8>> {
     std::fs::read(cache_path_for_digest(&cache_digest(url)?)?).ok().filter(|b| !b.is_empty())
@@ -757,6 +801,26 @@ async fn load_icon(url: &str, max_side: u32, cache: &IconCache, skip_disk: bool)
         && digest
             .as_ref()
             .is_some_and(|d| cache.disk_has(d));
+    if !skip_disk {
+        if let Some(scaled) = scaled_digest(url, max_side).filter(|d| cache.disk_has(d)) {
+            let reader = cache.clone();
+            let hit = tokio::task::spawn_blocking(move || {
+                let path = cache_path_for_digest(&scaled)?;
+                let image = std::fs::read(&path).ok().as_deref().and_then(decode_scaled);
+                if image.is_some() {
+                    lock(&reader.disk_index).touch(&scaled).run();
+                } else {
+                    let _ = std::fs::remove_file(&path);
+                    lock(&reader.disk_index).remove(&scaled);
+                }
+                image
+            })
+            .await;
+            if let Ok(Some(image)) = hit {
+                return LoadOutcome::Ready(image);
+            }
+        }
+    }
     if try_disk {
         if let Some(path) = path.clone() {
             let Ok(_decode_permit) = cache.decode_limit.acquire().await else {
@@ -764,6 +828,7 @@ async fn load_icon(url: &str, max_side: u32, cache: &IconCache, skip_disk: bool)
             };
             let reader = cache.clone();
             let read_digest = digest.clone().unwrap_or_default();
+            let scaled_url = url.to_owned();
             let cached = tokio::task::spawn_blocking(move || {
                 let bytes = std::fs::read(&path).ok()?;
                 if bytes.is_empty() {
@@ -777,6 +842,9 @@ async fn load_icon(url: &str, max_side: u32, cache: &IconCache, skip_disk: bool)
                 } else {
                     let pending = lock(&reader.disk_index).touch(&read_digest);
                     pending.run();
+                    if let Some(image) = decoded.as_ref() {
+                        remember_scaled(&reader, &scaled_url, max_side, bytes.len(), image);
+                    }
                 }
                 decoded
             })
@@ -842,6 +910,7 @@ async fn load_icon(url: &str, max_side: u32, cache: &IconCache, skip_disk: bool)
     };
     let digest_for_write = digest.clone();
     let writer = cache.clone();
+    let scaled_url = url.to_owned();
     let Ok(_decode_permit) = cache.decode_limit.acquire().await else {
         return LoadOutcome::Deferred { retry_in: RETRY_DEFERRED };
     };
@@ -857,6 +926,7 @@ async fn load_icon(url: &str, max_side: u32, cache: &IconCache, skip_disk: bool)
                 writer.disk_remember(d, bytes.len() as u64);
             }
         }
+        remember_scaled(&writer, &scaled_url, max_side, bytes.len(), &decoded);
         Some(decoded)
     })
     .await;
@@ -1102,6 +1172,15 @@ fn decode_image(bytes: &[u8], max_side: u32) -> Option<egui::ColorImage> {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scaled_copy_round_trips() {
+        use super::*;
+        let image = egui::ColorImage::new([3, 2], egui::Color32::from_rgba_premultiplied(10, 20, 30, 40));
+        let back = decode_scaled(&encode_scaled(&image)).unwrap();
+        assert_eq!((back.size, back.pixels), (image.size, image.pixels));
+        assert!(decode_scaled(b"VFR1\x03\0\0\0\x02\0\0\0short").is_none());
+        assert_ne!(scaled_digest("http://a/b.png", 256), scaled_digest("http://a/b.png", 480));
+    }
     #[test]
     fn forgive_keeps_404s_and_ready_but_retries_failures() {
         use super::*;
