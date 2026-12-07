@@ -1139,6 +1139,7 @@ impl App {
         crate::install::log_file(&format!("boot: applied theme {:?} from settings", settings.theme));
         // So catalog outdated scans compare semver against this build, not missing SFO APP_VER.
         crate::install::installed::stamp_running_self();
+        crate::install::bg_jobs::write_strings(settings.language.unwrap_or_else(Language::detect));
         Ok(Self {
             state: AppState::Loading,
             icons: IconCache::new(),
@@ -3885,6 +3886,7 @@ impl App {
             }
             AppCommand::SetLanguage(lang) => {
                 self.lang = lang;
+                crate::install::bg_jobs::write_strings(lang);
                 data::settings::set_language(lang);
                 if let AppState::Settings { nav, .. } = &mut self.state {
                     nav.sub = None;
@@ -4226,6 +4228,10 @@ impl App {
         }
         self.bg_pkg_check = std::time::Instant::now();
         if let Some(entry) = crate::install::next_bg_pkg_ready() {
+            // Show the game's own page so its conversion progress is in view, unless a page is already open.
+            if matches!(self.state, AppState::Catalog(_)) {
+                self.open_entry(entry.clone(), None);
+            }
             self.start_install(entry);
         }
     }

@@ -103,6 +103,24 @@ fn one_line(value: &str) -> Result<&str> {
     Ok(value)
 }
 
+/// Words the plugin puts in its notifications, in the app's language (plugin worker.c load_strings).
+pub fn write_strings(lang: crate::app::i18n::Language) {
+    let keys = [
+        ("downloading", "dl-phase-downloading"),
+        ("installing", "dl-phase-installing"),
+        ("installed", "dl-phase-installed"),
+        ("ready", "bg-open-to-install"),
+        ("paused", "dl-phase-paused"),
+        ("cancelled", "dl-phase-cancelled"),
+        ("failed", "dl-phase-failed"),
+    ];
+    let body: String = keys.iter().map(|(key, id)| format!("{key}={}\n", lang.tr(id).replace('\n', " "))).collect();
+    let target = Path::new(QUEUE_DIR).join("strings.txt");
+    let _ = std::fs::create_dir_all(QUEUE_DIR);
+    let _ = std::fs::remove_file(&target); // ux0 won't rename over an existing file
+    let _ = write_atomic(&target, &body);
+}
+
 fn path(dir: &Path, id: &str, ext: &str) -> PathBuf {
     dir.join(format!("{id}.{ext}"))
 }

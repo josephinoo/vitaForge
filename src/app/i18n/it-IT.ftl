@@ -477,6 +477,7 @@ dl-phase-verifying = Verifica
 dl-phase-installing = Installazione
 dl-phase-extracting = Estrazione
 dl-phase-ready = Pronto da installare
+bg-open-to-install = Apri VitaForge per installare
 dl-phase-installed = Installato
 dl-phase-cancelled = Annullato
 dl-phase-failed = Non riuscito

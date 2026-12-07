@@ -100,6 +100,32 @@ static int cancel_requested(void)
 	return C.ctl != 0;
 }
 
+static const char *Q; /* queue dir of the running tick (defined below) */
+/* Notification words in the app's language: the app writes <queue>/strings.txt, English if absent. */
+static struct { char dl[48], inst[48], done[48], ready[64], paused[48], cancelled[48], failed[48]; } S;
+static void load_strings(void)
+{
+	static char buf[1024];
+	char p[600];
+	strcpy(S.dl, "Downloading"); strcpy(S.inst, "Installing"); strcpy(S.done, "Installed");
+	strcpy(S.ready, "Open VitaForge to install"); strcpy(S.paused, "Paused");
+	strcpy(S.cancelled, "Cancelled"); strcpy(S.failed, "Failed");
+	if (!Q || cat(p, sizeof(p), Q, "strings.txt", "")) return;
+	int fd = plat_open(p, PLAT_R);
+	if (fd < 0) return;
+	int n = plat_read(fd, buf, sizeof(buf) - 1);
+	plat_close(fd);
+	if (n <= 0) return;
+	buf[n] = 0;
+	kv_get(buf, "downloading", S.dl, sizeof(S.dl));
+	kv_get(buf, "installing", S.inst, sizeof(S.inst));
+	kv_get(buf, "installed", S.done, sizeof(S.done));
+	kv_get(buf, "ready", S.ready, sizeof(S.ready));
+	kv_get(buf, "paused", S.paused, sizeof(S.paused));
+	kv_get(buf, "cancelled", S.cancelled, sizeof(S.cancelled));
+	kv_get(buf, "failed", S.failed, sizeof(S.failed));
+}
+
 static const char *job_icon(void);
 /* result toast, unless the progress notification is up: its last line already says it */
 static void toast(const char *msg) { if (!notify_progress_live()) notify_send(C.job.name, msg, job_icon()); }
@@ -135,7 +161,7 @@ static int dl_cb(uint64_t have, uint64_t total, void *u)
 	(void)u;
 	C.st.downloaded = have;
 	if (total) C.st.total = total;
-	note("Downloading", have, total ? total : C.job.size, 0);
+	note(S.dl, have, total ? total : C.job.size, 0);
 	save(0);
 	return cancel_requested();
 }
@@ -145,7 +171,7 @@ static int ex_cb(uint64_t done, uint64_t total, void *u)
 	(void)u;
 	C.st.extract_done = done;
 	C.st.extract_total = total;
-	note("Installing", done, total, 0);
+	note(S.inst, done, total, 0);
 	save(0);
 	/* inflate + card writes inside SceShell made the whole Vita sluggish (2026-12-05) with 1 ms:
 	 * ~4 ms per 64 KB leaves the shell and the game room; costs ~2.5 min per 2.4 GB */
@@ -288,11 +314,11 @@ static void run_job(void)
 			e[0] = (char)('0' + code / 100); e[1] = (char)('0' + code / 10 % 10); e[2] = (char)('0' + code % 10);
 			e[3] = ')'; e[4] = 0;
 			set(JS_FAILED, msg);
-			toast(msg);
+			toast(S.failed);
 			return;
 		}
-		if (rc == DL_E_IO) { set(JS_FAILED, "couldn't write the download (disk full?)"); toast("Download failed: disk full?"); return; }
-		if (rc != DL_OK) { set(JS_FAILED, "network error: gave up after 5 retries"); toast("Download failed: network error"); return; }
+		if (rc == DL_E_IO) { set(JS_FAILED, "couldn't write the download (disk full?)"); toast(S.failed); return; }
+		if (rc != DL_OK) { set(JS_FAILED, "network error: gave up after 5 retries"); toast(S.failed); return; }
 		if (plat_rename(part, C.job.dest)) { set(JS_FAILED, "couldn't finalise the download"); return; }
 	}
 	if (C.job.md5[0]) {
@@ -305,19 +331,19 @@ static void run_job(void)
 		set(JS_EXTRACTING, NULL);
 		int rc = zipx_extract(C.job.dest, C.job.extract_to, C.job.overwrite, ex_cb, NULL);
 		if (rc == ZIPX_E_CANCEL) goto interrupted;
-		if (rc) { set(JS_FAILED, zerr(rc)); toast(zerr(rc)); return; }
+		if (rc) { set(JS_FAILED, zerr(rc)); toast(S.failed); return; }
 		record_data_dirs();
 		plat_remove(C.job.dest);
 	} else if (!strcmp(C.job.kind, "vpk")) {
 		set(JS_EXTRACTING, NULL);
 		int rc = vpk_install(C.job.dest, ex_cb, NULL, tid);
 		if (rc == ZIPX_E_CANCEL) goto interrupted;
-		if (rc) { set(JS_FAILED, "vpk install failed"); toast("Install failed"); return; }
+		if (rc) { set(JS_FAILED, "vpk install failed"); toast(S.failed); return; }
 		plat_remove(C.job.dest);
 	}
 	set(JS_COMPLETED, NULL);
 	notify_completed(Q, C.id, tid);
-	toast(!strcmp(C.job.kind, "vpk_only") ? "Ready to install" : "Installed");
+	toast(!strcmp(C.job.kind, "vpk_only") ? S.ready : S.done);
 	return;
 
 interrupted:
@@ -335,13 +361,14 @@ static const char *game_key(void) { return C.job.title_id[0] ? C.job.title_id : 
 static void run(void)
 {
 	last_note = 0;
+	load_strings();
 	/* another game: close the last one's notification so the new one gets its own icon */
 	if (end_pending && strcmp(end_key, game_key())) { end_pending = 0; notify_progress_end(end_title, end_how); }
 	run_job();
-	const char *how = C.st.status == JS_COMPLETED ? (!strcmp(C.job.kind, "vpk_only") ? "Ready to install" : "Installed")
-	                : C.st.status == JS_PAUSED ? "Paused"
-	                : C.st.status == JS_CANCELLED ? "Cancelled"
-	                : C.st.error[0] ? C.st.error : "Failed";
+	const char *how = C.st.status == JS_COMPLETED ? (!strcmp(C.job.kind, "vpk_only") ? S.ready : S.done)
+	                : C.st.status == JS_PAUSED ? S.paused
+	                : C.st.status == JS_CANCELLED ? S.cancelled
+	                : S.failed;
 	/* closed only once the queue is idle: a VPK and its data share one notification */
 	strncpy(end_title, C.job.name, sizeof(end_title) - 1);
 	strncpy(end_how, how, sizeof(end_how) - 1);
