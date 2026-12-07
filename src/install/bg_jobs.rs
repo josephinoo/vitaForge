@@ -151,7 +151,7 @@ pub fn enqueue(dir: &Path, job: &Job) -> Result<String> {
 
 /// Removes every file of job `id` (job, plugin state, native-bar folder record).
 pub fn forget(dir: &Path, id: &str) {
-    for ext in ["job", "state", "folder", "ctl", "png"] {
+    for ext in ["job", "state", "folder", "ctl", "png", "entry"] {
         let _ = std::fs::remove_file(path(dir, id, ext));
     }
     let _ = std::fs::remove_file(notice_icon(id));

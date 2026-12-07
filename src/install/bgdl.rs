@@ -468,7 +468,7 @@ pub fn start_bgdl(title: &str, url: &str, rif: Option<&[u8]>, bgdl_type: u32) ->
         let icon_path = if std::path::Path::new("ux0:data/vitaforge/bgdl_icon.png").exists() {
             "ux0:data/vitaforge/bgdl_icon.png"
         } else {
-            "ux0:bgdl/icon0.png"
+            "ux0:app/VITAFORGE/sce_sys/icon0.png"
         };
         copy_cstr(icon_path, &mut (*addr_dc0).icon_path);
         (*addr_dc0).type_[0] = bgdl_type;

@@ -212,7 +212,9 @@ pub fn snapshot() -> Vec<BgDownloadRow> {
         .then(|| tid.to_owned());
         rows.push(BgDownloadRow {
             key: id.clone(),
-            ready_vpk: (status == Status::Completed && job.kind == Kind::VpkOnly).then(|| job.dest.clone()),
+            // PSP/PS1 PKGs (and ROMs) are kept files too, but VitaForge installs those itself
+            ready_vpk: (status == Status::Completed && job.kind == Kind::VpkOnly && job.dest.to_ascii_lowercase().ends_with(".vpk"))
+                .then(|| job.dest.clone()),
             launch,
             folder,
             id: Some(id),

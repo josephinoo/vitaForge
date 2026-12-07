@@ -587,6 +587,8 @@ async fn run(
         | crate::data::Platform::NpsPsx => run_psp(entry, tx, cancel).await,
         crate::data::Platform::Plugin => run_plugin(entry, tx, cancel).await,
         crate::data::Platform::Theme => theme::run(entry, tx, cancel).await,
+        // SceDownload only takes PSN PKGs: a catalog game shipped as a .vpk goes the VPK way
+        crate::data::Platform::NpsVita if is_vpk_url(&entry.download_url) => run_vita(entry, tx, cancel).await,
         crate::data::Platform::NpsVita => download::or_cancelled(cancel, run_nps_vita(entry, tx)).await,
     }
 }
@@ -710,6 +712,15 @@ async fn run_psp(
         {
             bail!("uma0: is not mounted — mount it or switch PSP/PS1 storage to ux0: in Settings");
         }
+        // the plugin finished it in the background: convert it now
+        let bg_pkg = bg_pkg_path(entry);
+        if bg_pkg.exists() {
+            log_file(&format!("Installing '{}' from its background download", entry.name));
+            return install_pbp_pkg(entry, tx, cancel, &bg_pkg, settings.psp_storage).await;
+        }
+        if try_queue_bg_pkg(entry, &bg_pkg).await? {
+            return Ok(Progress::Queued);
+        }
         std::fs::create_dir_all(WORK_DIR).context("couldn't create the work folder")?;
         let pkg_path = Path::new(TEMP_PKG);
         download(&entry.download_url, pkg_path, tx, cancel).await?;
@@ -739,6 +750,64 @@ async fn run_psp(
     );
     Ok(Progress::Done)
 }
+/// Where the plugin saves a PSP/PS1 PKG; the plugin renames `.part` to it only once complete.
+fn bg_pkg_path(entry: &AppEntry) -> PathBuf {
+    let key: String = entry.id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+    Path::new(bg_jobs::QUEUE_DIR).join(format!("psp_{key}.pkg"))
+}
+
+/// The plugin downloads the PKG at full speed with its own notification; VitaForge converts it
+/// for Adrenaline the next time it runs (`next_bg_pkg_ready`). `Ok(false)`: download in-app.
+async fn try_queue_bg_pkg(entry: &AppEntry, dest: &Path) -> Result<bool> {
+    if crate::data::settings::load().bg_download_mode == crate::data::settings::BackgroundDownloadMode::Off {
+        return Ok(false);
+    }
+    let dir = Path::new(bg_jobs::QUEUE_DIR);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    if !bg_jobs::native_ready(dir, now) {
+        log_file("bg pkg fallback: plugin not ready");
+        return Ok(false);
+    }
+    let (size, ()) = tokio::join!(probe_content_length(&entry.download_url, entry.size_bytes), stage_bgdl_icon(entry));
+    let Some(size) = size else { return Ok(false) };
+    let job = bg_jobs::Job {
+        url: entry.download_url.clone(),
+        dest: dest.to_string_lossy().into_owned(),
+        extract_to: String::new(),
+        name: entry.name.clone(),
+        md5: String::new(),
+        kind: bg_jobs::Kind::VpkOnly,
+        size,
+        overwrite: true,
+        title_id: String::new(),
+    };
+    let _ = std::fs::remove_file(dest);
+    let id = queue_with_card(dir, &job).await.context("Failed to queue background PSP/PS1 download")?;
+    // the catalog entry, so VitaForge can install it once the file is in
+    std::fs::write(dir.join(format!("{id}.entry")), serde_json::to_string(entry)?)
+        .context("couldn't save the background install record")?;
+    log_file(&format!("Queued PSP/PS1 '{}' for background download", entry.name));
+    Ok(true)
+}
+
+/// A PSP/PS1 PKG the plugin finished: its entry, handed out once (a failed install keeps the
+/// file, and installing it again from the catalog picks it up).
+pub fn next_bg_pkg_ready() -> Option<AppEntry> {
+    let dir = Path::new(bg_jobs::QUEUE_DIR);
+    for id in bg_jobs::list(dir) {
+        let record = dir.join(format!("{id}.entry"));
+        let Ok(text) = std::fs::read_to_string(&record) else { continue };
+        if bg_jobs::read_state(dir, &id).map(|s| s.status) != Some(bg_jobs::Status::Completed) {
+            continue;
+        }
+        let _ = std::fs::remove_file(&record);
+        if let Ok(entry) = serde_json::from_str::<AppEntry>(&text) {
+            return Some(entry);
+        }
+    }
+    None
+}
+
 const BGDL_ICON: &str = "ux0:data/vitaforge/bgdl_icon.png";
 
 /// LiveArea notifications show a 128x128 PNG (like `ux0:bgdl/icon0.png`); a 256px or JPEG
@@ -1439,6 +1508,9 @@ async fn run_vita(
         }
         None => None,
     };
+    // An update only needs the new VPK: data outside the app folder is still there. Data inside
+    // ux0:app/<id> is replaced along with the app by the promoter, so it comes again.
+    let data_plan = data_plan.filter(|(_, d)| !skip_data_on_update(app_installed(&titleid), d, &titleid));
     let defer = data_plan.as_ref().is_some_and(|(_, d)| data_in_app_dir(d, &titleid));
     if !defer && try_queue_native_bg_vita(entry, &url, resolved_vpk_size, data_plan.as_ref()).await? {
         return Ok(Progress::Queued);
@@ -1728,6 +1800,20 @@ async fn extract_after_promote(
     Ok(())
 }
 /// True when `dest` is the app dir of `titleid` (or inside it) on any volume.
+fn is_vpk_url(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or("");
+    path.to_ascii_lowercase().ends_with(".vpk")
+}
+
+fn app_installed(titleid: &str) -> bool {
+    let eboot = format!("ux0:app/{titleid}/eboot.bin");
+    !titleid.is_empty() && (installed::vita_fs::exists(&eboot) || Path::new(&eboot).exists())
+}
+
+fn skip_data_on_update(installed: bool, dest: &Path, titleid: &str) -> bool {
+    installed && !data_in_app_dir(dest, titleid)
+}
+
 fn data_in_app_dir(dest: &Path, titleid: &str) -> bool {
     if titleid.is_empty() {
         return false;
@@ -2325,6 +2411,21 @@ mod progress_tests {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vpk_links_are_told_from_pkgs() {
+        assert!(crate::install::is_vpk_url("https://cdn.x/a/PCSF00092.vpk"));
+        assert!(crate::install::is_vpk_url("https://cdn.x/a/B.VPK?sig=1"));
+        assert!(!crate::install::is_vpk_url("http://zeus.dl.playstation.net/cdn/x/y.pkg"));
+    }
+
+    #[test]
+    fn an_update_skips_data_unless_it_lives_in_the_app_folder() {
+        let tid = "PCSE00001";
+        assert!(crate::install::skip_data_on_update(true, std::path::Path::new("ux0:data/game"), tid));
+        assert!(!crate::install::skip_data_on_update(true, std::path::Path::new("ux0:app/PCSE00001/data"), tid));
+        assert!(!crate::install::skip_data_on_update(false, std::path::Path::new("ux0:data/game"), tid));
+    }
+
     use super::{
         check_free_space, parse_plugin_plan, required_bytes, separate_downloads, sanitize_data_dest, transfer_detail,
         validated_tai_path,

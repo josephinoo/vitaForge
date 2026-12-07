@@ -884,6 +884,8 @@ pub struct App {
     pub roms_dirs: Vec<String>,
     update_queue: std::collections::VecDeque<AppEntry>,
     pub update_active: bool,
+    /// Last look for PSP/PS1 PKGs the plugin finished (a few file reads: not every frame).
+    bg_pkg_check: std::time::Instant,
     pub update_total: usize,
     update_done: usize,
     update_failed: usize,
@@ -1180,6 +1182,7 @@ impl App {
             roms_dirs: data::settings::all_roms_dirs(&settings),
             update_queue: std::collections::VecDeque::new(),
             update_active: false,
+            bg_pkg_check: std::time::Instant::now(),
             update_total: 0,
             update_done: 0,
             update_failed: 0,
@@ -1457,6 +1460,7 @@ impl App {
             }
         }
         self.advance_update_queue();
+        self.install_finished_bg_pkgs();
         if let Some(rx) = &mut self.uninstall_rx
             && let Ok((key, name, result)) = rx.try_recv()
         {
@@ -4206,6 +4210,19 @@ impl App {
         }
         if let AppState::Detail { data_prompt, .. } = &mut self.state {
             *data_prompt = false;
+        }
+    }
+    /// Converts a PSP/PS1 PKG the plugin downloaded while VitaForge was closed or busy.
+    fn install_finished_bg_pkgs(&mut self) {
+        if self.update_active
+            || self.install.as_ref().is_some_and(|j| !j.progress.is_finished())
+            || self.bg_pkg_check.elapsed() < std::time::Duration::from_secs(3)
+        {
+            return;
+        }
+        self.bg_pkg_check = std::time::Instant::now();
+        if let Some(entry) = crate::install::next_bg_pkg_ready() {
+            self.start_install(entry);
         }
     }
     fn advance_update_queue(&mut self) {
