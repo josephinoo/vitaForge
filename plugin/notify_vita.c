@@ -168,7 +168,18 @@ static union {
 	struct { ptext_t t; char path[0x3E8]; } finish;
 } P;
 
-static void p_event(int id) { (void)id; }
+/* SceShell calls this when the user presses the progress notification's cancel button.
+ * It was empty, so cancelling only hid the bar while the job ran on (2026-12-07).
+ * SceShell's thread: only flags, the worker acts on it. */
+static volatile int cancel_pressed, cancel_id;
+static void p_event(int id) { cancel_id = id; cancel_pressed = 1; }
+int notify_cancel_take(void)
+{
+	if (!cancel_pressed) return 0;
+	cancel_pressed = 0;
+	plat_log("notify cancel event", cancel_id);
+	return p_live ? 1 : 0; /* a stale press after the bar ended changes nothing */
+}
 
 /* The notification's icon is its owner's bubble: SceShell asks sceAppMgrGetStatusByAppId
  * (0x47958DE5) about the caller right after Begin; the caller is SceShell (no app), so no icon.
@@ -222,38 +233,25 @@ static void line16(uint16_t *to, const char *s)
 	while (n < 63) to[n++] = 0;
 }
 
-/* vitaforge_icon.suprx (plugin/icon) puts the game's picture on the bar's icon. v1 walked
- * SceShell's UI tree every few frames and froze the Vita (2026-12-07); v2 only acts when SceShell
- * builds a progress row. Loaded on first use; ur0:tai/vitaforge_icon.off keeps it out. */
-#define ICON_MODULE "ur0:tai/vitaforge_icon.suprx"
-#define ICON_OFF "ur0:tai/vitaforge_icon.off"
-static void (*icon_set)(const char *title, const char *png);
-static int icon_tried;
-static char icon_sent[160 + 256];
-static void icon_show(const char *title, const char *png)
-{
-	if (!icon_tried) {
-		icon_tried = 1;
-		SceIoStat ist;
-		if (sceIoGetstat(ICON_OFF, &ist) >= 0) { plat_log("icon module off", 0); return; }
-		SceUID m = sceKernelLoadStartModule(ICON_MODULE, 0, NULL, 0, NULL, NULL);
-		uintptr_t f = 0;
-		if (m >= 0 && taiGetModuleExportFunc("VitaForgeIcon", 0x56464900u, 0x7DFD36A5u, &f) >= 0)
-			icon_set = (void (*)(const char *, const char *))f;
-		plat_log("icon module", icon_set ? 0 : m);
-	}
-	if (!icon_set) return;
-	/* only on a change: vfi_set reads the PNG, not something to do every second */
-	char key[sizeof(icon_sent)];
-	sceClibSnprintf(key, sizeof(key), "%s|%s", title ? title : "", png ? png : "");
-	if (!strcmp(key, icon_sent)) return;
-	strcpy(icon_sent, key);
-	icon_set(title ? title : "", png ? png : "");
-}
+static char live_title[128], live_sub[128];
+static int live_owner_is_us;
 
 void notify_progress(const char *title, const char *sub, float percent, const char *title_id, const char *icon)
 {
+	(void)icon; /* the bar's icon is its owner's bubble; vitaforge_icon.suprx (which swapped it
+	             * inside SceShell) crashed the shell twice on 2026-12-07 and was removed */
 	if (!p_find()) return;
+	/* a VPK and its data share one notification, and its owner (so its icon) is picked at
+	 * Begin, when the game isn't installed yet: on the next job of it, once the game is in
+	 * ux0:app, end the VitaForge-owned bar and begin one the game owns, with its own bubble */
+	if (p_live && live_owner_is_us && title && strcmp(title, live_title) && title_id && strlen(title_id) == 9) {
+		char app[24];
+		SceIoStat ist;
+		sceClibSnprintf(app, sizeof(app), "ux0:app/%s", title_id);
+		if (sceIoGetstat(app, &ist) >= 0) notify_progress_end(live_title, live_sub);
+	}
+	sceClibSnprintf(live_title, sizeof(live_title), "%s", title ? title : "");
+	sceClibSnprintf(live_sub, sizeof(live_sub), "%s", sub ? sub : "");
 	if (st_hook < 0)
 		st_hook = taiHookFunctionImport(&st_ref, TAI_MAIN_MODULE, TAI_ANY_LIBRARY, 0x47958DE5u, status_as_owner);
 	memset(&P, 0, sizeof(P));
@@ -269,7 +267,7 @@ void notify_progress(const char *title, const char *sub, float percent, const ch
 		sceClibSnprintf(app, sizeof(app), "ux0:app/%s", title_id ? title_id : "");
 		const char *o = title_id && strlen(title_id) == 9 && sceIoGetstat(app, &ist) >= 0 ? title_id : "VITAFORGE";
 		sceClibSnprintf(owner, sizeof(owner), "%s", o);
-		icon_show(title, strcmp(o, "VITAFORGE") ? "" : icon); /* an installed game shows its own bubble */
+		live_owner_is_us = !strcmp(o, "VITAFORGE");
 		owner_until = sceKernelGetProcessTimeWide() + 5000000ull;
 		int rc = p_begin(&P.begin);
 		plat_log("progress notify begin", rc);
@@ -289,7 +287,6 @@ void notify_progress_end(const char *title, const char *sub)
 {
 	if (!p_live) return;
 	p_live = 0;
-	icon_show("", "");
 	memset(&P, 0, sizeof(P));
 	line16(P.finish.t.text, title);
 	line16(P.finish.t.sub, sub);

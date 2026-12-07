@@ -1357,16 +1357,8 @@ async fn try_queue_native_bg_vita(
 
 /// Queues a background job: the plugin downloads it (fast path), or LiveArea's bar does (native).
 async fn queue_with_card(dir: &Path, job: &bg_jobs::Job) -> Result<String> {
-    // Native bar: LiveArea fetches the bytes itself (through the plugin's proxy) and shows the
-    // real size and progress; it needs the size up front.
-    if crate::data::settings::bg_native_bar() && job.size > 0 {
-        let (id, local) = bg_jobs::enqueue_native(dir, job)?;
-        if let Err(err) = queue_livearea_install(&job.name, &local, None, bgdl::BGDL_TYPE_PHOTO).await {
-            bg_jobs::discard(dir, &id);
-            return Err(err.context("LiveArea refused the download"));
-        }
-        return Ok(id);
-    }
+    // BGDL is only for NPS PS Vita games (run_nps_vita); homebrew, PSP/PS1 and ROMs always
+    // go through the plugin.
     // The plugin downloads and shows its own progress notification with the real size.
     bg_jobs::enqueue(dir, job)
 }

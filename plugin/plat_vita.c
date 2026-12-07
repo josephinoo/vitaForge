@@ -162,3 +162,11 @@ void plat_log(const char *tag, int64_t v)
 	int fd = sceIoOpen("ux0:data/vitaforge/bg/worker.log", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0777);
 	if (fd >= 0) { sceIoWrite(fd, line, (uint32_t)(p - line)); sceIoClose(fd); }
 }
+
+int plat_thread_prio(int prio)
+{
+	int old = sceKernelGetThreadCurrentPriority();
+	int rc = sceKernelChangeThreadPriority(SCE_KERNEL_THREAD_ID_SELF, prio);
+	if (rc < 0) plat_log("thread prio refused", rc); /* stays where it was: only slower or faster */
+	return old;
+}

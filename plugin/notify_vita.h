@@ -13,6 +13,8 @@ void notify_progress(const char *title, const char *sub, float percent, const ch
 void notify_progress_end(const char *title, const char *sub);
 /* 1 while a progress notification is showing: its Finish line replaces the result toast */
 int notify_progress_live(void);
+/* 1 once after the user pressed the progress notification's cancel button */
+int notify_cancel_take(void);
 /* Job <id> finished: rewrites its native-bar card (ux0:bgdl/t/<folder>/d*.pdb) so it opens
  * the game (title_id installed) or nothing (data), never Photos. */
 void notify_completed(const char *qdir, const char *id, const char *title_id);

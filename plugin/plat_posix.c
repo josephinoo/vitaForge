@@ -16,7 +16,17 @@ int plat_open(const char *p, int m)
 	return open(p, fl, 0644);
 }
 int plat_read(int fd, void *b, uint32_t n) { return (int)read(fd, b, n); }
-int plat_write(int fd, const void *b, uint32_t n) { return (int)write(fd, b, n); }
+/* PLAT_WRITE_FAIL_AFTER=<bytes>: writes fail once that many bytes went out (a card filling up) */
+int plat_write(int fd, const void *b, uint32_t n)
+{
+	static long long left = -2;
+	if (left == -2) { const char *e = getenv("PLAT_WRITE_FAIL_AFTER"); left = e ? atoll(e) : -1; }
+	if (left >= 0) {
+		if ((long long)n > left) return -1;
+		left -= n;
+	}
+	return (int)write(fd, b, n);
+}
 int64_t plat_seek(int fd, int64_t o, int w) { return lseek(fd, o, w); }
 void plat_close(int fd) { close(fd); }
 int plat_rename(const char *a, const char *b) { return rename(a, b); }
@@ -66,4 +76,14 @@ uint64_t plat_us(void)
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
+
+/* host: no scheduler, just remember what the worker asked for (tests check it is restored) */
+int plat_prio_now = 0, plat_prio_drops = 0;
+int plat_thread_prio(int prio)
+{
+	int old = plat_prio_now;
+	if (prio != old && prio == PLAT_PRIO_EXTRACT) plat_prio_drops++;
+	plat_prio_now = prio;
+	return old;
 }

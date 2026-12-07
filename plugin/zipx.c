@@ -217,6 +217,7 @@ static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
 			if (plat_write(out, in_buf, n) != (int)n) { rc = ZIPX_E_IO; break; }
 			crc = (uint32_t)crc32(crc, in_buf, n);
 			wrote += n;
+			if (cb && cb(*done + wrote, total, user)) { rc = ZIPX_E_CANCEL; break; }
 		} else {
 			zs.next_in = in_buf;
 			zs.avail_in = n;
@@ -230,12 +231,14 @@ static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
 					if (plat_write(out, out_buf, have) != (int)have) { rc = ZIPX_E_IO; break; }
 					crc = (uint32_t)crc32(crc, out_buf, have);
 					wrote += have;
+					/* per output chunk, not per input chunk: 64 KB of input can inflate to MBs,
+					 * and the callback is where the worker yields and checks cancel */
+					if (cb && cb(*done + wrote, total, user)) { rc = ZIPX_E_CANCEL; break; }
 				}
 				if (z == Z_STREAM_END) { stream_end = 1; break; }
 				if (z == Z_BUF_ERROR && zs.avail_out) break;
 			} while (zs.avail_in || !zs.avail_out);
 		}
-		if (rc == ZIPX_OK && cb && cb(*done + wrote, total, user)) rc = ZIPX_E_CANCEL;
 	}
 	if (zinit) inflateEnd(&zs);
 	plat_free(in_buf);
@@ -279,6 +282,9 @@ int zipx_extract(const char *zip_path, const char *dest_dir, int overwrite, zipx
 			if (both > headroom) headroom = both;
 		}
 		off += e.next_off_delta;
+		/* a stat per entry (~26 ms each on ux0 under load: 64 of them made a 1.7 s slice):
+		 * a big index must yield often too (nothing written yet, done stays 0) */
+		if ((i & 7) == 7 && cb && cb(0, 0, user)) rc = ZIPX_E_CANCEL;
 	}
 	if (rc == ZIPX_OK) {
 		if (plat_mkdir_p(dest_dir)) rc = ZIPX_E_IO;
@@ -297,6 +303,9 @@ int zipx_extract(const char *zip_path, const char *dest_dir, int overwrite, zipx
 		if (rc) break;
 		off += e.next_off_delta;
 		rc = extract_one(fd, &e, dest_dir, overwrite, &done, total, cb, user);
+		/* once per entry too: directories, empty and skipped files write nothing, and a zip
+		 * of thousands of them must still yield and stay cancellable */
+		if (rc == ZIPX_OK && cb && cb(done, total, user)) rc = ZIPX_E_CANCEL;
 	}
 	plat_close(fd);
 	return rc;

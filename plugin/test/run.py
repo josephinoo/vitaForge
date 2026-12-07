@@ -98,6 +98,74 @@ long = "/".join(["x" * 100] * 7) + "/f"
 d = os.path.join(root, "out_long")
 check("long path: extracted", run(mk("long", [(long, b"x")]), d) == 0)
 
+# --- pacing and cancel: the progress callback is where the worker sleeps and checks cancel ---
+def run2(zp, dest, ow, mode, env=None):
+    out = subprocess.run([CLI, zp, dest, str(ow), mode], capture_output=True, text=True,
+                         env=dict(os.environ, **(env or {}))).stdout.split()
+    return int(out[0]), int(out[1]) if len(out) > 1 else 0
+
+def vfparts(d):
+    return [f for _, _, fs in os.walk(d) for f in fs if f.endswith(".vfpart")]
+
+# a highly compressible entry: 64 KB of input inflates to MBs; one callback per input chunk
+# held the card for the whole expansion (547 ms slices on hardware)
+zeros = bytes(8 * 1024 * 1024)
+zp = mk("zeros", [("z.bin", zeros)])
+rc, calls = run2(zp, os.path.join(root, "out_zeros"), 0, "count")
+check("compressible: rc 0", rc == 0)
+check(f"compressible: a callback per output chunk ({calls} > 100)", calls > 100)
+check("compressible: content", open(os.path.join(root, "out_zeros/z.bin"), "rb").read() == zeros)
+
+# cancel inside that one big entry: stops early, leaves neither the file nor its .vfpart
+d = os.path.join(root, "out_zeros_cancel")
+rc, calls = run2(zp, d, 0, "cancel5")
+check("cancel mid-entry: rc -6 after 5 calls", rc == -6 and calls == 5)
+check("cancel mid-entry: no final file, no .vfpart", not os.path.exists(d + "/z.bin") and not vfparts(d))
+
+# thousands of empty files and dirs: each entry yields once, so pacing and cancel work
+many = [(f"m/d{i % 40}/e{i}.txt", b"") for i in range(2000)] + [(f"m/dir{i}/", b"") for i in range(200)]
+zp = mk("many", many)
+rc, calls = run2(zp, os.path.join(root, "out_many"), 0, "count")
+check("many entries: rc 0", rc == 0)
+check(f"many entries: a callback per entry ({calls} >= 2200)", calls >= 2200)
+check("many entries: all there", all(os.path.exists(os.path.join(root, "out_many", n)) for n, _ in many))
+d = os.path.join(root, "out_many_cancel")
+rc, calls = run2(zp, d, 0, "cancel3")
+written = [f for _, _, fs in os.walk(d) for f in fs]
+check("many entries: cancel stops within a few entries", rc == -6 and len(written) <= 3 and not vfparts(d))
+
+# the index pass over a huge directory must yield too (no writes there, done stays 0)
+rc, calls = run2(zp, os.path.join(root, "out_many_scan"), 0, "cancel1")
+check("index pass: yields every few entries (a stat each cost 26 ms on hardware)", run2(zp, os.path.join(root, "out_many_cnt"), 0, "count")[1] >= 2200 + 2200 // 8)
+check("index pass: cancellable before anything is written", rc == -6 and not os.path.exists(os.path.join(root, "out_many_scan/m")))
+
+# the made-dir cache must not skip a directory when entries alternate between folders
+alt = [("a/x.txt", b"1"), ("b/y.txt", b"2"), ("a/z.txt", b"3"), ("b/c/w.txt", b"4"), ("a/x2.txt", b"5")]
+d = os.path.join(root, "out_alt")
+check("alternating dirs: rc 0", run(mk("alt", alt), d) == 0)
+check("alternating dirs: every file", all(open(os.path.join(d, n), "rb").read() == c for n, c in alt))
+
+# the card fills up mid-entry: error, the old file untouched, no .vfpart left
+zp = mk("full", [("keep.bin", big)])
+d = os.path.join(root, "out_full"); os.makedirs(d)
+open(d + "/keep.bin", "wb").write(b"old data")
+rc, _ = run2(zp, d, 1, "count", {"PLAT_WRITE_FAIL_AFTER": "100000"})
+check("card full mid-entry: io error (-1)", rc == -1)
+check("card full mid-entry: old file intact, no .vfpart", open(d + "/keep.bin", "rb").read() == b"old data" and not vfparts(d))
+
+# a CRC failure on an update keeps the old file too
+zp = mk("crc_ow", [("c.bin", big)], zipfile.ZIP_STORED)
+raw = bytearray(open(zp, "rb").read()); raw[100] ^= 0xFF; open(zp, "wb").write(raw)
+d = os.path.join(root, "out_crc_ow"); os.makedirs(d)
+open(d + "/c.bin", "wb").write(b"old data")
+check("CRC failure on update: -5, old file intact", run(zp, d, 1) == -5 and open(d + "/c.bin", "rb").read() == b"old data" and not vfparts(d))
+
+# cancel on an update keeps the old file
+zp = mk("cancel_ow", [("c.bin", big)])
+d = os.path.join(root, "out_cancel_ow"); os.makedirs(d)
+open(d + "/c.bin", "wb").write(b"old data")
+check("cancel on update: old file intact", run(zp, d, 1, "cancel") == -6 and open(d + "/c.bin", "rb").read() == b"old data" and not vfparts(d))
+
 shutil.rmtree(root)
 print("zipx: all passed" if not fails else f"zipx: {fails} FAILED")
 sys.exit(1 if fails else 0)

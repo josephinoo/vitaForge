@@ -2,7 +2,7 @@
 #include "../worker.h"
 #include <stdio.h>
 #include <stdlib.h>
-extern int dl_fail_net_times, dl_calls;
+extern int dl_fail_net_times, dl_calls, plat_prio_now, plat_prio_drops;
 int main(int argc, char **argv)
 {
 	if (argc < 3) return 99;
@@ -13,6 +13,6 @@ int main(int argc, char **argv)
 		if (!worker_tick(argv[1])) break;
 		worked++;
 	}
-	printf("%d %d\n", worked, dl_calls);
+	printf("%d %d %d %d\n", worked, dl_calls, plat_prio_now, plat_prio_drops);
 	return 0;
 }

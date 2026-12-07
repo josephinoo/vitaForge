@@ -36,44 +36,42 @@ const int kPluginSurfacePool = 0xD4;
 const int kMaxPng = 64 * 1024; /* the staged icon is a 128x128 PNG */
 const uint32_t kLibToplevel = 0x4D9A9DD0u;
 const uint32_t kNidTemplateOpen = 0xAB0DB9B0u; /* Plugin::TemplateOpen(Widget*, IDParam const&, TemplateOpenParam const&) */
-const uint32_t kTplProgressBar = 0x000028D8u;  /* indicator_plugin.rco template h000028D8 */
-const uint32_t kRowIconButton = 0x0F72FD33u;   /* list_item's button H0F72FD33 */
-const int kMaxClimb = 8;
-const int kMaxRowNodes = 80;
+const int kMaxNodes = 400;     /* per tick, only within the ~1.5 s window */
+const int kWindowFrames = 90; /* re-apply this long after the list is built (async icon loads) */
+const int kMaxDepth = 24;
 const uint32_t kTplNotifyRow = 0x7678DE85u; /* hardware log 2026-12-07: a notification row, opened into scroll_view_parent */
-const int kPendingTicks = 30; /* the row's texts may be opened a few frames after its bar */
 
 bool userPtr(const void *p) {
     uintptr_t a = (uintptr_t)p;
     return a >= 0x81000000u && a < 0xE0000000u && !(a & 3);
 }
 
+/* Plugin::draw_order, the plugin's open pages: a paf::vector (_data, _size, _capacity) at +0xA0
+ * of { ui::Scene *page; int view_priority; int page_priority; } (ScePaf-RE plugin.h). The only
+ * way in to widgets we trust: a page found there this frame is alive this frame. */
+const int kPluginDrawOrder = 0xA0;
+struct DrawOrder { paf::ui::Widget *page; int view_priority; int page_priority; };
+struct DrawOrderVec { DrawOrder *data; uint32_t size; uint32_t cap; };
+
 /* Written by the worker thread, read on the UI thread: a lock, never waited on from the UI side. */
 SceUID g_lock = -1;
-char g_title[128];   /* the notification's first line: the game's name */
-char g_png[256];     /* its staged picture's path, "" for none */
+char g_title[128];   /* the notification's first line, for the log only */
 uint8_t g_pngBuf[kMaxPng];
-int g_pngLen;        /* bytes of g_png in g_pngBuf, 0 if unreadable */
+int g_pngLen;        /* bytes of the job's picture in g_pngBuf, 0 for none */
 int g_pngSerial;     /* bumped when g_pngBuf changes */
 
-/* Written by the TemplateOpen hook (UI thread), read by the UI tick: same thread, no lock. */
-paf::ui::Widget *volatile g_pending;
-int g_pendingTicks;
-
-/* UI thread only. */
+/* UI thread only (the hook and the tick both run on SceShell's UI thread). Nothing here keeps a
+ * widget between frames: v2 kept row pointers for ~30 frames, the panel closed, SceShell freed
+ * the rows and crashed (C2-12828-1, 2026-12-07). Only a page pointer is kept, and it is used
+ * only after it is found again among the plugin's open pages that same frame. */
 paf::Plugin *g_indicator;
+paf::ui::Widget *g_listPage; /* candidate page holding the list: re-validated before any use */
+int g_window;                /* frames left to (re)apply after the list was built */
 int g_loadedSerial = -1;
 paf::graph::Surface *g_surface; /* the loaded picture, one reference held */
 int g_logLines;
 int g_hookCalls;
-/* diagnosis while a job is on (vfi_set with a picture): what the hook saw, logged by the tick */
-struct Seen { uint32_t hash; uint8_t ours, depth; const char *parentType, *rowType; };
-Seen g_seen[32];
-volatile int g_nSeen;
-int g_seenLogged;
-volatile int g_active;
-int g_activeLogged;
-int g_mismatchLogged;
+int g_outcomeLogs;
 uint8_t g_uiBuf[kMaxPng];
 
 tai_hook_ref_t g_tplRef;
@@ -108,58 +106,57 @@ void logLine(const char *fmt, ...) {
     }
 }
 
-/* UTF-16 widget text holds `title` (ASCII/Latin-1 compare, enough to tell our row apart). */
-bool textHas(paf::ui::Widget *w, const char *title) {
-    paf::wstring s;
-    if (w->GetString(s) < 0) return false;
-    const wchar_t *t = s.c_str();
-    int tl = (int)sceClibStrnlen(title, 127);
-    if (!t || !tl) return false;
-    for (int i = 0; t[i]; i++) {
-        int j = 0;
-        while (j < tl && t[i + j] && (unsigned)t[i + j] == (unsigned char)title[j]) j++;
-        if (j == tl) return true;
-    }
+const char *typeOf(paf::ui::Widget *w) {
+    const char *t = w->GetTypeName();
+    return t ? t : "";
+}
+
+/* The live page `p` among indicator_plugin's open pages right now? */
+bool pageIsOpen(paf::ui::Widget *p) {
+    if (!g_indicator || !p) return false;
+    const DrawOrderVec *vec = (const DrawOrderVec *)((const char *)g_indicator + kPluginDrawOrder);
+    if (!userPtr(vec->data) || vec->size > 64) return false;
+    for (uint32_t i = 0; i < vec->size; i++)
+        if (vec->data[i].page == p) return true;
     return false;
 }
 
-/* Our title in the row's texts; `left` caps the nodes looked at. */
-bool rowHas(paf::ui::Widget *w, const char *title, int &left) {
-    if (!w || left-- <= 0) return false;
-    if (w->IsInherit("Text") && textHas(w, title)) return true;
+/* From a live page: every notification row with a progress bar. A row is
+ * list_item > button > composite_drawer { app_icon_simple, [composite_button], [progressbar] }
+ * (hardware dump 2026-12-07); the title is drawn by composite_drawer, not a Text widget. */
+struct Found { paf::ui::Widget *icon[4]; int rows, bars; };
+void collect(paf::ui::Widget *w, int depth, int &left, Found &f) {
+    if (!w || !userPtr(w) || depth > kMaxDepth || left-- <= 0) return;
     int n = w->GetChildrenNum();
-    for (int i = 0; i < n && left > 0; i++)
-        if (rowHas(w->GetChild(i), title, left)) return true;
-    return false;
+    if (!sceClibStrncmp(typeOf(w), "composite_drawer", 17)) {
+        paf::ui::Widget *icon = NULL;
+        bool bar = false, cancel = false;
+        for (int i = 0; i < n && i < 8; i++) {
+            paf::ui::Widget *c = w->GetChild(i);
+            if (!c || !userPtr(c)) continue;
+            const char *t = typeOf(c);
+            if (!sceClibStrncmp(t, "app_icon_simple", 16)) icon = c;
+            else if (!sceClibStrncmp(t, "progressbar", 12)) bar = true;
+            else if (!sceClibStrncmp(t, "composite_button", 17)) cancel = true;
+        }
+        /* finished rows keep a progressbar too (4 of them on hardware); only the running
+         * notification has its cancel button (composite_button) */
+        if (bar) f.bars++;
+        if (icon && bar && cancel) {
+            if (f.rows < 4) f.icon[f.rows] = icon;
+            f.rows++;
+        }
+        return; /* a row's insides hold no further rows */
+    }
+    for (int i = 0; i < n && left > 0; i++) collect(w->GetChild(i), depth + 1, left, f);
 }
 
-int g_dumped;
-void dumpTree(paf::ui::Widget *w, int depth, int &left) {
-    if (!w || !userPtr(w) || depth > 8 || left <= 0) return;
-    left--;
-    const char *type = w->GetTypeName();
+paf::graph::Surface *currentTexture(paf::ui::Widget *w) {
     TexRef ref(NULL);
     w->GetTexture(ref.ptr);
-    paf::graph::Surface *tex = ref.ptr.get();
-    if (tex) tex->UnsafeRelease();
-    logLine("%*s%s id=0x%08X ch=%d tex=%p", depth * 2, "", type ? type : "?", w->GetName().GetIDHash(), w->GetChildrenNum(), tex);
-    int n = w->GetChildrenNum();
-    for (int i = 0; i < n && left > 0; i++) dumpTree(w->GetChild(i), depth + 1, left);
-}
-
-/* The row's icon: the first plane/button in it that shows a texture, outside bars and texts. */
-paf::ui::Widget *iconOf(paf::ui::Widget *w, int depth) {
-    if (!w || !userPtr(w) || depth > 8 || w->IsInherit("ProgressBar") || w->IsInherit("Text")) return NULL;
-    if (depth > 0 && (w->IsInherit("Plane") || w->IsInherit("ButtonBase"))) {
-        TexRef ref(NULL);
-        w->GetTexture(ref.ptr);
-        paf::graph::Surface *tex = ref.ptr.get();
-        if (tex) { tex->UnsafeRelease(); return w; }
-    }
-    int n = w->GetChildrenNum();
-    for (int i = 0; i < n; i++)
-        if (paf::ui::Widget *hit = iconOf(w->GetChild(i), depth + 1)) return hit;
-    return NULL;
+    paf::graph::Surface *s = ref.ptr.get();
+    if (s) s->UnsafeRelease();
+    return s;
 }
 
 void dropSurface() {
@@ -194,91 +191,70 @@ bool loadSurface(paf::Plugin *plugin) {
     return true;
 }
 
-/* SceShell building a notification row's progress bar: remember where, act on the next tick. */
+/* SceShell building a notification row: remember only which page it is on, act next ticks. */
 int32_t templateOpenHook(paf::Plugin *self, paf::ui::Widget *parent, const paf::IDParam &id,
                          const paf::Plugin::TemplateOpenParam &param) {
     /* TAI_CONTINUE casts to type(*)(), which C++ reads as taking no arguments */
     typedef int32_t (*Fn)(paf::Plugin *, paf::ui::Widget *, const paf::IDParam &, const paf::Plugin::TemplateOpenParam &);
     struct _tai_hook_user *cur = (struct _tai_hook_user *)g_tplRef, *next = (struct _tai_hook_user *)cur->next;
     int32_t ret = ((Fn)(next ? next->func : cur->old))(self, parent, id, param);
-    uint32_t hash = *(const uint32_t *)((const char *)&id + 12);
     g_hookCalls++;
-    /* the ids are hashed names (0x7678DE85...), not the rco's h000028D8: take any template
-     * indicator_plugin opens; the tick drops it unless it sits in a ListItem with our title */
-    (void)kTplProgressBar;
+    uint32_t hash = *(const uint32_t *)((const char *)&id + 12);
+    if (hash != kTplNotifyRow || !parent || !userPtr(parent)) return ret;
     if (!g_indicator) g_indicator = paf::Plugin::Find("indicator_plugin");
-    if (g_active && g_nSeen < 32 && parent && userPtr(parent)) {
-        Seen &e = g_seen[g_nSeen];
-        e.hash = hash;
-        e.ours = self == g_indicator;
-        e.depth = 0;
-        e.parentType = parent->GetTypeName();
-        e.rowType = NULL;
-        g_nSeen = g_nSeen + 1;
+    if (g_outcomeLogs < 30) { g_outcomeLogs++; logLine("row template: picture=%d indicator=%d", g_pngLen, self == g_indicator); }
+    if (!g_pngLen || self != g_indicator) return ret;
+    /* parent is alive now: climb (bounded) to the first ancestor that is one of the plugin's
+     * open pages; that page is the only pointer kept past this call */
+    paf::ui::Widget *page = NULL;
+    paf::ui::Widget *w = parent;
+    for (int i = 0; i < kMaxDepth && !page && w && userPtr(w); i++, w = w->GetParent())
+        if (pageIsOpen(w)) page = w;
+    if (!page) {
+        if (g_outcomeLogs < 30) { g_outcomeLogs++; logLine("row built outside indicator_plugin's open pages: left alone"); }
+        return ret;
     }
-    /* the row is the child this call just added: the parent's last one */
-    if (hash == kTplNotifyRow && parent && userPtr(parent) && g_active) {
-        int n = parent->GetChildrenNum();
-        paf::ui::Widget *row = n > 0 ? parent->GetChild(n - 1) : NULL;
-        if (row && userPtr(row)) {
-            g_pending = row;
-            g_pendingTicks = kPendingTicks;
-        }
-    }
+    g_listPage = page;
+    g_window = kWindowFrames;
+    if (g_outcomeLogs < 30) { g_outcomeLogs++; logLine("list page %p (id 0x%08X): watching", page, page->GetName().GetIDHash()); }
     return ret;
 }
 
 void uiTick(void *) {
-    for (; g_seenLogged < g_nSeen; g_seenLogged++) {
-        const Seen &e = g_seen[g_seenLogged];
-        logLine("tpl 0x%08X indicator=%d parent=%s", (unsigned)e.hash, e.ours, e.parentType ? e.parentType : "?");
-    }
-    if (g_active && !g_activeLogged) {
-        g_activeLogged = 1;
-        logLine("job on: hook calls since boot %d, indicator=%p", g_hookCalls, g_indicator);
-    }
-    paf::ui::Widget *pending = g_pending;
-    if (!pending) return; /* the common case: nothing to do, no cost */
-    if (!g_indicator) g_indicator = paf::Plugin::Find("indicator_plugin");
-    if (!g_indicator) { g_pending = NULL; return; }
-    char title[sizeof(g_title)];
-    if (sceKernelTryLockMutex(g_lock, 1) < 0) return; /* worker holds it: next tick */
-    sceClibMemcpy(title, g_title, sizeof(title));
-    int haveIcon = g_pngLen > 0;
-    sceKernelUnlockMutex(g_lock, 1);
-    if (!title[0] || !haveIcon) { g_pending = NULL; return; }
-
-    paf::ui::Widget *row = pending;
-    int left = kMaxRowNodes;
-    if (!rowHas(row, title, left)) {
-        if (--g_pendingTicks <= 0) {
-            g_pending = NULL; /* not ours, or texts never came */
-            if (g_mismatchLogged++ < 5) logLine("row without '%s' (texts never matched)", title);
-        }
+    if (!g_window) return; /* the common case: nothing to do, no cost */
+    g_window--;
+    if (!g_pngLen || !pageIsOpen(g_listPage)) { /* job over, or the panel closed: stop */
+        if (g_outcomeLogs < 30) { g_outcomeLogs++; logLine("stop: picture=%d page open=%d", g_pngLen, pageIsOpen(g_listPage)); }
+        g_window = 0;
         return;
     }
-    g_pending = NULL;
-    if (!g_dumped) { /* once: the row's layout, to pin the icon's id */
-        g_dumped = 1;
-        int budget = 60;
-        dumpTree(row, 0, budget);
-    }
-    paf::ui::Widget *icon = row->FindChild(kRowIconButton);
-    if (!icon) icon = iconOf(row, 0);
-    if (!icon) {
-        logLine("row for '%s' has no icon widget", title);
+    Found f;
+    f.rows = 0;
+    f.bars = 0;
+    int left = kMaxNodes;
+    collect(g_listPage, 0, left, f);
+    if (f.rows != 1) { /* none built yet, or another download too: never guess */
+        if (!g_window && g_outcomeLogs < 30) { g_outcomeLogs++; logLine("panel: %d running rows, %d with a bar (%d nodes seen), icon left alone", f.rows, f.bars, kMaxNodes - left); }
         return;
     }
-    if (!loadSurface(g_indicator)) return;
+    paf::ui::Widget *icon = f.icon[0];
+    if (!loadSurface(g_indicator)) {
+        if (g_outcomeLogs < 30) { g_outcomeLogs++; logLine("picture would not load"); }
+        g_window = 0;
+        return;
+    }
+    if (currentTexture(icon) == g_surface) return; /* already ours; SceShell may reset it: retried */
     TexRef give(g_surface); /* the widget adds its own reference */
     int rc = icon->SetTexture(give.ptr);
-    logLine("icon of '%s' set: 0x%08X (template hook calls so far %d)", title, (unsigned)rc, g_hookCalls);
+    if (g_outcomeLogs < 30) { g_outcomeLogs++; logLine("icon set for '%s': 0x%08X", g_title, (unsigned)rc); }
 }
 
 }  // namespace
 
 /* Called from vitaforge_bg.suprx's worker thread when the job's title or icon changes; png ""
- * stops the swap. Reads the PNG here, off SceShell's UI thread. */
+ * stops the swap. Reads the PNG here, off SceShell's UI thread. A picture that can't be read
+ * keeps the previous one: a game's data job has no picture of its own but shares the game's
+ * notification (the bg plugin sends "" when the game changes). */
 extern "C" void vfi_set(const char *title, const char *png) {
     if (g_lock < 0) return;
     static uint8_t buf[kMaxPng];
@@ -292,14 +268,17 @@ extern "C" void vfi_set(const char *title, const char *png) {
         static const uint8_t kSig[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
         if (len < 8 || len >= (int)sizeof(buf) || sceClibMemcmp(buf, kSig, 8)) len = 0;
     }
+    int clear = !png || !png[0];
     sceKernelLockMutex(g_lock, 1, NULL);
     sceClibStrncpy(g_title, title ? title : "", sizeof(g_title) - 1);
-    sceClibStrncpy(g_png, png ? png : "", sizeof(g_png) - 1);
-    if (len > 0) sceClibMemcpy(g_pngBuf, buf, len);
-    g_pngLen = len;
-    g_pngSerial++;
-    g_active = len > 0;
-    g_activeLogged = 0;
+    if (len > 0) {
+        sceClibMemcpy(g_pngBuf, buf, len);
+        g_pngLen = len;
+        g_pngSerial++;
+    } else if (clear) {
+        g_pngLen = 0;
+        g_pngSerial++;
+    }
     sceKernelUnlockMutex(g_lock, 1);
     logLine("vfi_set title='%s' png='%s' bytes=%d", title ? title : "", png ? png : "", len);
 }

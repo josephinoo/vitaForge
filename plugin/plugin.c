@@ -2,6 +2,7 @@
  * The shell never exits, so downloads/extraction keep running over any game.
  * Queue protocol: see jobs.h. */
 #include <psp2/kernel/threadmgr.h>
+#include <psp2/kernel/cpu.h>
 #include <psp2/kernel/modulemgr.h>
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
@@ -67,6 +68,15 @@ static int worker_thread(SceSize args, void *argp)
 	if (sceIoGetstat(LOG, &st) >= 0 && st.st_size > 256 * 1024) sceIoRemove(LOG);
 	if (sceIoGetstat(QDIR "worker.log", &st) >= 0 && st.st_size > 256 * 1024) sceIoRemove(QDIR "worker.log");
 	log_line("START", 0);
+	/* off core 0, where SceShell draws (PSVitaHub's app worker does the same). Verified, not
+	 * assumed: SceShell's allowed cores are unknown, so the result and the effective mask are
+	 * logged, and a refusal just leaves the default affinity. */
+	{
+		SceUID self = sceKernelGetThreadId();
+		int rc = sceKernelChangeThreadCpuAffinityMask(self, SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2);
+		plat_log("worker affinity set", rc);
+		plat_log("worker affinity now", sceKernelGetThreadCpuAffinityMask(self));
+	}
 	notify_init();
 	/* "hook" exists only while the native bar can really deliver; VitaForge checks it */
 	sceIoRemove(QDIR "hook");

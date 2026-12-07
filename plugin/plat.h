@@ -24,6 +24,10 @@ int64_t  plat_free_space(const char *path);              /* bytes, < 0 unknown *
 uint64_t plat_us(void);                                  /* monotonic-enough microseconds, for perf logs */
 uint64_t plat_now(void);                                 /* unix seconds */
 void     plat_sleep_ms(uint32_t ms);
+/* Sets the calling thread's priority, returns the previous one. Extraction runs at
+ * PLAT_PRIO_EXTRACT so SceShell's UI wins the CPU; downloads keep BG_PRIO (SceDownload starves). */
+#define  PLAT_PRIO_EXTRACT 0xBC
+int      plat_thread_prio(int prio);
 /* calls cb(name) for each directory entry (no "." / ".."); 0 ok */
 int      plat_list(const char *dir, void (*cb)(const char *name, void *u), void *u);
 /* diagnostic breadcrumb (Vita: appends to bg/worker.log; host: no-op) */

@@ -103,7 +103,7 @@ pub struct Settings {
     pub psp_storage: PspStorage,
     #[serde(default)]
     pub bg_download_mode: BackgroundDownloadMode,
-    /// LiveArea's own download bar fetches the file (BGDL, real progress) instead of the plugin.
+    /// Old "transfer mode" choice, no longer read: kept so older settings files still load.
     #[serde(default)]
     pub bg_native_bar: bool,
 }
@@ -148,29 +148,6 @@ pub fn set_bg_download_mode(mode: BackgroundDownloadMode) {
     settings.bg_download_mode = mode;
     save(&settings);
     BG_MODE.store(mode as u8, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// 0 = plugin, 1 = native bar, u8::MAX = not read yet.
-static NATIVE_BAR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
-
-pub fn set_bg_native_bar(on: bool) {
-    let mut settings = load();
-    settings.bg_native_bar = on;
-    save(&settings);
-    NATIVE_BAR.store(on as u8, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Cached like `bg_download_mode`: Settings draws it every frame.
-pub fn bg_native_bar() -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
-    match NATIVE_BAR.load(Relaxed) {
-        u8::MAX => {
-            let on = load().bg_native_bar;
-            NATIVE_BAR.store(on as u8, Relaxed);
-            on
-        }
-        v => v == 1,
-    }
 }
 
 /// u8::MAX = not read yet.

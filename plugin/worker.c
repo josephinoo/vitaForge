@@ -95,6 +95,15 @@ static void poll_ctl(void)
 
 static int cancel_requested(void)
 {
+	/* the progress notification's cancel button: pause (reversible from VitaForge), and write
+	 * the ctl so the job stays paused instead of the next poll clearing it */
+	if (notify_cancel_take()) {
+		int fd = plat_open(C.ctl_path, PLAT_W);
+		if (fd >= 0) { plat_write(fd, "pause", 5); plat_close(fd); }
+		plat_log("notification cancel: paused", 0);
+		C.ctl = 1;
+		return 1;
+	}
 	uint64_t now = plat_now();
 	if (now != C.last_ctl) { C.last_ctl = now; poll_ctl(); }
 	return C.ctl != 0;
@@ -209,7 +218,9 @@ static int ex_cb(uint64_t done, uint64_t total, void *u)
 	{
 		uint32_t worked = X.last ? (uint32_t)((t0 - X.last) / 1000u) : 0;
 		uint32_t floor_ms = strcmp(C.job.kind, "data") ? 8 : 4;
-		plat_sleep_ms(worked < floor_ms ? floor_ms : worked > 50 ? 50 : worked);
+		/* cap 250 ms, not 50: slices of many small files run 100-200 ms, and a 50 ms cap
+		 * still left the card busy 65% of the time (2026-12-07); cancel waits at most this */
+		plat_sleep_ms(worked < floor_ms ? floor_ms : worked > 250 ? 250 : worked);
 	}
 	X.last = plat_us();
 	X.sleeps += X.last - t2;
@@ -315,6 +326,21 @@ static const char *job_icon(void)
 	return cat(p, sizeof(p), "ux0:bgdl/vitaforge_", C.id, ".png") ? NULL : p;
 }
 
+/* The one place extraction runs: below SceShell's UI priority, and that priority comes back
+ * on every outcome because nothing returns between the two plat_thread_prio calls. */
+static int extract_job(int vpk, char tid[16])
+{
+	memset(&X, 0, sizeof(X)); /* else the gap since the last job reads as one slice */
+	int prev = plat_thread_prio(PLAT_PRIO_EXTRACT);
+	uint64_t t0 = plat_us();
+	int rc = vpk ? vpk_install(C.job.dest, ex_cb, NULL, tid)
+	             : zipx_extract(C.job.dest, C.job.extract_to, C.job.overwrite, ex_cb, NULL);
+	plat_thread_prio(prev);
+	plat_log("perf ex total s", (int64_t)((plat_us() - t0) / 1000000u));
+	plat_log("perf ex rc", rc);
+	return rc;
+}
+
 static void run_job(void)
 {
 	char part[600], tid[16] = { 0 };
@@ -366,18 +392,14 @@ static void run_job(void)
 	}
 	if (!strcmp(C.job.kind, "data")) {
 		set(JS_EXTRACTING, NULL);
-		memset(&X, 0, sizeof(X));
-		uint64_t ex_t0 = plat_us();
-		int rc = zipx_extract(C.job.dest, C.job.extract_to, C.job.overwrite, ex_cb, NULL);
-		plat_log("perf ex total s", (int64_t)((plat_us() - ex_t0) / 1000000u));
+		int rc = extract_job(0, tid);
 		if (rc == ZIPX_E_CANCEL) goto interrupted;
 		if (rc) { set(JS_FAILED, zerr(rc)); toast(S.failed); return; }
 		record_data_dirs();
 		plat_remove(C.job.dest);
 	} else if (!strcmp(C.job.kind, "vpk")) {
 		set(JS_EXTRACTING, NULL);
-		memset(&X, 0, sizeof(X)); /* else the gap since the last job reads as one slice */
-		int rc = vpk_install(C.job.dest, ex_cb, NULL, tid);
+		int rc = extract_job(1, tid);
 		if (rc == ZIPX_E_CANCEL) goto interrupted;
 		if (rc) { set(JS_FAILED, "vpk install failed"); toast(S.failed); return; }
 		plat_remove(C.job.dest);
