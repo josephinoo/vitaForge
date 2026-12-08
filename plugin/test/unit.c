@@ -34,6 +34,14 @@ int main(int argc, char **argv)
 	CHECK(!zipx_name_ok("ux0:/x", 6));
 	CHECK(!zipx_name_ok("", 0));
 
+	/* the notification's owner, so its icon */
+	CHECK(!strcmp(jobs_pick_owner("PORT00001", 1), "PORT00001"));
+	CHECK(!strcmp(jobs_pick_owner("PORT00001", 0), "VITAFORGE"));
+	CHECK(!strcmp(jobs_pick_owner("", 1), "VITAFORGE"));
+	CHECK(!strcmp(jobs_pick_owner(NULL, 1), "VITAFORGE"));
+	CHECK(!strcmp(jobs_pick_owner("PORT0001", 1), "VITAFORGE"));
+	CHECK(!strcmp(jobs_pick_owner("PORT000011", 1), "VITAFORGE"));
+
 	if (argc > 1) { /* jobs roundtrip in the given scratch dir */
 		char p[600]; job_t j, k; state_t s, t;
 		memset(&j, 0, sizeof j);
@@ -49,6 +57,15 @@ int main(int argc, char **argv)
 		snprintf(p, sizeof p, "%s/1.state", argv[1]);
 		CHECK(state_write(p, &s) == 0);
 		CHECK(state_read(p, &t) == 0 && t.status == JS_EXTRACTING && t.downloaded == 7 && t.extract_done == 3 && !strcmp(t.error, "boom"));
+		/* a data job extracting into the installed game's own folder (VPK installed in the app) */
+		memset(&j, 0, sizeof j);
+		strcpy(j.url, "https://x/d.zip"); strcpy(j.dest, "ux0:data/vitaforge/queue/port_data.zip");
+		strcpy(j.extract_to, "ux0:app/PORT00001/assets"); strcpy(j.name, "Port (Data)");
+		strcpy(j.kind, "data"); strcpy(j.title_id, "PORT00001"); j.size = 9; j.overwrite = 1;
+		snprintf(p, sizeof p, "%s/2.job", argv[1]);
+		CHECK(job_write(p, &j) == 0 && job_read(p, &k) == 0);
+		CHECK(!strcmp(k.kind, "data") && !strcmp(k.extract_to, j.extract_to) && !strcmp(k.title_id, "PORT00001"));
+		CHECK(!strcmp(k.dest, j.dest) && !strcmp(k.name, j.name) && k.size == 9 && k.overwrite == 1);
 		snprintf(p, sizeof p, "%s/nope.job", argv[1]);
 		CHECK(job_read(p, &k) < 0);
 		CHECK(!plat_exists("/nonexistent/x"));

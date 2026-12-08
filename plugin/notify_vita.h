@@ -9,7 +9,7 @@ void notify_send(const char *title, const char *msg, const char *icon);
 /* SceShell's progress notification (the one system downloads show): title, and a line
  * with real bytes and percent. Call from the worker thread, never SceShell's UI thread. */
 /* title_id: the job's game; its bubble is the icon once installed, else VitaForge's */
-void notify_progress(const char *title, const char *sub, float percent, const char *title_id, const char *icon);
+void notify_progress(const char *title, const char *sub, float percent, const char *title_id, const char *question);
 void notify_progress_end(const char *title, const char *sub);
 /* 1 while a progress notification is showing: its Finish line replaces the result toast */
 int notify_progress_live(void);

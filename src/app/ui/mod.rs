@@ -59,6 +59,7 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
             app.pending_catalog.is_some(),
             app.install.as_ref().map(|j| &j.progress),
             self_update,
+            app.loading_step(),
         ),
         AppState::Catalog(catalog) => {
             catalog_view(ctx, app, catalog)
@@ -689,6 +690,9 @@ fn catalog_screen(
                             );
                         }
                     } else {
+                        if tab == StoreTab::Updates {
+                            update_all_bar(ui, lang, update_all, filtered_indices.len(), &mut commands);
+                        }
                         let banner_label = if favorites_filter {
                             lang.sidebar_favorites()
                         } else if let Some(category) = category_filter {
@@ -764,4 +768,35 @@ fn platform_pill(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
         if active { pal().text } else { pal().text_dim },
     );
     response.clicked()
+}
+
+/// Top of the Updates tab: the "Update all" button (△ does the same), or its progress, and how
+/// many updates it leaves out (games with data, plugins: one by one, they ask something first).
+fn update_all_bar(ui: &mut egui::Ui, lang: Language, update_all: &UpdateAllUi, listed: usize, commands: &mut Vec<AppCommand>) {
+    let vpks = match update_all {
+        UpdateAllUi::Available(n) => *n,
+        UpdateAllUi::Running(label) => {
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(format!("{} {label}", lang.tr("update-all-running"))).size(FONT_BODY).color(pal().text_dim));
+            ui.add_space(6.0);
+            return;
+        }
+        UpdateAllUi::Hidden => 0,
+    };
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        if vpks > 0 && self::detail::prompt_chip(ui, Glyph::Triangle, &lang.update_all(vpks), true) {
+            commands.push(AppCommand::UpdateAll);
+        }
+        let left_out = listed.saturating_sub(vpks);
+        if left_out > 0 {
+            ui.add_space(10.0);
+            ui.label(
+                egui::RichText::new(lang.tr_args("update-all-left-out", &[("count", &left_out.to_string())]))
+                    .size(FONT_SMALL)
+                    .color(pal().text_faint),
+            );
+        }
+    });
+    ui.add_space(8.0);
 }

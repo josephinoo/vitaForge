@@ -91,6 +91,50 @@ done:
 	return rc;
 }
 
+/* Stall watchdog. After the console sleeps (screen off) the socket is dead but recv never
+ * returned: the job sat at 41/427 MB with no retry (Gangstar Miami, 2026-12-08). A thread
+ * aborts the download's socket when no byte came for STALL_US; recv then fails, dl_get returns
+ * DL_E_NET and the retry loop resumes with Range from what is on disk.
+ * shortcut: watches only dl_get's single stream, not the archive.org 4x workers. */
+#define STALL_US (45ULL * 1000 * 1000)
+static SceUID wd_lock = -1;
+static int wd_sock = -1;            /* under wd_lock: the live download socket, -1 when none */
+static int wd_running;              /* under wd_lock: the watchdog thread exists */
+static volatile uint64_t wd_rx_us;  /* last time a byte arrived (or the stream opened) */
+
+/* lives only while a download runs: idle, the plugin has no thread waking up */
+static int wd_thread(SceSize a, void *p)
+{
+	(void)a; (void)p;
+	for (;;) {
+		sceKernelDelayThread(5 * 1000 * 1000);
+		sceKernelLockMutex(wd_lock, 1, NULL);
+		if (wd_sock < 0) { wd_running = 0; sceKernelUnlockMutex(wd_lock, 1); break; }
+		uint64_t now = sceKernelGetProcessTimeWide();
+		if (now - wd_rx_us > STALL_US) {
+			plat_log("stall: aborting download socket", (int)((now - wd_rx_us) / 1000000));
+			sceNetSocketAbort(wd_sock, 0);
+			wd_rx_us = now; /* once per stall */
+		}
+		sceKernelUnlockMutex(wd_lock, 1);
+	}
+	return sceKernelExitDeleteThread(0);
+}
+
+static void wd_watch(int sock)
+{
+	if (wd_lock < 0) wd_lock = sceKernelCreateMutex("vitaforge_wd", 0, 0, NULL);
+	if (wd_lock < 0) return;
+	sceKernelLockMutex(wd_lock, 1, NULL);
+	wd_rx_us = sceKernelGetProcessTimeWide();
+	wd_sock = sock;
+	if (sock >= 0 && !wd_running) {
+		SceUID t = sceKernelCreateThread("vitaforge_wd", wd_thread, 0x80, 0x1000, 0, 0, NULL);
+		if (t >= 0 && sceKernelStartThread(t, 0, NULL) >= 0) wd_running = 1;
+	}
+	sceKernelUnlockMutex(wd_lock, 1);
+}
+
 int dl_get(const char *url, const char *part, dl_progress cb, void *user, int *status)
 {
 	if (net_up()) return DL_E_NET;
@@ -114,6 +158,7 @@ int dl_get(const char *url, const char *part, dl_progress cb, void *user, int *s
 		return DL_E_NET;
 	}
 	plat_log("status", code);
+	wd_watch(daemon_http_sock(s));
 	if (status) *status = code;
 	if (code == 416) { rc = DL_OK; goto done; }
 	if (code >= 500 || code == 408 || code == 429) goto done;
@@ -128,7 +173,7 @@ int dl_get(const char *url, const char *part, dl_progress cb, void *user, int *s
 	for (;;) {
 		/* TLS hands back one record (<=16 KiB) per read: gather a full buffer per disk write */
 		int fill = 0, n = 0;
-		while (fill < RBUF_SZ && (n = daemon_http_read(s, rbuf + fill, RBUF_SZ - fill)) > 0) fill += n;
+		while (fill < RBUF_SZ && (n = daemon_http_read(s, rbuf + fill, RBUF_SZ - fill)) > 0) { fill += n; wd_rx_us = sceKernelGetProcessTimeWide(); }
 		if (fill && plat_write(out, rbuf, (uint32_t)fill) != fill) { rc = DL_E_IO; break; }
 		if (fill && dl_on_data) dl_on_data(rbuf, (uint32_t)fill, (uint64_t)have);
 		have += fill;
@@ -140,6 +185,7 @@ int dl_get(const char *url, const char *part, dl_progress cb, void *user, int *s
 	plat_free(rbuf);
 done:
 	if (out >= 0) plat_close(out);
+	wd_watch(-1); /* before close: the watchdog must never abort a reused socket number */
 	daemon_http_close(s);
 	return rc;
 }

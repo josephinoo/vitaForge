@@ -42,6 +42,15 @@ good = zipfile_at(os.path.join(root, "good.zip"), [("a.txt", b"hi"), ("d/b.bin",
 good_md5 = hashlib.md5(open(good, "rb").read()).hexdigest()
 good_size = os.path.getsize(good)
 
+# 0. order: the oldest id runs first ("ff" before "100": shorter is older), whatever the listing
+q, w = new_case()
+for jid in ["100", "ff", "1a", "fe"]: job(q, w + jid, jid, "file://" + good, size=good_size)
+run(q, ticks=1)
+done = lambda jid: os.path.exists(f"{q}{jid}.state") and state(q, jid)["status"] == "completed"
+check("order: oldest job runs first", done("1a") and not done("fe") and not done("ff") and not done("100"))
+run(q, ticks=1); check("order: then the next oldest", done("fe") and not done("ff"))
+run(q, ticks=1); run(q, ticks=1); check("order: shorter id before longer", done("ff") and done("100"))
+
 # 1. happy path: download + md5 + extract, zip cleaned up, one tick does it all
 q, w = new_case(); job(q, w, "j1", "file://" + good, md5=good_md5.upper(), size=good_size)
 run(q)

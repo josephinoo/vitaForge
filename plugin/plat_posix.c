@@ -87,3 +87,5 @@ int plat_thread_prio(int prio)
 	plat_prio_now = prio;
 	return old;
 }
+
+void plat_keep_awake(void) {}

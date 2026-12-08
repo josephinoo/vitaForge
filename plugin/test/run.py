@@ -57,6 +57,14 @@ open(os.path.join(root, "junk.zip"), "wb").write(b"not a zip" * 20)
 check("junk: format error (-2)", run(os.path.join(root, "junk.zip"), os.path.join(root, "out_junk")) == -2)
 check("missing: io error (-1)", run(os.path.join(root, "nope.zip"), os.path.join(root, "out_nope")) == -1)
 
+# Data into an already-installed game's folder (VPK installed by the app, data by the plugin)
+zp = mk("gamedata", [("assets/a.bin", big), ("assets/b.txt", b"b"), ("savedata/new.sav", b"n")])
+d = os.path.join(root, "out_game"); os.makedirs(d + "/sce_sys")
+open(d + "/eboot.bin", "wb").write(b"EBOOT"); open(d + "/sce_sys/icon0.png", "wb").write(b"PNG")
+check("game dir: rc 0", run(zp, d, 1) == 0)
+check("game dir: eboot and icon untouched", open(d + "/eboot.bin", "rb").read() == b"EBOOT" and open(d + "/sce_sys/icon0.png", "rb").read() == b"PNG")
+check("game dir: data inside", open(d + "/assets/a.bin", "rb").read() == big and open(d + "/savedata/new.sav", "rb").read() == b"n")
+
 # Overwrite protection and resume after an interrupt
 zp = mk("ow", [("keep.txt", b"new"), ("other.txt", b"new")])
 d = os.path.join(root, "out_ow"); os.makedirs(d)

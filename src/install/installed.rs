@@ -121,6 +121,7 @@ pub(crate) fn format_ymd(unix_secs: u64) -> String {
 }
 #[derive(Clone)]
 pub struct InstalledIndex {
+    generation: Arc<std::sync::atomic::AtomicU64>,
     states: Arc<Mutex<HashMap<String, InstallState>>>,
     scanned_at: Arc<Mutex<Option<Instant>>>,
     scanning: Arc<AtomicBool>,
@@ -201,7 +202,21 @@ impl InstalledIndex {
             version_cache: Arc::new(Mutex::new(HashMap::new())),
             counts: Arc::new(Mutex::new(counts)),
             pending: Arc::new(Mutex::new(None)),
+            generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
+    }
+    /// Bumps on every publish, even when the totals stay equal: which games are outdated can
+    /// change with the same counts, and `updatable_count` kept a stale 0 (2026-12-08).
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+    /// A full scan has finished since the last forced refresh (the loading screen waits on it).
+    pub fn scanned(&self) -> bool {
+        !self.scanning.load(Ordering::Acquire) && self.scanned_at.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+    fn set_counts(&self, states: &HashMap<String, InstallState>) {
+        *self.counts.lock().unwrap_or_else(|e| e.into_inner()) = count_states(states);
+        self.generation.fetch_add(1, Ordering::AcqRel);
     }
     pub fn counts(&self) -> (usize, usize) {
         *self.counts.lock().unwrap_or_else(|e| e.into_inner())
@@ -338,7 +353,7 @@ impl InstalledIndex {
         let before = states.clone();
         states.retain(|key, _| !key.starts_with(THEME_KEY_PREFIX));
         states.extend(found);
-        *self.counts.lock().unwrap_or_else(|e| e.into_inner()) = count_states(&states);
+        self.set_counts(&states);
         // Rescans run often and nothing usually changed: skip the disk write then.
         if *states != before {
             save_installed_cache(&states);
@@ -356,7 +371,7 @@ impl InstalledIndex {
         }
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         states.extend(found);
-        *self.counts.lock().unwrap_or_else(|e| e.into_inner()) = count_states(&states);
+        self.set_counts(&states);
         save_installed_cache(&states);
     }
     fn publish(&self, found: HashMap<String, InstallState>, authoritative: bool) {
@@ -369,7 +384,7 @@ impl InstalledIndex {
             } else {
                 states.extend(found);
             }
-            *self.counts.lock().unwrap_or_else(|e| e.into_inner()) = count_states(&states);
+            self.set_counts(&states);
             states.clone()
         };
         save_installed_cache(&snapshot);
@@ -380,7 +395,7 @@ impl InstalledIndex {
         }
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         states.remove(key);
-        *self.counts.lock().unwrap_or_else(|e| e.into_inner()) = count_states(&states);
+        self.set_counts(&states);
         save_installed_cache(&states);
         self.version_cache.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
         clear_pending_install(key);
@@ -390,7 +405,7 @@ impl InstalledIndex {
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         states.retain(|key, _| !key.starts_with(PLUGIN_KEY_PREFIX));
         states.extend(plugins.into_iter().map(|(id, state)| (format!("{PLUGIN_KEY_PREFIX}{id}"), state)));
-        *self.counts.lock().unwrap_or_else(|e| e.into_inner()) = count_states(&states);
+        self.set_counts(&states);
         save_installed_cache(&states);
     }
     /// For apps modded or built outside the catalog: record the catalog's digests and version
@@ -425,7 +440,7 @@ impl InstalledIndex {
         }
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         states.insert(key.to_owned(), InstallState::Installed);
-        *self.counts.lock().unwrap_or_else(|e| e.into_inner()) = count_states(&states);
+        self.set_counts(&states);
         save_installed_cache(&states);
     }
 }
@@ -1067,6 +1082,27 @@ mod tests {
         assert!(!version_is_current("01.00", "0.5"));
     }
     use std::collections::HashMap;
+    #[test]
+    fn generation_moves_even_when_the_totals_do_not() {
+        let index = super::InstalledIndex::new();
+        let g0 = index.generation();
+        index.publish(HashMap::from([("a".to_owned(), InstallState::Outdated)]), true);
+        let (g1, c1) = (index.generation(), index.counts());
+        assert!(g1 > g0);
+        // a different game outdated, same totals: the count must not be trusted from before
+        index.publish(HashMap::from([("b".to_owned(), InstallState::Outdated)]), true);
+        assert_eq!(index.counts(), c1, "same totals");
+        assert!(index.generation() > g1, "but a new generation");
+    }
+    #[test]
+    fn scanned_is_false_until_a_scan_finishes() {
+        let index = super::InstalledIndex::new();
+        assert!(!index.scanned());
+        *index.scanned_at.lock().unwrap() = Some(std::time::Instant::now());
+        assert!(index.scanned());
+        index.scanning.store(true, std::sync::atomic::Ordering::Release);
+        assert!(!index.scanned(), "a rescan in flight");
+    }
     #[test]
     fn resolve_version_prefers_newer_sfo_in_same_format() {
         let pick = |stamp: &str, sfo: &str| resolve_version(Some(stamp.into()), Some(sfo.into()));

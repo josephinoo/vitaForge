@@ -2,6 +2,7 @@
  * plus SceLsdb import hook to suppress redundant [Foto]/[Photo] cards on claimed exports. */
 #include "notify_vita.h"
 #include "plat.h"
+#include "jobs.h"
 #include <psp2/io/stat.h>
 #include <psp2/kernel/clib.h>
 #include <psp2/kernel/modulemgr.h>
@@ -202,7 +203,7 @@ static int status_as_owner(int app_id, uint8_t *st)
 	memcpy(st + 0xC, owner, strlen(owner) < 9 ? strlen(owner) : 9);
 	plat_log("notify owner set", 1);
 	return 0;
-} /* "cancel" question: nothing to do, VitaForge pauses */
+}
 
 static int p_find(void)
 {
@@ -236,10 +237,8 @@ static void line16(uint16_t *to, const char *s)
 static char live_title[128], live_sub[128];
 static int live_owner_is_us;
 
-void notify_progress(const char *title, const char *sub, float percent, const char *title_id, const char *icon)
+void notify_progress(const char *title, const char *sub, float percent, const char *title_id, const char *question)
 {
-	(void)icon; /* the bar's icon is its owner's bubble; vitaforge_icon.suprx (which swapped it
-	             * inside SceShell) crashed the shell twice on 2026-12-07 and was removed */
 	if (!p_find()) return;
 	/* a VPK and its data share one notification, and its owner (so its icon) is picked at
 	 * Begin, when the game isn't installed yet: on the next job of it, once the game is in
@@ -258,14 +257,14 @@ void notify_progress(const char *title, const char *sub, float percent, const ch
 	if (!p_live) {
 		line16(P.begin.t.text, title);
 		line16(P.begin.t.sub, sub);
-		line16(P.begin.cancel, "VitaForge");
+		line16(P.begin.cancel, question); /* asked when cancel is pressed; Yes (event 0) pauses */
 		void (*h)(int) = p_event;
 		memcpy((uint8_t *)&P.begin + 0x4E8, &h, sizeof(h));
 		/* the game's bubble once installed (updates), else VitaForge's */
 		char app[24];
 		SceIoStat ist;
 		sceClibSnprintf(app, sizeof(app), "ux0:app/%s", title_id ? title_id : "");
-		const char *o = title_id && strlen(title_id) == 9 && sceIoGetstat(app, &ist) >= 0 ? title_id : "VITAFORGE";
+		const char *o = jobs_pick_owner(title_id, sceIoGetstat(app, &ist) >= 0);
 		sceClibSnprintf(owner, sizeof(owner), "%s", o);
 		live_owner_is_us = !strcmp(o, "VITAFORGE");
 		owner_until = sceKernelGetProcessTimeWide() + 5000000ull;

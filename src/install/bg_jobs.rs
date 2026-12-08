@@ -113,6 +113,7 @@ pub fn write_strings(lang: crate::app::i18n::Language) {
         ("paused", "dl-phase-paused"),
         ("cancelled", "dl-phase-cancelled"),
         ("failed", "dl-phase-failed"),
+        ("pause_q", "bg-pause-question"),
     ];
     let body: String = keys.iter().map(|(key, id)| format!("{key}={}\n", lang.tr(id).replace('\n', " "))).collect();
     let target = Path::new(QUEUE_DIR).join("strings.txt");
@@ -230,9 +231,23 @@ pub fn native_ready(dir: &Path, now_unix: u64) -> bool {
     }
 }
 
+/// Millisecond stamp, never repeated: "Update all" queues several jobs in the same millisecond,
+/// and two jobs sharing an id would overwrite each other's files.
+fn unique_id(now_ms: u64) -> u64 {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut last = LAST.load(std::sync::atomic::Ordering::Acquire);
+    loop {
+        let id = now_ms.max(last + 1);
+        match LAST.compare_exchange(last, id, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire) {
+            Ok(_) => return id,
+            Err(seen) => last = seen,
+        }
+    }
+}
+
 fn enqueue_with(dir: &Path, job: &Job, bgdl: u8) -> Result<String> {
     std::fs::create_dir_all(dir).with_context(|| format!("couldn't create {}", dir.display()))?;
-    let id = format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis());
+    let id = format!("{:x}", unique_id(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64));
     let body = format!(
         "url={}\ndest={}\nextract_to={}\nname={}\nmd5={}\nkind={}\nsize={}\noverwrite={}\ncreated={}\nbgdl={}\ntitle_id={}\n",
         one_line(&job.url)?,
@@ -449,6 +464,14 @@ pub fn cleanup_orphaned_parts(queue_dir: &Path) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn job_ids_never_repeat_within_a_millisecond() {
+        let a = super::unique_id(1_000);
+        let b = super::unique_id(1_000);
+        let c = super::unique_id(999);
+        assert!(b > a && c > b, "same or earlier clock still moves forward: {a} {b} {c}");
+        assert!(super::unique_id(u64::MAX / 2) == u64::MAX / 2, "a later clock is used as is");
+    }
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {

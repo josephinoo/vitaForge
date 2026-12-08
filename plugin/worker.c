@@ -111,13 +111,13 @@ static int cancel_requested(void)
 
 static const char *Q; /* queue dir of the running tick (defined below) */
 /* Notification words in the app's language: the app writes <queue>/strings.txt, English if absent. */
-static struct { char dl[48], inst[48], done[48], ready[64], paused[48], cancelled[48], failed[48]; } S;
+static struct { char dl[48], pause_q[64], inst[48], done[48], ready[64], paused[48], cancelled[48], failed[48]; } S;
 static void load_strings(void)
 {
 	static char buf[1024];
 	char p[600];
 	strcpy(S.dl, "Downloading"); strcpy(S.inst, "Installing"); strcpy(S.done, "Installed");
-	strcpy(S.ready, "Open VitaForge to install"); strcpy(S.paused, "Paused");
+	strcpy(S.ready, "Open VitaForge to install"); strcpy(S.pause_q, "Pause download?"); strcpy(S.paused, "Paused");
 	strcpy(S.cancelled, "Cancelled"); strcpy(S.failed, "Failed");
 	if (!Q || cat(p, sizeof(p), Q, "strings.txt", "")) return;
 	int fd = plat_open(p, PLAT_R);
@@ -133,6 +133,7 @@ static void load_strings(void)
 	kv_get(buf, "paused", S.paused, sizeof(S.paused));
 	kv_get(buf, "cancelled", S.cancelled, sizeof(S.cancelled));
 	kv_get(buf, "failed", S.failed, sizeof(S.failed));
+	kv_get(buf, "pause_q", S.pause_q, sizeof(S.pause_q));
 }
 
 static const char *job_icon(void);
@@ -165,6 +166,7 @@ static void note(const char *phase, uint64_t have, uint64_t total, int force)
 	uint64_t now = plat_now();
 	if (!force && now == last_note) return;
 	last_note = now;
+	plat_keep_awake(); /* screen-off sleep killed the socket mid-download (2026-12-08) */
 	char sub[96], a[24], b[24];
 	unsigned pct = total ? (unsigned)(have * 100 / total) : 0;
 	if (total) {
@@ -172,7 +174,7 @@ static void note(const char *phase, uint64_t have, uint64_t total, int force)
 		fmt_size(b, sizeof(b), total);
 		plat_snprintf(sub, sizeof(sub), "%s %s / %s (%u%%)", phase, a, b, pct);
 	} else plat_snprintf(sub, sizeof(sub), "%s", phase);
-	notify_progress(C.job.name, sub, (float)pct, C.job.title_id, job_icon());
+	notify_progress(C.job.name, sub, (float)pct, C.job.title_id, S.pause_q);
 }
 static int dl_cb(uint64_t have, uint64_t total, void *u)
 {
@@ -463,6 +465,15 @@ int worker_tick(const char *qdir)
 	Q = qdir;
 	nfound = 0;
 	if (plat_list(qdir, scan_cb, NULL)) return 0;
+	/* oldest first: ids are increasing hex stamps, so shorter is older, then strcmp. The listing
+	 * order of ux0 is not creation order, and a game's data must run after its VPK. */
+	for (int i = 1; i < nfound; i++)
+		for (int j = i; j > 0; j--) {
+			size_t a = strlen(found[j - 1]), b = strlen(found[j]);
+			if (a < b || (a == b && strcmp(found[j - 1], found[j]) <= 0)) break;
+			char t[64];
+			memcpy(t, found[j], sizeof(t)); memcpy(found[j], found[j - 1], sizeof(t)); memcpy(found[j - 1], t, sizeof(t));
+		}
 	for (int i = 0; i < nfound; i++) {
 		if (is_done(found[i]) || load(qdir, found[i])) continue;
 		if (job_read(C.job_path, &C.job)) {

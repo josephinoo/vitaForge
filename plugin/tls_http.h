@@ -30,3 +30,5 @@ DaemonHttpStream* daemon_http_open(const char* url,
 
 int daemon_http_read(DaemonHttpStream* s, void* buf, size_t len);
 void daemon_http_close(DaemonHttpStream* s);
+/* the stream's socket, for sceNetSocketAbort from another thread; -1 if none */
+int daemon_http_sock(const DaemonHttpStream* s);

@@ -1,4 +1,5 @@
 /* Vita implementation of plat.h (runs inside SceShell, no libc). */
+#include <psp2/kernel/processmgr.h>
 #include "plat.h"
 #include <psp2/appmgr.h>
 #include <psp2/io/dirent.h>
@@ -170,3 +171,5 @@ int plat_thread_prio(int prio)
 	if (rc < 0) plat_log("thread prio refused", rc); /* stays where it was: only slower or faster */
 	return old;
 }
+
+void plat_keep_awake(void) { sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND); }

@@ -677,6 +677,8 @@ int daemon_http_read(DaemonHttpStream* s, void* buf, size_t len) {
     return r;
 }
 
+int daemon_http_sock(const DaemonHttpStream* s) { return s ? s->sock : -1; }
+
 void daemon_http_close(DaemonHttpStream* s) {
     if (!s) return;
     if (s->sock >= 0) {

@@ -107,6 +107,7 @@ int job_write(const char *path, const job_t *j)
 	n = put_s(buf, sizeof(buf), n, "name", j->name);     if (n < 0) return -1;
 	n = put_s(buf, sizeof(buf), n, "md5", j->md5);       if (n < 0) return -1;
 	n = put_s(buf, sizeof(buf), n, "kind", j->kind);     if (n < 0) return -1;
+	n = put_s(buf, sizeof(buf), n, "title_id", j->title_id); if (n < 0) return -1;
 	n = put_u(buf, sizeof(buf), n, "size", j->size);     if (n < 0) return -1;
 	n = put_u(buf, sizeof(buf), n, "overwrite", (uint64_t)j->overwrite); if (n < 0) return -1;
 	n = put_u(buf, sizeof(buf), n, "bgdl", (uint64_t)j->bgdl); if (n < 0) return -1;
@@ -144,4 +145,9 @@ int state_write(const char *path, const state_t *s)
 	n = put_u(buf, sizeof(buf), n, "updated", s->updated);                if (n < 0) return -1;
 	n = put_s(buf, sizeof(buf), n, "error", s->error);                    if (n < 0) return -1;
 	return atomic_write(path, buf, n);
+}
+
+const char *jobs_pick_owner(const char *title_id, int installed)
+{
+	return installed && title_id && strlen(title_id) == 9 ? title_id : "VITAFORGE";
 }

@@ -32,7 +32,7 @@ arm-vita-eabi-gcc $QM_DEF -std=gnu17 -Os -fno-builtin -ffunction-sections -fdata
   "$BSSL_OUT/libbearssl.a" $QM_LIBS \
   -lz -lSceLibKernel_stub_weak -lSceSysmem_stub_weak -lSceIofilemgr_stub_weak -lSceKernelThreadMgr_stub_weak \
   -lSceRtc_stub_weak -lSceNet_stub_weak -lSceSysmodule_stub_weak \
-  -lSceAppMgr_stub_weak -lScePromoterUtil_stub_weak -ltaihen_stub -lSceKernelModulemgr_stub_weak -lgcc
+  -lSceAppMgr_stub_weak -lSceProcessmgr_stub_weak -lScePromoterUtil_stub_weak -ltaihen_stub -lSceKernelModulemgr_stub_weak -lgcc
 
 arm-vita-eabi-strip -g $OUT/plugin.elf
 vita-elf-create -e exports.yml $OUT/plugin.elf $OUT/plugin.velf

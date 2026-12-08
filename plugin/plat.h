@@ -48,4 +48,7 @@ void     plat_log(const char *tag, int64_t value);
 #endif
 void    *plat_alloc(size_t n);
 void     plat_free(void *p);
+/* keeps the console from auto-suspending (screen-off idle timer) while a job runs */
+void plat_keep_awake(void);
+
 #endif
