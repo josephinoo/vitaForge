@@ -131,6 +131,9 @@ static int join(const char *dir, const char *name, const char *suffix)
 static void *zalloc_cb(void *o, unsigned items, unsigned size) { (void)o; return plat_alloc((size_t)items * size); }
 static void zfree_cb(void *o, void *p) { (void)o; plat_free(p); }
 
+uint32_t zipx_files;
+uint64_t zipx_meta_us;
+static struct { unsigned char *in, *out; z_stream zs; int zready; } X;
 static char made_dir[512]; /* the last parent made, so its files skip mkdir_p */
 
 static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
@@ -168,41 +171,29 @@ static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
 	int64_t data = (int64_t)e->lho + 30 + u16(lh + 26) + u16(lh + 28);
 	if (plat_seek(fd, data, 0) < 0) return ZIPX_E_IO;
 
+	if (e->method != 0 && e->method != 8) return ZIPX_E_FORMAT;
+	uint64_t m0 = plat_us();
 	int out = plat_open(part_path, PLAT_W);
+	zipx_meta_us += plat_us() - m0;
 	if (out < 0) return ZIPX_E_IO;
-	unsigned char *in_buf = (unsigned char *)plat_alloc(CHUNK);
-	unsigned char *out_buf = (unsigned char *)plat_alloc(CHUNK);
-	if (!in_buf || !out_buf) {
-		plat_free(in_buf);
-		plat_free(out_buf);
-		plat_close(out);
-		plat_remove(part_path);
-		return ZIPX_E_IO;
-	}
+	unsigned char *in_buf = X.in, *out_buf = X.out;
 	int rc = ZIPX_OK;
 	uint32_t crc = (uint32_t)crc32(0L, Z_NULL, 0);
 	uint64_t left = e->csize, wrote = 0;
-	z_stream zs;
-	int zinit = 0;
-	memset(&zs, 0, sizeof(zs));
+	z_stream zs_dummy, *zsp = &zs_dummy;
 	if (e->method == 8) {
-		zs.zalloc = zalloc_cb;
-		zs.zfree = zfree_cb;
-		if (inflateInit2(&zs, -15) != Z_OK) {
-			plat_free(in_buf);
-			plat_free(out_buf);
-			plat_close(out);
-			plat_remove(part_path);
-			return ZIPX_E_IO;
-		}
-		zinit = 1;
-	} else if (e->method != 0) {
-		plat_free(in_buf);
-		plat_free(out_buf);
-		plat_close(out);
-		plat_remove(part_path);
-		return ZIPX_E_FORMAT;
-	}
+		/* one inflater for the whole zip: a kernel memblock alloc/free per file (state, window,
+		 * two 64 KB buffers) was most of a small file's cost inside SceShell (2026-12-08) */
+		if (!X.zready) {
+			memset(&X.zs, 0, sizeof(X.zs));
+			X.zs.zalloc = zalloc_cb;
+			X.zs.zfree = zfree_cb;
+			if (inflateInit2(&X.zs, -15) != Z_OK) { plat_close(out); plat_remove(part_path); return ZIPX_E_IO; }
+			X.zready = 1;
+		} else if (inflateReset(&X.zs) != Z_OK) { plat_close(out); plat_remove(part_path); return ZIPX_E_IO; }
+		zsp = &X.zs;
+	} else memset(&zs_dummy, 0, sizeof(zs_dummy));
+#define zs (*zsp)
 
 	int stream_end = 0;
 	while (rc == ZIPX_OK && !stream_end && (left > 0 || (e->method == 8 && zs.avail_in))) {
@@ -240,14 +231,20 @@ static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
 			} while (zs.avail_in || !zs.avail_out);
 		}
 	}
-	if (zinit) inflateEnd(&zs);
-	plat_free(in_buf);
-	plat_free(out_buf);
+#undef zs
+	m0 = plat_us();
 	plat_close(out);
+	zipx_meta_us += plat_us() - m0;
 	if (rc == ZIPX_OK && (wrote != e->usize || crc != e->crc)) rc = ZIPX_E_CRC;
 	if (rc != ZIPX_OK) { plat_remove(part_path); return rc; }
-	if (overwrite) plat_remove(final_path);
-	if (plat_rename(part_path, final_path)) { plat_remove(part_path); return ZIPX_E_IO; }
+	m0 = plat_us();
+	zipx_files++;
+	/* rename first: most data files are new, and a remove per file was one more ux0 op */
+	if (plat_rename(part_path, final_path)) {
+		if (overwrite) plat_remove(final_path);
+		if (!overwrite || plat_rename(part_path, final_path)) { plat_remove(part_path); return ZIPX_E_IO; }
+	}
+	zipx_meta_us += plat_us() - m0;
 	*done += wrote;
 	return ZIPX_OK;
 }
@@ -297,6 +294,12 @@ int zipx_extract(const char *zip_path, const char *dest_dir, int overwrite, zipx
 	}
 	/* pass 2: extract */
 	made_dir[0] = 0;
+	memset(&X, 0, sizeof(X));
+	if (rc == ZIPX_OK) {
+		X.in = (unsigned char *)plat_alloc(CHUNK);
+		X.out = (unsigned char *)plat_alloc(CHUNK);
+		if (!X.in || !X.out) rc = ZIPX_E_IO;
+	}
 	uint64_t done = 0;
 	for (uint64_t i = 0, off = (uint64_t)cd; rc == ZIPX_OK && i < count; i++) {
 		rc = read_entry(fd, (int64_t)off, &e);
@@ -307,6 +310,10 @@ int zipx_extract(const char *zip_path, const char *dest_dir, int overwrite, zipx
 		 * of thousands of them must still yield and stay cancellable */
 		if (rc == ZIPX_OK && cb && cb(done, total, user)) rc = ZIPX_E_CANCEL;
 	}
+	if (X.zready) inflateEnd(&X.zs);
+	plat_free(X.in);
+	plat_free(X.out);
+	memset(&X, 0, sizeof(X));
 	plat_close(fd);
 	return rc;
 }

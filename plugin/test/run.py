@@ -161,6 +161,18 @@ rc, _ = run2(zp, d, 1, "count", {"PLAT_WRITE_FAIL_AFTER": "100000"})
 check("card full mid-entry: io error (-1)", rc == -1)
 check("card full mid-entry: old file intact, no .vfpart", open(d + "/keep.bin", "rb").read() == b"old data" and not vfparts(d))
 
+# many small files share one inflater and one pair of buffers: each must still come out whole,
+# mixed stored/deflated, and an overwrite of existing files must replace them
+small = [(f"d{i % 7}/f{i}.bin", bytes((i * 13 + j) % 256 for j in range(i % 900))) for i in range(600)]
+for label, method in [("many deflate", zipfile.ZIP_DEFLATED), ("many stored", zipfile.ZIP_STORED)]:
+    zp = mk(label.replace(" ", "_"), small, method)
+    d = os.path.join(root, "out_" + label.replace(" ", "_"))
+    ok = run(zp, d) == 0 and all(open(os.path.join(d, n), "rb").read() == b for n, b in small)
+    check(f"{label}: 600 small files intact", ok and not vfparts(d))
+    for n, _ in small[:50]: open(os.path.join(d, n), "wb").write(b"stale")
+    ok = run(zp, d, 1) == 0 and all(open(os.path.join(d, n), "rb").read() == b for n, b in small)
+    check(f"{label}: overwrite replaces existing files", ok and not vfparts(d))
+
 # a CRC failure on an update keeps the old file too
 zp = mk("crc_ow", [("c.bin", big)], zipfile.ZIP_STORED)
 raw = bytearray(open(zp, "rb").read()); raw[100] ^= 0xFF; open(zp, "wb").write(raw)

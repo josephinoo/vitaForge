@@ -28,5 +28,9 @@ int zipx_extract(const char *zip_path, const char *dest_dir, int overwrite,
 int zipx_top_names(const char *zip_path, void (*cb)(const char *name, void *u), void *u);
 
 /* 1 if the entry name is safe to join under a destination directory. */
+/* perf counters for the worker log: files written, and us in open+close+rename */
+extern uint32_t zipx_files;
+extern uint64_t zipx_meta_us;
+
 int zipx_name_ok(const char *name, uint32_t len);
 #endif

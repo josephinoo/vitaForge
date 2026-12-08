@@ -202,6 +202,10 @@ static void ex_perf(uint64_t done)
 	plat_log("perf ex slowest slice ms", (int64_t)(X.slowest / 1000));
 	plat_log("perf ex slices", X.calls);
 	plat_log("perf ex KB written", (int64_t)((done - X.bytes0) >> 10));
+	plat_log("perf ex files", zipx_files);
+	plat_log("perf ex open+close+rename ms", (int64_t)(zipx_meta_us / 1000));
+	zipx_files = 0;
+	zipx_meta_us = 0;
 	uint64_t keep = X.last;
 	memset(&X, 0, sizeof(X));
 	X.win = now; X.last = keep; X.bytes0 = done;
@@ -231,7 +235,10 @@ static int ex_cb(uint64_t done, uint64_t total, void *u)
 		uint32_t floor_ms = strcmp(C.job.kind, "data") ? 8 : 4;
 		/* cap 250 ms, not 50: slices of many small files run 100-200 ms, and a 50 ms cap
 		 * still left the card busy 65% of the time (2026-12-07); cancel waits at most this */
-		plat_sleep_ms(worked < floor_ms ? floor_ms : worked > 250 ? 250 : worked);
+		/* rest twice the slice: at 1x the card was busy 50% of the time and the shell still
+		 * crawled under a data zip of small files (perf log 2026-12-08) */
+		worked *= 2;
+		plat_sleep_ms(worked < floor_ms ? floor_ms : worked > 500 ? 500 : worked);
 	}
 	X.last = plat_us();
 	X.sleeps += X.last - t2;
