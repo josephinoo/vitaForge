@@ -219,7 +219,7 @@ int vpk_install(const char *vpk_path, zipx_progress cb, void *user, char tid[16]
 	rm_tree(VPK_STAGE, 0);
 	sceIoMkdir(VPK_STAGE, 0777);
 	plat_log("vpk extract start", 0);
-	int rc = zipx_extract(vpk_path, VPK_STAGE, 1, cb, user);
+	int rc = zipx_extract(vpk_path, VPK_STAGE, ZIPX_DIRECT, cb, user); /* a fresh stage folder */
 	plat_log("vpk extract done", rc);
 	if (rc) {
 		rm_tree(VPK_STAGE, 0);

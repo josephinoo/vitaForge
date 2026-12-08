@@ -13,6 +13,10 @@ enum {
 };
 
 /* Called after every chunk; return non-zero to cancel. */
+/* overwrite = ZIPX_DIRECT: write each file under its final name, no .vfpart + rename. Only for a
+ * job that re-extracts everything when retried: a cut file is left truncated, not the old one. */
+enum { ZIPX_DIRECT = 2 };
+
 typedef int (*zipx_progress)(uint64_t done, uint64_t total, void *user);
 
 /* Extracts `zip_path` under `dest_dir` (created if missing).

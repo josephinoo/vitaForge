@@ -235,10 +235,9 @@ static int ex_cb(uint64_t done, uint64_t total, void *u)
 		uint32_t floor_ms = strcmp(C.job.kind, "data") ? 8 : 4;
 		/* cap 250 ms, not 50: slices of many small files run 100-200 ms, and a 50 ms cap
 		 * still left the card busy 65% of the time (2026-12-07); cancel waits at most this */
-		/* rest twice the slice: at 1x the card was busy 50% of the time and the shell still
-		 * crawled under a data zip of small files (perf log 2026-12-08) */
-		worked *= 2;
-		plat_sleep_ms(worked < floor_ms ? floor_ms : worked > 500 ? 500 : worked);
+		/* 1x again: the shell crawled from ~850 ms of .vfpart/rename per file, gone since direct
+		 * writes (2026-12-08); 2x then made a data install crawl instead */
+		plat_sleep_ms(worked < floor_ms ? floor_ms : worked > 250 ? 250 : worked);
 	}
 	X.last = plat_us();
 	X.sleeps += X.last - t2;
@@ -352,7 +351,9 @@ static int extract_job(int vpk, char tid[16])
 	int prev = plat_thread_prio(PLAT_PRIO_EXTRACT);
 	uint64_t t0 = plat_us();
 	int rc = vpk ? vpk_install(C.job.dest, ex_cb, NULL, tid)
-	             : zipx_extract(C.job.dest, C.job.extract_to, C.job.overwrite, ex_cb, NULL);
+	             : zipx_extract(C.job.dest, C.job.extract_to,
+	                            /* data re-extracts everything on retry (overwrite=1): no .vfpart */
+	                            C.job.overwrite ? ZIPX_DIRECT : 0, ex_cb, NULL);
 	plat_thread_prio(prev);
 	plat_log("perf ex total s", (int64_t)((plat_us() - t0) / 1000000u));
 	plat_log("perf ex rc", rc);

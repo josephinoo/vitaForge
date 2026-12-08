@@ -164,7 +164,10 @@ static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
 	strcpy(final_path, path_buf);
 	if (join(dir, name_buf, ".vfpart")) return ZIPX_E_PATH;
 	char part_path[sizeof(path_buf)];
-	strcpy(part_path, path_buf);
+	/* ZIPX_DIRECT: straight into the final name, as playstation-shell-companion does. A data zip put
+	 * 3215 files in one folder, and on ux0 every create/rename/remove walks the whole folder:
+	 * .vfpart + rename (+ remove on overwrite) cost ~850 ms a file (perf log 2026-12-08) */
+	strcpy(part_path, overwrite == ZIPX_DIRECT ? final_path : path_buf);
 
 	unsigned char lh[30];
 	if (read_at(fd, (int64_t)e->lho, lh, 30) || u32(lh) != 0x04034b50) return ZIPX_E_FORMAT;
@@ -239,6 +242,7 @@ static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
 	if (rc != ZIPX_OK) { plat_remove(part_path); return rc; }
 	m0 = plat_us();
 	zipx_files++;
+	if (overwrite == ZIPX_DIRECT) { *done += wrote; return ZIPX_OK; }
 	/* rename first: most data files are new, and a remove per file was one more ux0 op */
 	if (plat_rename(part_path, final_path)) {
 		if (overwrite) plat_remove(final_path);
@@ -271,26 +275,35 @@ int zipx_extract(const char *zip_path, const char *dest_dir, int overwrite, zipx
 		if (!zipx_name_ok(name_buf, e.name_len)) { rc = ZIPX_E_PATH; break; }
 		total += e.usize;
 		if (join(dest_dir, name_buf, "")) { rc = ZIPX_E_PATH; break; }
-		int64_t old = plat_file_size(path_buf);
-		if (old < 0) grow += e.usize;
-		else if (overwrite) {
-			uint64_t o = (uint64_t)old, both = o < e.usize ? o : e.usize;
-			if (e.usize > o) grow += e.usize - o;
-			if (both > headroom) headroom = both;
-		}
 		off += e.next_off_delta;
-		/* a stat per entry (~26 ms each on ux0 under load: 64 of them made a 1.7 s slice):
-		 * a big index must yield often too (nothing written yet, done stays 0) */
-		if ((i & 7) == 7 && cb && cb(0, 0, user)) rc = ZIPX_E_CANCEL;
+		if ((i & 255) == 255 && cb && cb(0, 0, user)) rc = ZIPX_E_CANCEL;
 	}
+	int64_t free_b = -1;
 	if (rc == ZIPX_OK) {
 		if (plat_mkdir_p(dest_dir)) rc = ZIPX_E_IO;
-		else {
-			int64_t free_b = plat_free_space(dest_dir);
-			uint64_t need = grow + headroom;
-			if (free_b < 0) plat_log("zipx free space unknown", free_b);
-			else if ((uint64_t)free_b < need + need / 50 + 1048576) rc = ZIPX_E_SPACE;
+		else free_b = plat_free_space(dest_dir);
+		if (free_b < 0) plat_log("zipx free space unknown", free_b);
+	}
+	/* the exact need stats every entry's old file: ~130 ms+ each on ux0, minutes for a data zip
+	 * of thousands (perf log 2026-12-08: 5 min, 0 bytes written). Only when the whole size won't fit. */
+	if (rc == ZIPX_OK && free_b >= 0 && (uint64_t)free_b < total + total / 50 + 1048576) {
+		for (uint64_t i = 0, off = (uint64_t)cd; rc == ZIPX_OK && i < count; i++) {
+			rc = read_entry(fd, (int64_t)off, &e);
+			if (rc) break;
+			off += e.next_off_delta;
+			if (join(dest_dir, name_buf, "")) { rc = ZIPX_E_PATH; break; }
+			int64_t old = plat_file_size(path_buf);
+			if (old < 0) grow += e.usize;
+			else if (overwrite) {
+				uint64_t o = (uint64_t)old, both = o < e.usize ? o : e.usize;
+				if (e.usize > o) grow += e.usize - o;
+				if (both > headroom) headroom = both;
+			}
+			/* a stat per entry: a big index must yield often too (nothing written yet) */
+			if ((i & 7) == 7 && cb && cb(0, 0, user)) rc = ZIPX_E_CANCEL;
 		}
+		uint64_t need = grow + headroom;
+		if (rc == ZIPX_OK && (uint64_t)free_b < need + need / 50 + 1048576) rc = ZIPX_E_SPACE;
 	}
 	/* pass 2: extract */
 	made_dir[0] = 0;

@@ -144,7 +144,9 @@ check("many entries: cancel stops within a few entries", rc == -6 and len(writte
 
 # the index pass over a huge directory must yield too (no writes there, done stays 0)
 rc, calls = run2(zp, os.path.join(root, "out_many_scan"), 0, "cancel1")
-check("index pass: yields every few entries (a stat each cost 26 ms on hardware)", run2(zp, os.path.join(root, "out_many_cnt"), 0, "count")[1] >= 2200 + 2200 // 8)
+check("index pass: no per-entry stats when the whole zip fits", run2(zp, os.path.join(root, "out_many_cnt"), 0, "count")[1] < 2200 + 2200 // 8)
+# tight on space: the exact pass stats every entry and must yield every few (26-130 ms each on hardware)
+check("index pass: tight space stats and yields every few entries", run2(zp, os.path.join(root, "out_many_tight"), 0, "count", {"PLAT_FREE": "1"})[1] >= 2200 // 8)
 check("index pass: cancellable before anything is written", rc == -6 and not os.path.exists(os.path.join(root, "out_many_scan/m")))
 
 # the made-dir cache must not skip a directory when entries alternate between folders
@@ -172,6 +174,17 @@ for label, method in [("many deflate", zipfile.ZIP_DEFLATED), ("many stored", zi
     for n, _ in small[:50]: open(os.path.join(d, n), "wb").write(b"stale")
     ok = run(zp, d, 1) == 0 and all(open(os.path.join(d, n), "rb").read() == b for n, b in small)
     check(f"{label}: overwrite replaces existing files", ok and not vfparts(d))
+
+# direct mode (data jobs, VPK stage): final names only, never a .vfpart, existing files replaced
+zp = mk("direct", small)
+d = os.path.join(root, "out_direct")
+check("direct: 600 small files intact", run(zp, d, 2) == 0 and all(open(os.path.join(d, n), "rb").read() == b for n, b in small) and not vfparts(d))
+for n, _ in small[:50]: open(os.path.join(d, n), "wb").write(b"stale")
+check("direct: overwrite replaces existing files", run(zp, d, 2) == 0 and all(open(os.path.join(d, n), "rb").read() == b for n, b in small))
+zp = mk("direct_crc", [("c.bin", big)], zipfile.ZIP_STORED)
+raw = bytearray(open(zp, "rb").read()); raw[100] ^= 0xFF; open(zp, "wb").write(raw)
+d = os.path.join(root, "out_direct_crc")
+check("direct: CRC failure leaves no broken file", run(zp, d, 2) == -5 and not os.path.exists(d + "/c.bin"))
 
 # a CRC failure on an update keeps the old file too
 zp = mk("crc_ow", [("c.bin", big)], zipfile.ZIP_STORED)
