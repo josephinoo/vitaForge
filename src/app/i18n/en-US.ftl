@@ -506,3 +506,5 @@ dl-plugin-missing = Plugin not installed
 dl-left = { $time } left
 dl-tile-active = { $n } active
 dl-tile-failed = { $n } failed
+bg-downloads-in-development = Background downloads are in development. For now installs run inside the app.
+bg-downloads-in-development-short = In development

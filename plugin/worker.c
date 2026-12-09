@@ -157,6 +157,30 @@ static int verify_md5(const char *path)
 /* Returns when the job reached a terminal state, was paused, or was cancelled. */
 static const char *Q; /* queue dir of the running tick */
 
+/* A data job "<key>_data.zip" belongs to the VPK job "<key>.vpk" of the same app.
+ * Its data is extracted only after that VPK installed, so a failed update never
+ * leaves new data beside the old app. 0 = go, 1 = wait, -1 = the VPK failed. */
+static int sibling_vpk(void)
+{
+	static job_t sj;
+	static state_t ss;
+	char want[512], p[600];
+	size_t n = strlen(C.job.dest), suf = strlen("_data.zip");
+	if (strcmp(C.job.kind, "data") || n <= suf || strcmp(C.job.dest + n - suf, "_data.zip")) return 0;
+	if (n - suf + 5 > sizeof(want)) return 0;
+	memcpy(want, C.job.dest, n - suf);
+	memcpy(want + n - suf, ".vpk", 5);
+	for (int i = 0; i < nfound; i++) {
+		if (!strcmp(found[i], C.id) || cat(p, sizeof(p), Q, found[i], ".job")) continue;
+		if (job_read(p, &sj) || strcmp(sj.kind, "vpk") || strcmp(sj.dest, want)) continue;
+		if (cat(p, sizeof(p), Q, found[i], ".state") || state_read(p, &ss)) return 1;
+		if (ss.status == JS_COMPLETED) return 0;
+		if (ss.status == JS_FAILED || ss.status == JS_CANCELLED) return -1;
+		return 1;
+	}
+	return 0; /* no paired VPK (download-only, or already forgotten) */
+}
+
 static void run(void)
 {
 	char part[600], tid[16] = { 0 };
@@ -195,6 +219,9 @@ static void run(void)
 		if (v) { plat_remove(C.job.dest); set(JS_FAILED, v < 0 ? "couldn't read the download" : "md5 mismatch: download is corrupt"); return; }
 	}
 	if (!strcmp(C.job.kind, "data")) {
+		int sib = sibling_vpk();
+		if (sib > 0) { set(JS_QUEUED, NULL); return; } /* worker_tick re-checks it */
+		if (sib < 0) { plat_remove(C.job.dest); set(JS_FAILED, "app install failed: data not extracted"); return; }
 		set(JS_EXTRACTING, NULL);
 		int rc = zipx_extract(C.job.dest, C.job.extract_to, C.job.overwrite, ex_cb, NULL);
 		if (rc == ZIPX_E_CANCEL) goto interrupted;
@@ -261,6 +288,10 @@ int worker_tick(const char *qdir)
 		}
 		if (C.job.bgdl && plat_file_size(C.job.dest) < 0) { /* the shell is still downloading it */
 			if (C.st.status != JS_DOWNLOADING) set(JS_DOWNLOADING, NULL);
+			continue;
+		}
+		if (plat_file_size(C.job.dest) >= 0 && sibling_vpk() > 0) { /* downloaded, waiting for its app */
+			if (C.st.status != JS_QUEUED) set(JS_QUEUED, NULL);
 			continue;
 		}
 		run();

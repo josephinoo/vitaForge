@@ -1146,7 +1146,7 @@ async fn try_queue_native_bg_vita(
     vpk_size_hint: u64,
     data_plan: Option<&(&str, PathBuf)>,
 ) -> Result<bool> {
-    let bg_mode = crate::data::settings::load().bg_download_mode;
+    let bg_mode = crate::data::settings::bg_download_mode();
     if bg_mode == crate::data::settings::BackgroundDownloadMode::Off {
         log_file("bgdl fallback: BackgroundDownloadMode is Off");
         return Ok(false);
@@ -1270,7 +1270,7 @@ pub async fn try_queue_native_bg_rom(
     extract_dir: Option<&Path>,
     icon_url: Option<&str>,
 ) -> Result<bool> {
-    let bg_mode = crate::data::settings::load().bg_download_mode;
+    let bg_mode = crate::data::settings::bg_download_mode();
     if bg_mode == crate::data::settings::BackgroundDownloadMode::Off {
         log_file("bgdl rom fallback: BackgroundDownloadMode is Off");
         return Ok(false);
@@ -1401,8 +1401,8 @@ async fn run_vita(
         }
     }
     let mut deferred_md5 = None;
-    if let Some((data_url, data_dest)) = &data_plan {
-        deferred_md5 = stage_data_and_vpk(data_url, data_dest, &temp_data_path(entry), &url, defer, tx, cancel).await?;
+    if let Some((data_url, _)) = &data_plan {
+        deferred_md5 = stage_data_and_vpk(data_url, &temp_data_path(entry), &url, defer, tx, cancel).await?;
         log_file(if defer { "game data downloaded, extracting after promote" } else { "game data staged, extracting the vpk" });
     } else {
         download(&url, Path::new(TEMP_VPK), tx, cancel).await?;
@@ -1428,6 +1428,13 @@ async fn run_vita(
     if url == entry.download_url {
         check_digest(entry, Path::new(EXTRACT_DIR)).await?;
     }
+    // Like PSVitaAlive: never hand the promoter a package that would replace a working app with a broken one.
+    for required in SELF_KEY_FILES {
+        if !Path::new(EXTRACT_DIR).join(required).is_file() {
+            let _ = std::fs::remove_dir_all(EXTRACT_DIR);
+            bail!("the package has no {required}; the installed app was left untouched");
+        }
+    }
     installed::stamp_pending_install(
         &installed::index_key(entry),
         &entry.hash,
@@ -1447,6 +1454,16 @@ async fn run_vita(
         let _ = std::fs::remove_dir_all(EXTRACT_DIR);
         bail!("the system didn't accept the package");
     }
+    if let (false, Some((_, data_dest))) = (defer, &data_plan) {
+        let stage = PathBuf::from(DATA_STAGE_DIR);
+        let dest = data_dest.clone();
+        tokio::task::spawn_blocking(move || move_tree(&stage, &dest))
+            .await
+            .context("the data move worker crashed")?
+            .context("the app is installed, but its game data couldn't be moved into place")?;
+        let _ = std::fs::remove_dir_all(DATA_STAGE_DIR);
+        log_file("staged game data moved into place");
+    }
     if let (Some(md5), Some((_, data_dest))) = (deferred_md5, &data_plan) {
         extract_after_promote(&temp_data_path(entry), data_dest, md5, tx, cancel).await?;
         // The data may have replaced the asset or its stamp, so stamp again, last.
@@ -1455,6 +1472,26 @@ async fn run_vita(
         }
     }
     Ok(Progress::Done)
+}
+/// Moves every file under `from` into `to`, replacing same-named files. Whole
+/// folders are renamed when absent at the target; copy is the cross-device fallback.
+fn move_tree(from: &Path, to: &Path) -> Result<()> {
+    std::fs::create_dir_all(to).with_context(|| format!("couldn't create {}", to.display()))?;
+    for item in std::fs::read_dir(from)? {
+        let item = item?;
+        let (src, dst) = (item.path(), to.join(item.file_name()));
+        if item.file_type()?.is_dir() {
+            if dst.is_dir() || std::fs::rename(&src, &dst).is_err() {
+                move_tree(&src, &dst)?;
+            }
+        } else {
+            let _ = std::fs::remove_file(&dst);
+            if std::fs::rename(&src, &dst).is_err() {
+                copy_over(&src, &dst)?;
+            }
+        }
+    }
+    Ok(())
 }
 /// Compares the unpacked eboot with the digest the catalog published, so a
 /// corrupt or swapped download is refused before it replaces a working app.
@@ -1488,7 +1525,6 @@ async fn check_digest(entry: &AppEntry, dir: &Path) -> Result<()> {
 }
 async fn stage_data_and_vpk(
     data_url: &str,
-    data_dest: &Path,
     dest: &Path,
     vpk_url: &str,
     defer: bool,
@@ -1526,7 +1562,9 @@ async fn stage_data_and_vpk(
         return Ok(Some(md5));
     }
     let extract_started = std::time::Instant::now();
-    let extract_task = spawn_data_extract(dest, data_dest, md5, tx, cancel);
+    // Staged, not extracted over ux0:data: a failed VPK must not leave new data beside the old app.
+    let _ = std::fs::remove_dir_all(DATA_STAGE_DIR);
+    let extract_task = spawn_data_extract(dest, Path::new(DATA_STAGE_DIR), md5, tx, cancel);
     // Overlap VPK network download with Game Data ZIP extraction on disk
     let vpk_res = download(vpk_url, Path::new(TEMP_VPK), tx, cancel).await;
     log_file(&format!("vpk download {}, waiting for game data", if vpk_res.is_ok() { "ok" } else { "failed" }));
@@ -2237,6 +2275,22 @@ mod tests {
         check_free_space, parse_plugin_plan, required_bytes, separate_downloads, sanitize_data_dest, transfer_detail,
         validated_tai_path,
     };
+    #[test]
+    fn move_tree_merges_into_existing_data() {
+        let root = std::env::temp_dir().join(format!("vf_move_tree_{}", std::process::id()));
+        let (stage, dest) = (root.join("stage"), root.join("dest"));
+        std::fs::create_dir_all(stage.join("game/new")).unwrap();
+        std::fs::create_dir_all(dest.join("game")).unwrap();
+        std::fs::write(stage.join("game/a.bin"), "new").unwrap();
+        std::fs::write(stage.join("game/new/b.bin"), "b").unwrap();
+        std::fs::write(dest.join("game/a.bin"), "old").unwrap();
+        std::fs::write(dest.join("game/save.dat"), "keep").unwrap();
+        super::move_tree(&stage, &dest).unwrap();
+        assert_eq!(std::fs::read_to_string(dest.join("game/a.bin")).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(dest.join("game/new/b.bin")).unwrap(), "b");
+        assert_eq!(std::fs::read_to_string(dest.join("game/save.dat")).unwrap(), "keep");
+        let _ = std::fs::remove_dir_all(&root);
+    }
     #[test]
     fn shows_percent_and_eta_once_there_is_history() {
         assert_eq!(transfer_detail(5 * 1024 * 1024, Some(10 * 1024 * 1024), 10), "50% · 5.0/10.0 MiB · 0.50 MiB/s · ~0:10 left");

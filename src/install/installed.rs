@@ -667,6 +667,12 @@ fn scan(
                     hash_state(key, app_dir, &entry.hash, &entry.hash2) == InstallState::Installed
                 }) {
                     InstallState::Installed
+                } else if effective_version.is_some_and(|installed| {
+                    entries.iter().any(|entry| version_is_current(installed, &entry.catalog_version))
+                }) {
+                    // Like PSVitaAlive: a digest mismatch with a version that is already current
+                    // (local or self-built eboot) is never offered as an update or downgrade.
+                    InstallState::Installed
                 } else {
                     InstallState::Outdated
                 }
@@ -764,6 +770,10 @@ fn comparable_parts(installed: &str, catalog: &str) -> Option<(Vec<u64>, Vec<u64
     let b = parse(&b_segs, is_sfo_tenth(catalog) && a_single_minor)?;
     let looks_like_date = |nums: &[u64]| nums.first().is_some_and(|&first| first >= 1000);
     (looks_like_date(&a) == looks_like_date(&b)).then_some((a, b))
+}
+/// True only when both versions parse and the installed one is equal or newer.
+fn version_is_current(installed: &str, catalog: &str) -> bool {
+    comparable_parts(installed, catalog).is_some_and(|(a, b)| a >= b)
 }
 pub fn version_is_older(installed: &str, catalog: &str) -> bool {
     comparable_parts(installed, catalog).is_some_and(|(a, b)| a < b)
@@ -1027,8 +1037,16 @@ mod tests {
     use super::{
         HASH_CACHE_DIR, InstallState, compare, count_states, format_ymd, hash_file_path,
         hash_state, md5_file, read_hash_file, resolve_version,
-        version_is_older,
+        version_is_current, version_is_older,
     };
+    #[test]
+    fn current_needs_a_comparable_equal_or_newer_version() {
+        assert!(version_is_current("0.1.18", "0.1.18"));
+        assert!(version_is_current("1.2", "1.1"));
+        assert!(!version_is_current("1.1", "1.2"));
+        assert!(!version_is_current("nightly", "1.2"));
+        assert!(!version_is_current("01.00", "0.5"));
+    }
     use std::collections::HashMap;
     #[test]
     fn resolve_version_prefers_newer_sfo_in_same_format() {

@@ -844,6 +844,7 @@ fn throttle_delay(headers: &reqwest::header::HeaderMap) -> Duration {
         .unwrap_or(DEFAULT_THROTTLE)
 }
 async fn fetch_bytes(url: &str) -> FetchOutcome {
+    let url = &*crate::data::api::rebase_url(url);
     let mut request = crate::net::client().get(url);
     if !url.contains("wsrv.nl") {
         request = request.header("X-Client-ID", crate::data::client_id::get());

@@ -1767,6 +1767,10 @@ impl App {
                 }
                 return Ok(());
             }
+            Some(Row::BgDownloadMode | Row::BgDownloadPlugin) if !crate::data::settings::BG_DOWNLOADS_AVAILABLE => {
+                self.tai_notice = Some(self.lang.tr("bg-downloads-in-development"));
+                return Ok(());
+            }
             Some(Row::BgDownloadMode) => {
                 use crate::data::settings::BackgroundDownloadMode;
                 use crate::install::bg_plugin::{self, PluginStatus};

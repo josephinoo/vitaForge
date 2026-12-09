@@ -3,8 +3,39 @@ use super::{AppEntry, Category, Platform};
 use serde::{Deserialize, Deserializer};
 // The real server URL comes from SERVER_URL (.env, git-ignored) at build time; none lives in the source.
 const DEFAULT_API_URL: &str = "http://127.0.0.1:3000/api/v1";
-pub fn api_url() -> &'static str {
+static ON_FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn primary_url() -> &'static str {
     option_env!("SERVER_URL").unwrap_or(DEFAULT_API_URL)
+}
+/// SERVER_URL (CDN link) first; once it fails, SERVER_URL_FALLBACK (direct IP) for the rest of the session.
+pub fn api_url() -> &'static str {
+    match option_env!("SERVER_URL_FALLBACK") {
+        Some(fallback) if ON_FALLBACK.load(std::sync::atomic::Ordering::Relaxed) => fallback,
+        _ => primary_url(),
+    }
+}
+/// Called when a request to the primary failed; true if there is a fallback to retry against.
+pub fn switch_to_fallback() -> bool {
+    let Some(fallback) = option_env!("SERVER_URL_FALLBACK") else { return false };
+    if !ON_FALLBACK.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        crate::install::log_file(&format!("server {} failed; switching to {fallback}", primary_url()));
+    }
+    true
+}
+fn origin(url: &str) -> &str {
+    url.find("://")
+        .map(|scheme_end| scheme_end + 3)
+        .and_then(|host_start| url[host_start..].find('/').map(|slash| host_start + slash))
+        .map(|host_end| &url[..host_end])
+        .unwrap_or(url)
+}
+/// Image URLs cached with the primary origin are fetched from the fallback once switched.
+pub fn rebase_url(url: &str) -> std::borrow::Cow<'_, str> {
+    let (from, to) = (origin(primary_url()), origin(api_url()));
+    match url.strip_prefix(from) {
+        Some(rest) if from != to => format!("{to}{rest}").into(),
+        _ => url.into(),
+    }
 }
 fn endpoint(path: &str) -> String {
     format!("{}{path}", api_url().trim_end_matches('/'))
@@ -559,6 +590,7 @@ async fn fetch_remote_version_with_retry() -> anyhow::Result<CatalogVersionInfo>
         Ok(info) => Ok(info),
         Err(first) => {
             eprintln!("catalog version failed ({first:#}); retrying once…");
+            switch_to_fallback();
             tokio::time::sleep(std::time::Duration::from_millis(400)).await;
             fetch_remote_version().await
         }
@@ -581,6 +613,7 @@ async fn download_snapshot() -> anyhow::Result<Vec<AppEntry>> {
         Ok(entries) => Ok(entries),
         Err(first) => {
             eprintln!("catalog snapshot failed ({first:#}); retrying once…");
+            switch_to_fallback();
             tokio::time::sleep(std::time::Duration::from_millis(800)).await;
             download_snapshot_once().await
         }

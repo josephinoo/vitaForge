@@ -934,17 +934,10 @@ pub(crate) fn install_progress_modal_opt(
 ) {
     let finished = job.is_finished();
     if dimmed && !finished {
-        egui::Area::new(egui::Id::new("dim_saver_backdrop"))
-            .fixed_pos(egui::pos2(0.0, 0.0))
-            .order(egui::Order::Middle)
-            .show(ctx, |ui| {
-                let screen_rect = ctx.screen_rect();
-                let (bg, _) = ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
-                ui.painter().rect_filled(bg, 0.0, egui::Color32::from_rgb(0, 0, 0));
-            });
-    } else {
-        paint_modal_scrim(ctx);
+        saver_screen(ctx, job);
+        return;
     }
+    paint_modal_scrim(ctx);
 
     egui::Area::new(egui::Id::new("install_progress_modal"))
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
@@ -1057,6 +1050,33 @@ pub(crate) fn install_progress_modal_opt(
     }
 }
 
+/// Idle-install saver: an all-black OLED with one small, dim percentage. It drifts
+/// every 30 s so no pixel stays lit, and repaints only every 2 s to save power.
+fn saver_screen(ctx: &egui::Context, job: &crate::install::Progress) {
+    let screen = ctx.screen_rect();
+    let text = job
+        .fraction()
+        .map(|f| format!("{:.0}%", f * 100.0))
+        .unwrap_or_else(|| "...".to_owned());
+    let slot = (ctx.input(|i| i.time) / 30.0) as u64;
+    let (fx, fy) = ((slot * 37 % 60) as f32 / 100.0 + 0.2, (slot * 53 % 60) as f32 / 100.0 + 0.2);
+    egui::Area::new(egui::Id::new("dim_saver_backdrop"))
+        .fixed_pos(egui::pos2(0.0, 0.0))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            let (bg, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            let painter = ui.painter();
+            painter.rect_filled(bg, 0.0, egui::Color32::BLACK);
+            painter.text(
+                egui::pos2(screen.width() * fx, screen.height() * fy),
+                egui::Align2::CENTER_CENTER,
+                text,
+                egui::FontId::proportional(FONT_SMALL),
+                egui::Color32::from_gray(70),
+            );
+        });
+    ctx.request_repaint_after(std::time::Duration::from_secs(2));
+}
 fn install_stepper(ui: &mut egui::Ui, progress: &crate::install::Progress, lang: Language) {
     let steps = ["step-download", "step-verify", "step-extract", "step-install"].map(|id| lang.tr(id));
     use crate::install::Progress;
