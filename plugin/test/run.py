@@ -72,9 +72,8 @@ open(d + "/keep.txt", "w").write("old")
 check("no-overwrite: rc 0", run(zp, d, 0) == 0)
 check("no-overwrite: existing kept, missing created", open(d + "/keep.txt").read() == "old" and open(d + "/other.txt").read() == "new")
 check("overwrite: replaced", run(zp, d, 1) == 0 and open(d + "/keep.txt").read() == "new")
-open(d + "/other.txt.vfpart", "w").write("half")  # leftover of a crashed run
-os.remove(d + "/other.txt")
-check("resume: leftover .vfpart replaced", run(zp, d, 0) == 0 and open(d + "/other.txt").read() == "new" and not os.path.exists(d + "/other.txt.vfpart"))
+open(d + "/other.txt", "w").write("ne")  # a crash mid-write left it short
+check("resume: half-written file redone", run(zp, d, 0) == 0 and open(d + "/other.txt").read() == "new")
 
 # Unsafe ':' is rejected; a leading "./" stays inside the destination
 check("colon: rejected (-3)", run(mk("colon", [("ux0:evil", b"x")]), os.path.join(root, "out_colon")) == -3)

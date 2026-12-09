@@ -14,8 +14,10 @@ int64_t plat_file_size(const char *p);
 
 int plat_open(const char *p, int m)
 {
-	int fl = m == PLAT_R ? SCE_O_RDONLY : m == PLAT_W ? SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC : SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND;
-	return sceIoOpen(p, fl, 0777);
+	int fl = m == PLAT_R ? SCE_O_RDONLY : m == PLAT_W ? SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC
+	       : m == PLAT_WX ? SCE_O_WRONLY | SCE_O_CREAT | SCE_O_EXCL : SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND;
+	int fd = sceIoOpen(p, fl, 0777);
+	return (unsigned)fd == 0x80010011u ? PLAT_EEXIST : fd;
 }
 int plat_read(int fd, void *b, uint32_t n) { return sceIoRead(fd, b, n); }
 int plat_write(int fd, const void *b, uint32_t n) { return sceIoWrite(fd, b, n); }
@@ -173,3 +175,62 @@ int plat_thread_prio(int prio)
 }
 
 void plat_keep_awake(void) { sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND); }
+
+/* sceIo{Get,Set}ThreadDefaultPriority are in VitaSDK without documented values. Assumed: like
+ * thread priorities, a bigger number is lower. Take the biggest value the kernel accepts above
+ * the current one; every refusal is harmless, the result is logged. */
+int plat_io_prio_low(void)
+{
+	int old = sceIoGetThreadDefaultPriority();
+	plat_log("io prio was", old);
+	if (old < 0) return -1;
+	for (int p = 255; p > old; p--)
+		if (sceIoSetThreadDefaultPriority(p) >= 0) { plat_log("io prio now", p); return old; }
+	plat_log("io prio refused", old);
+	return -1;
+}
+void plat_io_prio_restore(int old)
+{
+	if (old >= 0) sceIoSetThreadDefaultPriority(old);
+}
+
+volatile uint32_t plat_probe_late_max_us, plat_probe_stat_max_us;
+static volatile int probe_run;
+static SceUID probe_tid = -1;
+static int probe_thread(SceSize a, void *p)
+{
+	(void)a; (void)p;
+	uint64_t next_stat = plat_us();
+	while (probe_run) {
+		uint64_t t0 = plat_us();
+		sceKernelDelayThread(10000);
+		uint64_t t1 = plat_us(), late = t1 - t0 > 10000 ? t1 - t0 - 10000 : 0;
+		if (late > plat_probe_late_max_us) plat_probe_late_max_us = (uint32_t)late;
+		if (t1 >= next_stat) {
+			SceIoStat st;
+			sceIoGetstat("ux0:data/vitaforge/bg", &st);
+			uint64_t d = plat_us() - t1;
+			if (d > plat_probe_stat_max_us) plat_probe_stat_max_us = (uint32_t)d;
+			next_stat = t1 + 1000000;
+		}
+	}
+	return 0;
+}
+void plat_probe_start(void)
+{
+	plat_probe_late_max_us = plat_probe_stat_max_us = 0;
+	probe_run = 1;
+	/* 0x60: around SceShell's UI threads, so its lateness is what the shell sees */
+	probe_tid = sceKernelCreateThread("vitaforge_probe", probe_thread, 0x60, 0x1000, 0, 0, NULL);
+	if (probe_tid < 0 || sceKernelStartThread(probe_tid, 0, NULL) < 0) {
+		plat_log("probe start failed", probe_tid);
+		if (probe_tid >= 0) sceKernelDeleteThread(probe_tid);
+		probe_tid = -1;
+		probe_run = 0;
+	}
+}
+void plat_probe_stop(void)
+{
+	probe_run = 0;
+	if (probe_tid >= 0) { sceKernelWaitThreadEnd(probe_tid, NULL, NULL); sceKernelDeleteThread(probe_tid); probe_tid = -1; }
+}

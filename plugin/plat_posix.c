@@ -1,3 +1,4 @@
+#include <errno.h>
 /* Host implementation of plat.h, used by the tests. */
 #include "plat.h"
 #include <fcntl.h>
@@ -12,8 +13,10 @@
 
 int plat_open(const char *p, int m)
 {
-	int fl = m == PLAT_R ? O_RDONLY : m == PLAT_W ? O_WRONLY | O_CREAT | O_TRUNC : O_WRONLY | O_CREAT | O_APPEND;
-	return open(p, fl, 0644);
+	int fl = m == PLAT_R ? O_RDONLY : m == PLAT_W ? O_WRONLY | O_CREAT | O_TRUNC
+	       : m == PLAT_WX ? O_WRONLY | O_CREAT | O_EXCL : O_WRONLY | O_CREAT | O_APPEND;
+	int fd = open(p, fl, 0644);
+	return fd < 0 && errno == EEXIST ? PLAT_EEXIST : fd;
 }
 int plat_read(int fd, void *b, uint32_t n) { return (int)read(fd, b, n); }
 /* PLAT_WRITE_FAIL_AFTER=<bytes>: writes fail once that many bytes went out (a card filling up) */
@@ -89,3 +92,10 @@ int plat_thread_prio(int prio)
 }
 
 void plat_keep_awake(void) {}
+
+/* host: no SceIo queue and no shell to starve */
+int plat_io_prio_low(void) { return -1; }
+void plat_io_prio_restore(int old) { (void)old; }
+volatile uint32_t plat_probe_late_max_us, plat_probe_stat_max_us;
+void plat_probe_start(void) {}
+void plat_probe_stop(void) {}

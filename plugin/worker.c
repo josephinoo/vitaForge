@@ -188,7 +188,18 @@ static int dl_cb(uint64_t have, uint64_t total, void *u)
 
 /* Temporary perf log (2026-12-07, "the plugin freezes the Vita"): every 10 s, where the
  * extraction spent its time. ms values in worker.log are hex. */
-static struct { uint64_t win, last, work, notes, saves, sleeps, slowest, bytes0; unsigned calls; } X;
+static struct { uint64_t win, last, work, notes, saves, sleeps, slowest, bytes0, cancel_at; unsigned calls; } X;
+/* worst single op per window: a blocking SceIo call no yield can split, and the probe's view */
+static void ex_max_log(void)
+{
+	plat_log("perf ex max open/close ms", (int64_t)(zipx_meta_max_us / 1000));
+	plat_log("perf ex max read/write ms", (int64_t)(zipx_io_max_us / 1000));
+	plat_log("perf ex max inflate ms", (int64_t)(zipx_inflate_max_us / 1000));
+	plat_log("perf ex probe late max ms", (int64_t)(plat_probe_late_max_us / 1000));
+	plat_log("perf ex probe stat max ms", (int64_t)(plat_probe_stat_max_us / 1000));
+	zipx_meta_max_us = zipx_io_max_us = zipx_inflate_max_us = 0;
+	plat_probe_late_max_us = plat_probe_stat_max_us = 0;
+}
 static void ex_perf(uint64_t done)
 {
 	uint64_t now = plat_us();
@@ -205,7 +216,10 @@ static void ex_perf(uint64_t done)
 	plat_log("perf ex files", zipx_files);
 	plat_log("perf ex open+close+rename ms", (int64_t)(zipx_meta_us / 1000));
 	zipx_files = 0;
-	zipx_meta_us = 0;
+	plat_log("perf ex inflate+crc ms", (int64_t)(zipx_inflate_us / 1000));
+	plat_log("perf ex read+write ms", (int64_t)(zipx_io_us / 1000));
+	zipx_meta_us = zipx_inflate_us = zipx_io_us = 0;
+	ex_max_log();
 	uint64_t keep = X.last;
 	memset(&X, 0, sizeof(X));
 	X.win = now; X.last = keep; X.bytes0 = done;
@@ -242,7 +256,9 @@ static int ex_cb(uint64_t done, uint64_t total, void *u)
 	X.last = plat_us();
 	X.sleeps += X.last - t2;
 	ex_perf(done);
-	return cancel_requested();
+	int stop = cancel_requested();
+	if (stop && !X.cancel_at) X.cancel_at = plat_us();
+	return stop;
 }
 
 static const char *zerr(int rc)
@@ -348,13 +364,20 @@ static const char *job_icon(void)
 static int extract_job(int vpk, char tid[16])
 {
 	memset(&X, 0, sizeof(X)); /* else the gap since the last job reads as one slice */
+	zipx_meta_max_us = zipx_io_max_us = zipx_inflate_max_us = 0;
 	int prev = plat_thread_prio(PLAT_PRIO_EXTRACT);
+	int prev_io = plat_io_prio_low();
+	plat_probe_start();
 	uint64_t t0 = plat_us();
 	int rc = vpk ? vpk_install(C.job.dest, ex_cb, NULL, tid)
 	             : zipx_extract(C.job.dest, C.job.extract_to,
 	                            /* data re-extracts everything on retry (overwrite=1): no .vfpart */
 	                            C.job.overwrite ? ZIPX_DIRECT : 0, ex_cb, NULL);
+	plat_probe_stop();
+	plat_io_prio_restore(prev_io);
 	plat_thread_prio(prev);
+	ex_max_log();
+	if (X.cancel_at) plat_log("perf ex cancel->return ms", (int64_t)((plat_us() - X.cancel_at) / 1000));
 	plat_log("perf ex total s", (int64_t)((plat_us() - t0) / 1000000u));
 	plat_log("perf ex rc", rc);
 	return rc;

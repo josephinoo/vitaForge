@@ -2124,7 +2124,7 @@ fn extract_streaming(
                     return Ok(());
                 }
                 let mut data: Box<dyn Read + '_> = if entry.method == 8 {
-                    Box::new(flate2::bufread::DeflateDecoder::new(std::io::BufReader::with_capacity(64 * 1024, raw)))
+                    Box::new(flate2::bufread::DeflateDecoder::new(std::io::BufReader::with_capacity(256 * 1024, raw)))
                 } else {
                     Box::new(raw)
                 };

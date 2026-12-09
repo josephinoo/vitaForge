@@ -8,7 +8,8 @@
 /* longest path zipx builds; plat_mkdir_p must accept it */
 #define PLAT_PATH_MAX 1552
 
-enum { PLAT_R = 0, PLAT_W = 1, PLAT_A = 2 }; /* read / create+truncate / append */
+enum { PLAT_R = 0, PLAT_W = 1, PLAT_A = 2, PLAT_WX = 3 }; /* read / create+truncate / append / create-only */
+#define PLAT_EEXIST (-2) /* plat_open(PLAT_WX) on a file that exists */
 
 int      plat_open(const char *path, int mode);          /* fd >= 0 or < 0 */
 int      plat_read(int fd, void *buf, uint32_t n);       /* bytes read or < 0 */
@@ -28,6 +29,15 @@ void     plat_sleep_ms(uint32_t ms);
  * PLAT_PRIO_EXTRACT so SceShell's UI wins the CPU; downloads keep BG_PRIO (SceDownload starves). */
 #define  PLAT_PRIO_EXTRACT 0xBF /* lowest user priority, as playstation-shell-companion */
 int      plat_thread_prio(int prio);
+/* Lowers the calling thread's SceIo priority (card queue, which thread priority doesn't reach);
+ * returns the old one, or -1 if none was taken. plat_io_prio_restore(old) puts it back. */
+int      plat_io_prio_low(void);
+void     plat_io_prio_restore(int old);
+/* Responsiveness probe while extracting: a shell-priority thread records how late its 10 ms
+ * sleeps wake (CPU starvation) and how long a once-a-second stat takes (card contention). */
+extern volatile uint32_t plat_probe_late_max_us, plat_probe_stat_max_us;
+void     plat_probe_start(void);
+void     plat_probe_stop(void);
 /* calls cb(name) for each directory entry (no "." / ".."); 0 ok */
 int      plat_list(const char *dir, void (*cb)(const char *name, void *u), void *u);
 /* diagnostic breadcrumb (Vita: appends to bg/worker.log; host: no-op) */

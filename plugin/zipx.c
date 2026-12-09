@@ -33,7 +33,43 @@ int zipx_name_ok(const char *n, uint32_t len)
 	return 1;
 }
 
+/* Two 64 KB read windows over the zip: one follows the central directory, the other the
+ * entries' data. A zip of thousands of small files did ~4 seeks + small reads per file at far-apart
+ * offsets; with the windows, ~200 index entries and whole small files come from one read each. */
+enum { WIN = 65536, WIN_MAX_REQ = 16384 };
+static struct { unsigned char *buf; int64_t off; uint32_t len; } W[2];
+static int w_next;
+
+static int raw_read_at(int fd, int64_t off, void *buf, uint32_t n);
+
 static int read_at(int fd, int64_t off, void *buf, uint32_t n)
+{
+	if (!W[0].buf || !W[1].buf || n > WIN_MAX_REQ) return raw_read_at(fd, off, buf, n);
+	for (int i = 0; i < 2; i++)
+		if (W[i].len && off >= W[i].off && off + n <= W[i].off + W[i].len) {
+			memcpy(buf, W[i].buf + (off - W[i].off), n);
+			w_next = i ^ 1; /* keep this window, refill the other */
+			return 0;
+		}
+	int i = w_next;
+	W[i].len = 0;
+	if (plat_seek(fd, off, 0) < 0) return -1;
+	uint32_t got = 0;
+	while (got < WIN) {
+		int r = plat_read(fd, W[i].buf + got, WIN - got);
+		if (r < 0) return -1;
+		if (r == 0) break; /* end of the zip */
+		got += (uint32_t)r;
+	}
+	if (got < n) return -1;
+	W[i].off = off;
+	W[i].len = got;
+	w_next = i ^ 1;
+	memcpy(buf, W[i].buf, n);
+	return 0;
+}
+
+static int raw_read_at(int fd, int64_t off, void *buf, uint32_t n)
 {
 	if (plat_seek(fd, off, 0) < 0) return -1;
 	uint32_t got = 0;
@@ -132,9 +168,12 @@ static void *zalloc_cb(void *o, unsigned items, unsigned size) { (void)o; return
 static void zfree_cb(void *o, void *p) { (void)o; plat_free(p); }
 
 uint32_t zipx_files;
-uint64_t zipx_meta_us;
+uint64_t zipx_meta_us, zipx_inflate_us, zipx_io_us;
+uint64_t zipx_meta_max_us, zipx_inflate_max_us, zipx_io_max_us; /* worst single call: a long SceIo op can't be yielded out of */
+#define ACC(k, d) do { uint64_t d_ = (d); zipx_##k##_us += d_; if (d_ > zipx_##k##_max_us) zipx_##k##_max_us = d_; } while (0)
 static struct { unsigned char *in, *out; z_stream zs; int zready; } X;
-static char made_dir[512]; /* the last parent made, so its files skip mkdir_p */
+static char made_dirs[8][256]; /* recent parents made, so their files skip mkdir_p (zips alternate folders) */
+static unsigned made_next;
 
 static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
                        uint64_t *done, uint64_t total, zipx_progress cb, void *user)
@@ -144,7 +183,6 @@ static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
 		return plat_mkdir_p(path_buf) ? ZIPX_E_IO : ZIPX_OK;
 	}
 	if (join(dir, name_buf, "")) return ZIPX_E_PATH;
-	if (!overwrite && plat_exists(path_buf)) { *done += e->usize; return ZIPX_OK; }
 	/* make the parent directory */
 	size_t last = strlen(path_buf);
 	while (last && path_buf[last - 1] != '/') last--;
@@ -152,10 +190,11 @@ static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
 		path_buf[last - 1] = 0;
 		/* mkdir_p opens every level of the path: per file, that was thousands of ux0 directory
 		 * reads for a data zip of small files (0.5 s slices that stalled SceShell, 2026-12-07) */
-		int r = 0;
-		if (strcmp(path_buf, made_dir)) {
+		int r = 0, hit = 0;
+		for (unsigned k = 0; k < 8 && !hit; k++) hit = !strcmp(path_buf, made_dirs[k]);
+		if (!hit) {
 			r = plat_mkdir_p(path_buf);
-			if (!r && strlen(path_buf) < sizeof(made_dir)) strcpy(made_dir, path_buf);
+			if (!r && strlen(path_buf) < sizeof(made_dirs[0])) strcpy(made_dirs[made_next++ & 7], path_buf);
 		}
 		path_buf[last - 1] = '/';
 		if (r) return ZIPX_E_IO;
@@ -172,12 +211,23 @@ static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
 	unsigned char lh[30];
 	if (read_at(fd, (int64_t)e->lho, lh, 30) || u32(lh) != 0x04034b50) return ZIPX_E_FORMAT;
 	int64_t data = (int64_t)e->lho + 30 + u16(lh + 26) + u16(lh + 28);
-	if (plat_seek(fd, data, 0) < 0) return ZIPX_E_IO;
+	int64_t pos = data;
 
 	if (e->method != 0 && e->method != 8) return ZIPX_E_FORMAT;
 	uint64_t m0 = plat_us();
-	int out = plat_open(part_path, PLAT_W);
-	zipx_meta_us += plat_us() - m0;
+	int out;
+	if (!overwrite) {
+		/* keep-existing: create-only open, one ux0 op for a new file instead of stat + open + rename
+		 * (PSVitaAlive). Written in place, so an existing file only counts as done at its full
+		 * size: a crash mid-write leaves it short, and the next run redoes it. */
+		strcpy(part_path, final_path);
+		out = plat_open(part_path, PLAT_WX);
+		if (out == PLAT_EEXIST) {
+			if (plat_file_size(part_path) == (int64_t)e->usize) { ACC(meta, plat_us() - m0); *done += e->usize; return ZIPX_OK; }
+			out = plat_open(part_path, PLAT_W);
+		}
+	} else out = plat_open(part_path, PLAT_W);
+	ACC(meta, plat_us() - m0);
 	if (out < 0) return ZIPX_E_IO;
 	unsigned char *in_buf = X.in, *out_buf = X.out;
 	int rc = ZIPX_OK;
@@ -202,14 +252,22 @@ static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
 	while (rc == ZIPX_OK && !stream_end && (left > 0 || (e->method == 8 && zs.avail_in))) {
 		uint32_t n = left > CHUNK ? CHUNK : (uint32_t)left;
 		if (n) {
-			int r = plat_read(fd, in_buf, n);
-			if (r <= 0) { rc = ZIPX_E_FORMAT; break; }
-			n = (uint32_t)r;
+			uint64_t t0 = plat_us();
+			/* small pieces come from the read window, big ones straight from the card */
+			int bad = n > WIN_MAX_REQ ? raw_read_at(fd, pos, in_buf, n) : read_at(fd, pos, in_buf, n);
+			ACC(io, plat_us() - t0);
+			if (bad) { rc = ZIPX_E_FORMAT; break; }
+			pos += n;
 			left -= n;
 		}
 		if (e->method == 0) {
-			if (plat_write(out, in_buf, n) != (int)n) { rc = ZIPX_E_IO; break; }
+			uint64_t t0 = plat_us();
+			int w = plat_write(out, in_buf, n);
+			uint64_t t1 = plat_us();
+			ACC(io, t1 - t0);
+			if (w != (int)n) { rc = ZIPX_E_IO; break; }
 			crc = (uint32_t)crc32(crc, in_buf, n);
+			ACC(inflate, plat_us() - t1);
 			wrote += n;
 			if (cb && cb(*done + wrote, total, user)) { rc = ZIPX_E_CANCEL; break; }
 		} else {
@@ -218,12 +276,19 @@ static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
 			do {
 				zs.next_out = out_buf;
 				zs.avail_out = CHUNK;
+				uint64_t t0 = plat_us();
 				int z = inflate(&zs, Z_NO_FLUSH);
+				ACC(inflate, plat_us() - t0);
 				if (z != Z_OK && z != Z_STREAM_END && z != Z_BUF_ERROR) { rc = ZIPX_E_FORMAT; break; }
 				uint32_t have = CHUNK - zs.avail_out;
 				if (have) {
-					if (plat_write(out, out_buf, have) != (int)have) { rc = ZIPX_E_IO; break; }
+					uint64_t t1 = plat_us();
+					int w = plat_write(out, out_buf, have);
+					uint64_t t2 = plat_us();
+					ACC(io, t2 - t1);
+					if (w != (int)have) { rc = ZIPX_E_IO; break; }
 					crc = (uint32_t)crc32(crc, out_buf, have);
+					ACC(inflate, plat_us() - t2); /* crc counts as CPU: libdeflate replaces both */
 					wrote += have;
 					/* per output chunk, not per input chunk: 64 KB of input can inflate to MBs,
 					 * and the callback is where the worker yields and checks cancel */
@@ -237,18 +302,18 @@ static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
 #undef zs
 	m0 = plat_us();
 	plat_close(out);
-	zipx_meta_us += plat_us() - m0;
+	ACC(meta, plat_us() - m0);
 	if (rc == ZIPX_OK && (wrote != e->usize || crc != e->crc)) rc = ZIPX_E_CRC;
 	if (rc != ZIPX_OK) { plat_remove(part_path); return rc; }
 	m0 = plat_us();
 	zipx_files++;
-	if (overwrite == ZIPX_DIRECT) { *done += wrote; return ZIPX_OK; }
+	if (overwrite == ZIPX_DIRECT || !overwrite) { *done += wrote; return ZIPX_OK; }
 	/* rename first: most data files are new, and a remove per file was one more ux0 op */
 	if (plat_rename(part_path, final_path)) {
 		if (overwrite) plat_remove(final_path);
 		if (!overwrite || plat_rename(part_path, final_path)) { plat_remove(part_path); return ZIPX_E_IO; }
 	}
-	zipx_meta_us += plat_us() - m0;
+	ACC(meta, plat_us() - m0);
 	*done += wrote;
 	return ZIPX_OK;
 }
@@ -263,6 +328,9 @@ int zipx_extract(const char *zip_path, const char *dest_dir, int overwrite, zipx
 	int64_t cd;
 	uint64_t count;
 	int rc = find_cd(fd, fsize, &cd, &count);
+	memset(W, 0, sizeof(W));
+	W[0].buf = (unsigned char *)plat_alloc(WIN);
+	W[1].buf = (unsigned char *)plat_alloc(WIN); /* without them read_at reads straight */
 	uint64_t total = 0;
 	/* space: only what the card has to grow by, plus the biggest old file that
 	 * coexists with its .vfpart while being replaced */
@@ -306,7 +374,8 @@ int zipx_extract(const char *zip_path, const char *dest_dir, int overwrite, zipx
 		if (rc == ZIPX_OK && (uint64_t)free_b < need + need / 50 + 1048576) rc = ZIPX_E_SPACE;
 	}
 	/* pass 2: extract */
-	made_dir[0] = 0;
+	memset(made_dirs, 0, sizeof(made_dirs));
+	made_next = 0;
 	memset(&X, 0, sizeof(X));
 	if (rc == ZIPX_OK) {
 		X.in = (unsigned char *)plat_alloc(CHUNK);
@@ -327,6 +396,9 @@ int zipx_extract(const char *zip_path, const char *dest_dir, int overwrite, zipx
 	plat_free(X.in);
 	plat_free(X.out);
 	memset(&X, 0, sizeof(X));
+	plat_free(W[0].buf);
+	plat_free(W[1].buf);
+	memset(W, 0, sizeof(W));
 	plat_close(fd);
 	return rc;
 }
