@@ -40,8 +40,9 @@ fn preload_ime_module() {
         let _ = vitasdk_sys::sceSysmoduleLoadModule(vitasdk_sys::SCE_SYSMODULE_IME);
     }
 }
+/// User-mode maximums (500 MHz ARM needs a kernel plugin).
 #[cfg(target_os = "vita")]
-fn boost_clocks() {
+pub(crate) fn boost_clocks() {
     unsafe {
         vitasdk_sys::scePowerSetArmClockFrequency(444);
         vitasdk_sys::scePowerSetBusClockFrequency(222);
@@ -49,6 +50,19 @@ fn boost_clocks() {
         vitasdk_sys::scePowerSetGpuXbarClockFrequency(166);
     }
 }
+#[cfg(not(target_os = "vita"))]
+pub(crate) fn boost_clocks() {}
+/// Behind LiveArea nothing is drawn: drop to the system defaults to save battery.
+#[cfg(target_os = "vita")]
+pub(crate) fn idle_clocks() {
+    unsafe {
+        vitasdk_sys::scePowerSetArmClockFrequency(333);
+        vitasdk_sys::scePowerSetGpuClockFrequency(111);
+        vitasdk_sys::scePowerSetGpuXbarClockFrequency(111);
+    }
+}
+#[cfg(not(target_os = "vita"))]
+pub(crate) fn idle_clocks() {}
 /// Network, decoding and file work runs one step below the UI thread (the way
 /// VitaOS runs its image loader), so a burst of icon decodes cannot take the
 /// CPU from a frame that is about to be drawn.
@@ -74,7 +88,6 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn run() -> anyhow::Result<()> {
-    #[cfg(target_os = "vita")]
     boost_clocks();
     #[cfg(target_os = "vita")]
     preload_ime_module();

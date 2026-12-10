@@ -20,6 +20,8 @@
 #include <string.h>
 
 static int g_jpeg_inited = 0;
+/* 1 when the last JPEG came from sceJpegArmDecodeMJpeg, 0 when stb_image decoded it. */
+int vita_jpeg_last_used_hw = -1;
 
 int vita_hw_init_jpeg(void) {
     if (!g_jpeg_inited) {
@@ -85,6 +87,7 @@ int vita_decode_jpeg_hw(const uint8_t *jpeg_data, size_t size, uint8_t *out_rgba
     if (res >= 0) {
         // Verify that hardware decoder actually wrote pixels (not a no-op stub)
         if (required_bytes >= 16 && (out_rgba[0] != 0x55 || out_rgba[1] != 0x55 || out_rgba[2] != 0x55 || out_rgba[3] != 0x55)) {
+            vita_jpeg_last_used_hw = 1;
             return res;
         }
     }
@@ -105,6 +108,7 @@ int vita_decode_jpeg_hw(const uint8_t *jpeg_data, size_t size, uint8_t *out_rgba
     stbi_image_free(pixels);
     *out_w = w;
     *out_h = h;
+    vita_jpeg_last_used_hw = 0;
     return 0;
 }
 

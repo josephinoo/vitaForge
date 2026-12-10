@@ -36,6 +36,13 @@ const UI_SCALE: f32 = 1.3;
 const ACTIVE_FRAME_TIME: Duration = Duration::from_millis(16);
 const STICK_REPEAT_DELAY: Duration = Duration::from_millis(200);
 const STICK_REPEAT_INTERVAL: Duration = Duration::from_millis(70);
+/// Longest nap of the idle loop, so input and background work are still polled often.
+const IDLE_POLL: Duration = Duration::from_millis(50);
+/// After the last input, keep painting at ~30 fps so time-driven effects (focus halo) stay alive.
+const LIVELY_AFTER_INPUT: Duration = Duration::from_secs(10);
+const LIVELY_FRAME_TIME: Duration = Duration::from_millis(33);
+/// Writes per-phase frame timings to the log. Off in normal builds: it hits ux0: from the render thread.
+const PERF_LOG: bool = cfg!(feature = "perf-log");
 /// Per-phase frame cost, logged every 120 frames to ux0:data/vitaforge/vitaforge.log.
 #[derive(Default)]
 struct FrameProf {
@@ -50,6 +57,9 @@ struct FrameProf {
 }
 impl FrameProf {
     fn report(&mut self, frame: Duration) {
+        if !PERF_LOG {
+            return;
+        }
         self.total += frame;
         self.frames += 1;
         if self.frames < 120 {
@@ -93,6 +103,24 @@ pub fn run(mut app: App) -> Result<()> {
     let mut stalled_frames = 0u32;
     let mut in_background = false;
     let mut prof = FrameProf::default();
+    // Earliest moment egui (or a worker thread) asked for the next frame.
+    let wake_at = std::sync::Arc::new(std::sync::Mutex::new(Instant::now()));
+    {
+        let wake_at = wake_at.clone();
+        egui_ctx.set_request_repaint_callback(move |info| {
+            let Some(at) = Instant::now().checked_add(info.delay) else { return };
+            let mut wake = wake_at.lock().unwrap_or_else(|e| e.into_inner());
+            if at < *wake {
+                *wake = at;
+            }
+        });
+    }
+    let lower_wake = |at: Instant| {
+        let mut wake = wake_at.lock().unwrap_or_else(|e| e.into_inner());
+        if at < *wake {
+            *wake = at;
+        }
+    };
     loop {
         let frame_start = Instant::now();
         let mut egui_events = Vec::new();
@@ -111,6 +139,9 @@ pub fn run(mut app: App) -> Result<()> {
                 }
                 sdl2::event::Event::AppWillEnterBackground { .. }
                 | sdl2::event::Event::AppDidEnterBackground { .. } => {
+                    if !in_background && !app.install_busy() {
+                        crate::idle_clocks();
+                    }
                     in_background = true;
                     held_direction = None;
                 }
@@ -119,6 +150,7 @@ pub fn run(mut app: App) -> Result<()> {
                     // Back from LiveArea: apps may have changed, so scan once now.
                     if in_background {
                         app.needs_installed_rescan = true;
+                        crate::boost_clocks();
                     }
                     in_background = false;
                     egui_ctx.request_repaint();
@@ -245,6 +277,7 @@ pub fn run(mut app: App) -> Result<()> {
                 None => held_direction = None,
             }
         }
+        let had_input = !egui_events.is_empty() || !direct_commands.is_empty();
         for command in direct_commands {
             app.handle_command(command)?;
         }
@@ -277,6 +310,34 @@ pub fn run(mut app: App) -> Result<()> {
             } => Some(TextTarget::Comment),
             _ => None,
         });
+        if app.last_input_at.elapsed() < LIVELY_AFTER_INPUT {
+            lower_wake(Instant::now() + LIVELY_FRAME_TIME);
+        }
+        // Nothing changed and nothing asked for a frame: the last one stays on screen,
+        // so skip layout, tessellation and the GPU submit instead of redrawing it at 60 fps.
+        let idle = !had_input
+            && ime.is_none()
+            && text_target.is_none()
+            && held_direction.is_none()
+            && fade_t >= 1.0
+            && surface.pending_texture_uploads() == 0;
+        if idle {
+            let wait = wake_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .saturating_duration_since(Instant::now());
+            if !wait.is_zero() {
+                crate::install::process_pending_bgdl();
+                #[cfg(target_os = "vita")]
+                unsafe {
+                    vitasdk_sys::sceKernelPowerTick(vitasdk_sys::SCE_KERNEL_POWER_TICK_DEFAULT);
+                }
+                std::thread::sleep(wait.min(IDLE_POLL));
+                continue;
+            }
+        }
+        // Requests made during this pass lower it again; the output's repaint_delay does too.
+        *wake_at.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now() + Duration::from_secs(3600);
         let raw_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -302,6 +363,11 @@ pub fn run(mut app: App) -> Result<()> {
             ui_commands = build_ui(ctx, &app);
         });
         prof.run += t_run.elapsed();
+        if let Some(out) = full_output.viewport_output.get(&egui::ViewportId::ROOT)
+            && let Some(at) = Instant::now().checked_add(out.repaint_delay)
+        {
+            lower_wake(at);
+        }
         app.clear_one_shot_ui_state();
         for command in ui_commands {
             app.handle_command(command)?;
@@ -337,6 +403,9 @@ pub fn run(mut app: App) -> Result<()> {
         if !dropped.is_empty() {
             app.icons.forget_textures(&egui_ctx, &dropped);
             egui_ctx.request_repaint();
+        }
+        if paint_stats.missing_textures > 0 {
+            lower_wake(Instant::now());
         }
         crate::install::process_pending_bgdl();
         #[cfg(target_os = "vita")]

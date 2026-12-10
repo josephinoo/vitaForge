@@ -37,6 +37,9 @@ unic-langid = "0.9.6"
 [target.'cfg(target_os = "vita")'.dependencies]
 vita-newlib-shims = "0.3"
 vitasdk-sys = { version = "0.3", features = ["SceAppUtil_stub", "SceSysmem_stub", "SceSysmodule_stub", "ScePromoterUtil_stub", "SceKernelThreadMgr_stub", "SceIme_stub", "SceCommonDialog_stub", "SceLibKernel_stub", "SceIofilemgr_stub", "SceNotificationUtil_stub", "ScePower_stub", "SceGxm_stub", "SceDisplay_stub", "SceCtrl_stub", "SceTouch_stub", "SceAudio_stub", "SceProcessmgr_stub", "SceAppMgr_stub", "SceJpeg_stub", "SceJpegArm_stub", "SceShaccCg_stub", "SceKernelDmacMgr_stub", "SceShellSvc_stub", "SceSqlite_stub", "SceNetCtl_stub"] }
+[features]
+# Logs per-phase frame timings to ux0:data/vitaforge/vitaforge.log every 120 frames.
+perf-log = []
 [build-dependencies]
 cc = "1.0"
 [patch.crates-io]
@@ -53,7 +56,8 @@ vita_make_fself_flags = []
 # 0.1.18 → 01.18 (minor.patch). Catalog update checks use stamped semver, not this field.
 vita_mksfoex_flags = ["-d", "ATTRIBUTE2=12", "-s", "APP_VER=01.18"]
 [profile.release]
-opt-level = "s"
+# "s" slowed the app's own UI building and painter loops on the A9; size is not the constraint.
+opt-level = 2
 lto = "fat"
 codegen-units = 1
 
