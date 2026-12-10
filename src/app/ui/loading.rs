@@ -30,7 +30,8 @@ pub(crate) fn loading_screen(
                             logo.id(),
                             icon_rect,
                             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                            egui::Color32::WHITE,
+                            // The logo art is white: tint it so it shows on light themes.
+                            if crate::app::ui::theme::active_theme().is_light() { pal().accent } else { egui::Color32::WHITE },
                         );
                         ui.add_space(18.0);
                         ui.label(

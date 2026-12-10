@@ -23,6 +23,11 @@ pub(crate) fn cover_fit_uv(texture_size: egui::Vec2, rect: egui::Rect) -> egui::
     }
 }
 
+/// White halos vanish on light themes; those use the accent instead.
+fn focus_ink() -> egui::Color32 {
+    if crate::app::ui::theme::active_theme().is_light() { pal().accent } else { egui::Color32::WHITE }
+}
+
 pub(crate) fn draw_cover(
     ui: &mut egui::Ui,
     icons: &IconCache,
@@ -34,7 +39,7 @@ pub(crate) fn draw_cover(
         if let Some(texture) = icons.get(ui.ctx(), url) {
             let texture_size = texture.size_vec2();
             ui.painter().add(
-                egui::epaint::RectShape::filled(rect, CARD_RADIUS, pal().text)
+                egui::epaint::RectShape::filled(rect, CARD_RADIUS, egui::Color32::WHITE)
                     .with_texture(texture.id(), cover_fit_uv(texture_size, rect)),
             );
             return;
@@ -218,7 +223,8 @@ pub(crate) fn tile_platform_badge(
             Platform::Theme => "THEME",
         },
     };
-    let galley = ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font(FONT_MICRO), pal().text));
+    let badge_ink = egui::Color32::from_gray(235);
+    let galley = ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font(FONT_MICRO), badge_ink));
     let size = egui::vec2(galley.size().x + 10.0, 14.0);
     let badge = egui::Rect::from_min_size(
         egui::pos2(rect.left() + 5.0, rect.bottom() - size.y - 5.0),
@@ -236,7 +242,7 @@ pub(crate) fn tile_platform_badge(
         egui::StrokeKind::Inside,
     );
     ui.painter()
-        .galley(badge.center() - galley.size() / 2.0, galley, pal().text);
+        .galley(badge.center() - galley.size() / 2.0, galley, badge_ink);
     if entry.data_url.is_some() || entry.data_size_bytes > 0 {
         let data_badge = egui::Rect::from_min_size(
             egui::pos2(badge.right() + 3.0, badge.top()),
@@ -251,7 +257,7 @@ pub(crate) fn tile_platform_badge(
             ui,
             crate::app::ui::chrome_icons::ChromeIcon::GameData,
             data_badge.shrink(2.0),
-            pal().text,
+            egui::Color32::WHITE,
         );
     }
 }
@@ -314,7 +320,7 @@ pub(crate) fn cover_card(
     if focus_t > 0.01 {
         // The halo breathes so the cursor is easy to find.
         let breath = 0.5 + 0.5 * (ui.input(|i| i.time) * 3.0).sin() as f32;
-        let glow = egui::Color32::WHITE.gamma_multiply((0.14 + 0.16 * breath) * focus_t);
+        let glow = focus_ink().gamma_multiply((0.14 + 0.16 * breath) * focus_t);
         ui.painter().rect_stroke(
             image_rect.expand(2.0 * focus_t),
             CARD_RADIUS + 2.0 * focus_t,
@@ -341,7 +347,7 @@ pub(crate) fn cover_card(
         ui.painter().galley(label_rect.left_bottom() - egui::vec2(0.0, 2.0), galley, pal().text_faint);
     }
     if focus_t > 0.01 {
-        let stroke = egui::Color32::WHITE.gamma_multiply(0.35 + 0.65 * focus_t);
+        let stroke = focus_ink().gamma_multiply(0.35 + 0.65 * focus_t);
         ui.painter().rect_stroke(
             image_rect,
             CARD_RADIUS,

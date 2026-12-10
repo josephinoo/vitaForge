@@ -1379,7 +1379,7 @@ fn draw_icon(
     if let Some(url) = art {
         if let Some(texture) = icons.get(ui.ctx(), url) {
             ui.painter().add(
-                egui::epaint::RectShape::filled(rect, corner_r, pal().text)
+                egui::epaint::RectShape::filled(rect, corner_r, egui::Color32::WHITE)
                     .with_texture(texture.id(), cover_fit_uv(texture.size_vec2(), rect)),
             );
             return;
