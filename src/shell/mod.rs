@@ -116,6 +116,10 @@ pub fn run(mut app: App) -> Result<()> {
                 }
                 sdl2::event::Event::AppWillEnterForeground { .. }
                 | sdl2::event::Event::AppDidEnterForeground { .. } => {
+                    // Back from LiveArea: apps may have changed, so scan once now.
+                    if in_background {
+                        app.needs_installed_rescan = true;
+                    }
                     in_background = false;
                     egui_ctx.request_repaint();
                 }

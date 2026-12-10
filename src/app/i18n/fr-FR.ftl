@@ -503,3 +503,4 @@ dl-tile-active = { $n } en cours
 dl-tile-failed = { $n } en échec
 bg-downloads-in-development = Les téléchargements en arrière-plan sont en développement. Pour l'instant, l'installation se fait dans l'app.
 bg-downloads-in-development-short = En développement
+loading-installed = Vérification des apps installées…

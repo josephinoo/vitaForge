@@ -6,6 +6,7 @@ use crate::input::AppCommand;
 pub(crate) fn loading_screen(
     ctx: &egui::Context,
     lang: Language,
+    checking_installed: bool,
     install_progress: Option<&crate::install::Progress>,
     self_update: Option<&crate::app::SelfUpdateInfo>,
 ) -> Vec<AppCommand> {
@@ -72,7 +73,7 @@ pub(crate) fn loading_screen(
                             );
                         } else {
                             ui.label(
-                                egui::RichText::new(lang.tr("loading-catalog"))
+                                egui::RichText::new(lang.tr(if checking_installed { "loading-installed" } else { "loading-catalog" }))
                                 .color(pal().text_dim)
                                 .size(FONT_BODY),
                             );

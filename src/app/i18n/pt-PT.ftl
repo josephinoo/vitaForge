@@ -503,3 +503,4 @@ dl-tile-active = { $n } ativas
 dl-tile-failed = { $n } falharam
 bg-downloads-in-development = As transferências em segundo plano estão em desenvolvimento. Por agora a instalação é feita na app.
 bg-downloads-in-development-short = Em desenvolvimento
+loading-installed = A verificar apps instaladas…

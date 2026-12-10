@@ -253,6 +253,9 @@ impl InstalledIndex {
             installed_at: installed_at(&index_key(entry)),
         })
     }
+    pub fn is_scanning(&self) -> bool {
+        self.scanning.load(Ordering::Acquire)
+    }
     pub fn force_refresh(&self, ctx: &egui::Context, entries: &[AppEntry]) -> bool {
         *self.scanned_at.lock().unwrap() = None;
         self.refresh(ctx, entries)

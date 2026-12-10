@@ -56,6 +56,7 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
         AppState::Loading => loading_screen(
             ctx,
             app.lang,
+            app.pending_catalog.is_some(),
             app.install.as_ref().map(|j| &j.progress),
             self_update,
         ),
