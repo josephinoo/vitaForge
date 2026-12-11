@@ -703,6 +703,9 @@ async fn run_psp(
         bail!("no download link for this app");
     }
     if entry.platform.is_nps() {
+        // As PSVitaAlive: LiveArea = Sony's BGDL with the fake license (the system applies it);
+        // Adrenaline = always in-app (pkg2zip + license here). Never our plugin: its raw PKG
+        // has no license step, so the game wouldn't boot (user, 2026-12-11).
         let settings = crate::data::settings::load();
         if settings.psp_install_target == crate::data::settings::PspInstallTarget::LiveArea {
             return queue_bgdl_psp(entry, tx).await;
@@ -717,9 +720,6 @@ async fn run_psp(
         if bg_pkg.exists() {
             log_file(&format!("Installing '{}' from its background download", entry.name));
             return install_pbp_pkg(entry, tx, cancel, &bg_pkg, settings.psp_storage).await;
-        }
-        if try_queue_bg_pkg(entry, &bg_pkg).await? {
-            return Ok(Progress::Queued);
         }
         std::fs::create_dir_all(WORK_DIR).context("couldn't create the work folder")?;
         let pkg_path = Path::new(TEMP_PKG);
@@ -756,39 +756,6 @@ fn bg_pkg_path(entry: &AppEntry) -> PathBuf {
     Path::new(bg_jobs::QUEUE_DIR).join(format!("psp_{key}.pkg"))
 }
 
-/// The plugin downloads the PKG at full speed with its own notification; VitaForge converts it
-/// for Adrenaline the next time it runs (`next_bg_pkg_ready`). `Ok(false)`: download in-app.
-async fn try_queue_bg_pkg(entry: &AppEntry, dest: &Path) -> Result<bool> {
-    if crate::data::settings::load().bg_download_mode == crate::data::settings::BackgroundDownloadMode::Off {
-        return Ok(false);
-    }
-    let dir = Path::new(bg_jobs::QUEUE_DIR);
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    if !bg_jobs::native_ready(dir, now) {
-        log_file("bg pkg fallback: plugin not ready");
-        return Ok(false);
-    }
-    let (size, ()) = tokio::join!(probe_content_length(&entry.download_url, entry.size_bytes), stage_bgdl_icon(entry));
-    let Some(size) = size else { return Ok(false) };
-    let job = bg_jobs::Job {
-        url: entry.download_url.clone(),
-        dest: dest.to_string_lossy().into_owned(),
-        extract_to: String::new(),
-        name: entry.name.clone(),
-        md5: String::new(),
-        kind: bg_jobs::Kind::VpkOnly,
-        size,
-        overwrite: true,
-        title_id: String::new(),
-    };
-    let _ = std::fs::remove_file(dest);
-    let id = queue_with_card(dir, &job).await.context("Failed to queue background PSP/PS1 download")?;
-    // the catalog entry, so VitaForge can install it once the file is in
-    std::fs::write(dir.join(format!("{id}.entry")), serde_json::to_string(entry)?)
-        .context("couldn't save the background install record")?;
-    log_file(&format!("Queued PSP/PS1 '{}' for background download", entry.name));
-    Ok(true)
-}
 
 /// A PSP/PS1 PKG the plugin finished: its entry, handed out once (a failed install keeps the
 /// file, and installing it again from the catalog picks it up).
