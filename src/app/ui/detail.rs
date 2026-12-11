@@ -934,7 +934,7 @@ pub(crate) fn install_progress_modal_opt(
 ) {
     let finished = job.is_finished();
     if dimmed && !finished {
-        saver_screen(ctx, job);
+        saver_screen(ctx, lang, job);
         return;
     }
     paint_modal_scrim(ctx);
@@ -1050,16 +1050,27 @@ pub(crate) fn install_progress_modal_opt(
     }
 }
 
-/// Idle-install saver: an all-black OLED with one small, dim percentage. It drifts
-/// every 30 s so no pixel stays lit, and repaints only every 2 s to save power.
-fn saver_screen(ctx: &egui::Context, job: &crate::install::Progress) {
+/// Idle-install saver: an all-black OLED with the stage, its percentage and the
+/// battery, centred and dim. It drifts a few points every 30 s against burn-in.
+fn saver_screen(ctx: &egui::Context, lang: Language, job: &crate::install::Progress) {
     let screen = ctx.screen_rect();
-    let text = job
-        .fraction()
-        .map(|f| format!("{:.0}%", f * 100.0))
-        .unwrap_or_else(|| "...".to_owned());
-    let slot = (ctx.input(|i| i.time) / 30.0) as u64;
-    let (fx, fy) = ((slot * 37 % 60) as f32 / 100.0 + 0.2, (slot * 53 % 60) as f32 / 100.0 + 0.2);
+    let stage = lang.tr(match stage_index(job) {
+        1 => "step-download",
+        2 => "step-verify",
+        3 => "step-extract",
+        _ => "step-install",
+    });
+    let line = match job.fraction() {
+        Some(f) => format!("{stage} - {:.0}%", f * 100.0),
+        None => format!("{stage}…"),
+    };
+    let battery = crate::app::sysinfo::battery_percent().map(|pct| {
+        let charging = crate::app::sysinfo::battery_charging();
+        format!("{} {pct}%", if charging { "CHG" } else { "BAT" })
+    });
+    let slot = (ctx.input(|i| i.time) / 30.0) as i64;
+    let drift = egui::vec2(((slot * 37) % 41 - 20) as f32, ((slot * 53) % 31 - 15) as f32);
+    let center = screen.center() + drift;
     egui::Area::new(egui::Id::new("dim_saver_backdrop"))
         .fixed_pos(egui::pos2(0.0, 0.0))
         .order(egui::Order::Foreground)
@@ -1067,21 +1078,16 @@ fn saver_screen(ctx: &egui::Context, job: &crate::install::Progress) {
             let (bg, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
             let painter = ui.painter();
             painter.rect_filled(bg, 0.0, egui::Color32::BLACK);
-            painter.text(
-                egui::pos2(screen.width() * fx, screen.height() * fy),
-                egui::Align2::CENTER_CENTER,
-                text,
-                egui::FontId::proportional(FONT_SMALL),
-                egui::Color32::from_gray(70),
-            );
+            painter.text(center, egui::Align2::CENTER_CENTER, line, egui::FontId::proportional(FONT_BODY), egui::Color32::from_gray(90));
+            if let Some(battery) = battery {
+                painter.text(center + egui::vec2(0.0, 26.0), egui::Align2::CENTER_CENTER, battery, egui::FontId::proportional(FONT_SMALL), egui::Color32::from_gray(60));
+            }
         });
     ctx.request_repaint_after(std::time::Duration::from_secs(2));
 }
-fn install_stepper(ui: &mut egui::Ui, progress: &crate::install::Progress, lang: Language) {
-    let steps = ["step-download", "step-verify", "step-extract", "step-install"].map(|id| lang.tr(id));
+fn stage_index(progress: &crate::install::Progress) -> usize {
     use crate::install::Progress;
-    let failed = matches!(progress, Progress::Failed(_));
-    let current = match progress {
+    match progress {
         Progress::Resolving
         | Progress::WaitingForNetwork
         | Progress::Cancelling
@@ -1089,14 +1095,14 @@ fn install_stepper(ui: &mut egui::Ui, progress: &crate::install::Progress, lang:
         | Progress::Downloading { .. } => 1,
         Progress::Finishing { .. } => 2,
         Progress::Decrypting | Progress::Extracting { .. } => 3,
-        Progress::VerificationComplete
-        | Progress::Installing { .. }
-        | Progress::Queued
-        | Progress::Done
-        | Progress::RebootRequired
-        | Progress::Restarting
-        | Progress::Failed(_) => 4,
-    };
+        _ => 4,
+    }
+}
+fn install_stepper(ui: &mut egui::Ui, progress: &crate::install::Progress, lang: Language) {
+    let steps = ["step-download", "step-verify", "step-extract", "step-install"].map(|id| lang.tr(id));
+    use crate::install::Progress;
+    let failed = matches!(progress, Progress::Failed(_));
+    let current = stage_index(progress);
     let circle_r = 14.0;
     let spacing = 90.0;
     let total_width = spacing * (steps.len() as f32 - 1.0);
