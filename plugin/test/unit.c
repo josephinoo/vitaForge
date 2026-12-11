@@ -1,5 +1,6 @@
 #include "../jobs.h"
 #include "../md5.h"
+#include "../pace.h"
 #include "../plat.h"
 #include "../zipx.h"
 #include <stdio.h>
@@ -10,8 +11,43 @@ static int fails;
 
 static void md5_of(const char *s, char out[33]) { md5_t c; md5_init(&c); md5_update(&c, s, strlen(s)); md5_hex(&c, out); }
 
+/* pace.c: back off on card contention, ease off slowly, rest less only while idle */
+static void pace_tests(void)
+{
+	pace_t p;
+	pace_init(&p);
+	CHECK(pace_rest_ms(&p, 10, 1, 1000, 0, 4) == 10);           /* baseline 1 ms/file, 1x */
+	CHECK(p.base_us == 1000 && p.k_q8 == 256);
+	pace_rest_ms(&p, 10, 1, 5000, 0, 4);                         /* 5x the baseline: contention */
+	CHECK(p.k_q8 == 512);
+	for (int i = 0; i < 10; i++) pace_rest_ms(&p, 10, 1, 5000, 0, 4);
+	CHECK(p.k_q8 == 8 * 256);                                    /* capped at 8x */
+	CHECK(pace_rest_ms(&p, 10, 1, 1000, 0, 4) == 60);            /* back to normal: -25% -> 6x of 10 ms */
+	CHECK(p.k_q8 == 1536);
+	for (int i = 0; i < 40; i++) pace_rest_ms(&p, 10, 1, 1000, 0, 4);
+	CHECK(p.k_q8 == 256);                                        /* in use: never below 1x */
+	for (int i = 0; i < 40; i++) pace_rest_ms(&p, 10, 1, 1000, 1, 4);
+	CHECK(p.k_q8 == 64);                                         /* idle: down to 0.25x */
+	CHECK(pace_rest_ms(&p, 100, 0, 0, 1, 4) == 25);
+	CHECK(pace_rest_ms(&p, 1, 0, 0, 1, 4) == 4);                 /* floor */
+	CHECK(pace_rest_ms(&p, 100, 0, 0, 0, 4) == 100);             /* user back: 1x at once */
+	{ /* a folder filling up: the baseline follows slow growth instead of reading it as contention */
+		pace_t q; pace_init(&q);
+		uint64_t per = 1000;
+		for (int i = 0; i < 200; i++) { pace_rest_ms(&q, 10, 1, per, 1, 4); per += per / 100; }
+		CHECK(q.k_q8 == 64);
+		CHECK(q.base_us > 1000);
+	}
+	{ /* files == 0 leaves the state alone; rest capped at 1 s */
+		pace_t q; pace_init(&q); q.base_us = 500; q.k_q8 = 2048;
+		CHECK(pace_rest_ms(&q, 5000, 0, 0, 0, 4) == 1000);
+		CHECK(q.base_us == 500 && q.k_q8 == 2048);
+	}
+}
+
 int main(int argc, char **argv)
 {
+	pace_tests();
 	char h[33];
 	md5_of("", h);                CHECK(!strcmp(h, "d41d8cd98f00b204e9800998ecf8427e"));
 	md5_of("abc", h);             CHECK(!strcmp(h, "900150983cd24fb0d6963f7d28e17f72"));
@@ -34,6 +70,15 @@ int main(int argc, char **argv)
 	CHECK(!zipx_name_ok("ux0:/x", 6));
 	CHECK(!zipx_name_ok("", 0));
 
+	{ /* time left in the notification */
+		char e[24];
+		jobs_fmt_eta(e, sizeof(e), 0);    CHECK(!strcmp(e, ""));
+		jobs_fmt_eta(e, sizeof(e), 45);   CHECK(!strcmp(e, " \xc2\xb7 45 s"));
+		jobs_fmt_eta(e, sizeof(e), 61);   CHECK(!strcmp(e, " \xc2\xb7 2 min"));
+		jobs_fmt_eta(e, sizeof(e), 5999); CHECK(!strcmp(e, " \xc2\xb7 100 min"));
+		jobs_fmt_eta(e, sizeof(e), 6000); CHECK(!strcmp(e, " \xc2\xb7 2 h"));
+		jobs_fmt_eta(e, 4, 45);           CHECK(strlen(e) == 3); /* truncated, still terminated */
+	}
 	/* the notification's owner, so its icon */
 	CHECK(!strcmp(jobs_pick_owner("PORT00001", 1), "PORT00001"));
 	CHECK(!strcmp(jobs_pick_owner("PORT00001", 0), "VITAFORGE"));

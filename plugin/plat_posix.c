@@ -99,3 +99,5 @@ void plat_io_prio_restore(int old) { (void)old; }
 volatile uint32_t plat_probe_late_max_us, plat_probe_stat_max_us;
 void plat_probe_start(void) {}
 void plat_probe_stop(void) {}
+/* host: nobody holds a pad, always idle */
+uint32_t plat_user_idle_ms(void) { return 0xFFFFFFFFu; }

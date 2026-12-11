@@ -38,6 +38,8 @@ void     plat_io_prio_restore(int old);
 extern volatile uint32_t plat_probe_late_max_us, plat_probe_stat_max_us;
 void     plat_probe_start(void);
 void     plat_probe_stop(void);
+/* ms since the user last touched the pad (host: always idle) */
+uint32_t plat_user_idle_ms(void);
 /* calls cb(name) for each directory entry (no "." / ".."); 0 ok */
 int      plat_list(const char *dir, void (*cb)(const char *name, void *u), void *u);
 /* diagnostic breadcrumb (Vita: appends to bg/worker.log; host: no-op) */

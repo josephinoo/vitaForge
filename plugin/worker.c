@@ -8,6 +8,7 @@
 #include "notify_vita.h"
 #include "vpk_vita.h"
 #include "zipx.h"
+#include "pace.h"
 #include <string.h>
 
 #define MAX_TRIES 5
@@ -160,6 +161,25 @@ static void fmt_size(char *out, size_t cap, uint64_t b)
 }
 
 static uint64_t last_note;
+/* time left: smoothed bytes/s of this phase; reset when the phase changes or progress goes back */
+static struct { const char *phase; uint64_t start_us, last_us, last_have, rate; } E;
+static uint64_t eta_secs(const char *phase, uint64_t have, uint64_t total)
+{
+	uint64_t now = plat_us();
+	if (phase != E.phase || have < E.last_have) {
+		E.phase = phase; E.rate = 0; E.start_us = E.last_us = now; E.last_have = have;
+		return 0;
+	}
+	uint64_t dt = now - E.last_us;
+	if (dt >= 500000u) {
+		uint64_t inst = (have - E.last_have) * 1000000u / dt;
+		E.rate = E.rate ? (E.rate * 3 + inst) / 4 : inst;
+		E.last_us = now; E.last_have = have;
+	}
+	/* the first seconds are TLS setup / the index pass: no guess yet */
+	if (!E.rate || !total || have >= total || now - E.start_us < 3000000u) return 0;
+	return (total - have + E.rate - 1) / E.rate;
+}
 /* SceShell progress notification, at most once a second: real bytes, not a stand-in */
 static void note(const char *phase, uint64_t have, uint64_t total, int force)
 {
@@ -167,12 +187,14 @@ static void note(const char *phase, uint64_t have, uint64_t total, int force)
 	if (!force && now == last_note) return;
 	last_note = now;
 	plat_keep_awake(); /* screen-off sleep killed the socket mid-download (2026-12-08) */
-	char sub[96], a[24], b[24];
+	char sub[128], a[24], b[24];
 	unsigned pct = total ? (unsigned)(have * 100 / total) : 0;
 	if (total) {
 		fmt_size(a, sizeof(a), have);
 		fmt_size(b, sizeof(b), total);
-		plat_snprintf(sub, sizeof(sub), "%s %s / %s (%u%%)", phase, a, b, pct);
+		char eta[24];
+		jobs_fmt_eta(eta, sizeof(eta), eta_secs(phase, have, total));
+		plat_snprintf(sub, sizeof(sub), "%s %s / %s (%u%%)%s", phase, a, b, pct, eta);
 	} else plat_snprintf(sub, sizeof(sub), "%s", phase);
 	notify_progress(C.job.name, sub, (float)pct, C.job.title_id, S.pause_q);
 }
@@ -188,7 +210,10 @@ static int dl_cb(uint64_t have, uint64_t total, void *u)
 
 /* Temporary perf log (2026-12-07, "the plugin freezes the Vita"): every 10 s, where the
  * extraction spent its time. ms values in worker.log are hex. */
-static struct { uint64_t win, last, work, notes, saves, sleeps, slowest, bytes0, cancel_at; unsigned calls; } X;
+static uint64_t ex_meta_seen; /* zipx_meta_us at the last callback */
+static uint32_t ex_files_seen; /* zipx_files at the last callback */
+static pace_t ex_pace;
+static struct { uint64_t win, last, work, notes, saves, sleeps, slowest, bytes0, cancel_at; unsigned calls, idle_calls; } X;
 /* worst single op per window: a blocking SceIo call no yield can split, and the probe's view */
 static void ex_max_log(void)
 {
@@ -212,6 +237,9 @@ static void ex_perf(uint64_t done)
 	plat_log("perf ex sleep ms", (int64_t)(X.sleeps / 1000));
 	plat_log("perf ex slowest slice ms", (int64_t)(X.slowest / 1000));
 	plat_log("perf ex slices", X.calls);
+	plat_log("perf ex idle slices", X.idle_calls);
+	plat_log("perf ex pace k x256", ex_pace.k_q8);
+	plat_log("perf ex pace base us", ex_pace.base_us);
 	plat_log("perf ex KB written", (int64_t)((done - X.bytes0) >> 10));
 	plat_log("perf ex files", zipx_files);
 	plat_log("perf ex open+close+rename ms", (int64_t)(zipx_meta_us / 1000));
@@ -247,15 +275,22 @@ static int ex_cb(uint64_t done, uint64_t total, void *u)
 	{
 		uint32_t worked = X.last ? (uint32_t)((t0 - X.last) / 1000u) : 0;
 		uint32_t floor_ms = strcmp(C.job.kind, "data") ? 8 : 4;
-		/* cap 250 ms, not 50: slices of many small files run 100-200 ms, and a 50 ms cap
-		 * still left the card busy 65% of the time (2026-12-07); cancel waits at most this */
-		/* 1x again: the shell crawled from ~850 ms of .vfpart/rename per file, gone since direct
-		 * writes (2026-12-08); 2x then made a data install crawl instead */
-		plat_sleep_ms(worked < floor_ms ? floor_ms : worked > 250 ? 250 : worked);
+		/* adaptive (MS Manners / TCP Nice): creating files in a folder of thousands walks it on the
+		 * card, and SceShell's reads queue behind those kernel-side ops (no thread priority reaches
+		 * them). Our own open/close latency rising above its baseline means the shell is on the card:
+		 * back off; nobody touching the pad: rest less. See pace.c. */
+		uint64_t meta_us = zipx_meta_us >= ex_meta_seen ? zipx_meta_us - ex_meta_seen : zipx_meta_us;
+		uint32_t files = zipx_files >= ex_files_seen ? zipx_files - ex_files_seen : zipx_files;
+		int idle = plat_user_idle_ms() >= 5000u;
+		X.idle_calls += (unsigned)idle;
+		uint32_t rest = pace_rest_ms(&ex_pace, worked, files, meta_us, idle, floor_ms);
+		plat_sleep_ms(rest);
 	}
 	X.last = plat_us();
 	X.sleeps += X.last - t2;
 	ex_perf(done);
+	ex_meta_seen = zipx_meta_us; /* after ex_perf, which may have zeroed them */
+	ex_files_seen = zipx_files;
 	int stop = cancel_requested();
 	if (stop && !X.cancel_at) X.cancel_at = plat_us();
 	return stop;
@@ -365,6 +400,9 @@ static int extract_job(int vpk, char tid[16])
 {
 	memset(&X, 0, sizeof(X)); /* else the gap since the last job reads as one slice */
 	zipx_meta_max_us = zipx_io_max_us = zipx_inflate_max_us = 0;
+	ex_meta_seen = zipx_meta_us;
+	ex_files_seen = zipx_files;
+	pace_init(&ex_pace);
 	int prev = plat_thread_prio(PLAT_PRIO_EXTRACT);
 	int prev_io = plat_io_prio_low();
 	plat_probe_start();
@@ -466,6 +504,7 @@ static const char *game_key(void) { return C.job.title_id[0] ? C.job.title_id : 
 static void run(void)
 {
 	last_note = 0;
+	memset(&E, 0, sizeof(E)); /* a new job: no speed carried over from the last one */
 	load_strings();
 	/* another game: close the last one's notification so the new one gets its own icon */
 	if (end_pending && strcmp(end_key, game_key())) { end_pending = 0; notify_progress_end(end_title, end_how); }

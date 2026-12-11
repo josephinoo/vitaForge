@@ -151,3 +151,13 @@ const char *jobs_pick_owner(const char *title_id, int installed)
 {
 	return installed && title_id && strlen(title_id) == 9 ? title_id : "VITAFORGE";
 }
+
+void jobs_fmt_eta(char *out, int cap, uint64_t secs)
+{
+	if (cap <= 0) return;
+	out[0] = 0;
+	if (!secs) return;
+	if (secs < 60) plat_snprintf(out, (size_t)cap, " \xc2\xb7 %u s", (unsigned)secs);
+	else if (secs < 100 * 60) plat_snprintf(out, (size_t)cap, " \xc2\xb7 %u min", (unsigned)((secs + 59) / 60));
+	else plat_snprintf(out, (size_t)cap, " \xc2\xb7 %u h", (unsigned)((secs + 3599) / 3600));
+}

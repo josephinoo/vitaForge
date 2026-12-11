@@ -2,6 +2,7 @@
 #include <psp2/kernel/processmgr.h>
 #include "plat.h"
 #include <psp2/appmgr.h>
+#include <psp2/ctrl.h>
 #include <psp2/io/dirent.h>
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
@@ -233,4 +234,28 @@ void plat_probe_stop(void)
 {
 	probe_run = 0;
 	if (probe_tid >= 0) { sceKernelWaitThreadEnd(probe_tid, NULL, NULL); sceKernelDeleteThread(probe_tid); probe_tid = -1; }
+}
+
+/* ms since the pad last changed (buttons or a stick off-centre move). On a peek error the
+ * user counts as active: the extraction then paces as conservatively as before. */
+uint32_t plat_user_idle_ms(void)
+{
+	static uint32_t last_buttons;
+	static uint8_t last_lx = 128, last_ly = 128, last_rx = 128, last_ry = 128;
+	static uint64_t last_change;
+	uint64_t now = plat_us();
+	if (!last_change) last_change = now;
+	SceCtrlData pad;
+	memset(&pad, 0, sizeof(pad));
+	if (sceCtrlPeekBufferPositive(0, &pad, 1) < 0) return 0;
+#define MOVED(a, b) ((a) > (b) ? (a) - (b) > 24 : (b) - (a) > 24)
+	if (pad.buttons != last_buttons || MOVED(pad.lx, last_lx) || MOVED(pad.ly, last_ly)
+	    || MOVED(pad.rx, last_rx) || MOVED(pad.ry, last_ry)) {
+		last_change = now;
+		last_buttons = pad.buttons;
+		last_lx = pad.lx; last_ly = pad.ly; last_rx = pad.rx; last_ry = pad.ry;
+	}
+#undef MOVED
+	uint64_t ms = (now - last_change) / 1000u;
+	return ms > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)ms;
 }

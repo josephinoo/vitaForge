@@ -36,6 +36,9 @@ int state_write(const char *path, const state_t *s);
  * (installed = ux0:app/<title_id> exists), else VitaForge's. */
 const char *jobs_pick_owner(const char *title_id, int installed);
 
+/* " · 45 s" / " · 12 min" / " · 2 h" (rounded up) for a notification; "" when secs is 0 */
+void jobs_fmt_eta(char *out, int cap, uint64_t secs);
+
 /* Tiny helpers shared with the tests */
 int kv_get(const char *text, const char *key, char *out, int cap); /* 1 found */
 #endif

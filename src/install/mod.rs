@@ -1259,16 +1259,11 @@ async fn probe_remote_length(url: &str) -> Option<u64> {
 /// Routes a Vita VPK (and optional Game Data ZIP) through Sony's native LiveArea
 /// download bar + `vitaforge_bg.suprx` when the plugin is active. Returns `Ok(false)`
 /// to fall back cleanly to the foreground installer.
-async fn try_queue_native_bg_vita(
-    entry: &AppEntry,
-    vpk_url: &str,
-    vpk_size_hint: u64,
-    data_plan: Option<&(&str, PathBuf)>,
-) -> Result<bool> {
-    let bg_mode = crate::data::settings::bg_download_mode();
-    if bg_mode == crate::data::settings::BackgroundDownloadMode::Off {
-        log_file("bgdl fallback: BackgroundDownloadMode is Off");
-        return Ok(false);
+/// Whether the plugin can take a background job right now (cheap: no network).
+fn bg_queue_ready(what: &str) -> bool {
+    if crate::data::settings::bg_download_mode() == crate::data::settings::BackgroundDownloadMode::Off {
+        log_file(&format!("{what}: BackgroundDownloadMode is Off"));
+        return false;
     }
     let dir = Path::new(bg_jobs::QUEUE_DIR);
     let now = std::time::SystemTime::now()
@@ -1276,89 +1271,55 @@ async fn try_queue_native_bg_vita(
         .map_or(0, |d| d.as_secs());
     if !bg_jobs::native_ready(dir, now) {
         log_file(&format!(
-            "bgdl fallback: native_ready=false (hook={}, ping={}, alive={})",
+            "{what}: native_ready=false (hook={}, ping={}, alive={})",
             dir.join("hook").exists(),
             bg_jobs::proxy_ping(),
             bg_jobs::plugin_alive(dir, now)
         ));
+        return false;
+    }
+    true
+}
+
+/// Hands a port's game data to the plugin once its VPK is installed in-app: the VPK is small
+/// and installs at once, the data (often GBs) downloads and extracts in the background.
+/// `Ok(false)`: the plugin can't take it, so the caller installs the data in-app.
+async fn try_queue_bg_data(entry: &AppEntry, data_url: &str, data_dest: &Path) -> Result<bool> {
+    if !bg_queue_ready("bg data fallback") {
         return Ok(false);
     }
-    let data_probe = async {
-        match data_plan {
-            Some((data_url, _)) => Some(probe_content_length(data_url, entry.data_size_bytes).await),
-            None => None,
-        }
-    };
-    let (vpk_opt, data_opt, ()) = tokio::join!(
-        probe_content_length(vpk_url, vpk_size_hint),
-        data_probe,
-        stage_bgdl_icon(entry),
-    );
-    let Some(vpk_size) = vpk_opt else {
-        log_file(&format!("bgdl fallback for '{}': unknown VPK size", entry.name));
+    let (size, ()) = tokio::join!(probe_content_length(data_url, entry.data_size_bytes), stage_bgdl_icon(entry));
+    let Some(size) = size else {
+        log_file(&format!("bg data fallback for '{}': unknown data ZIP size", entry.name));
         return Ok(false);
-    };
-    let data_job = if let Some((data_url, data_dest)) = data_plan {
-        let Some(data_size) = data_opt.flatten() else {
-            log_file(&format!("bgdl fallback for '{}': unknown data ZIP size", entry.name));
-            return Ok(false);
-        };
-        let key: String = entry
-            .id
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .collect();
-        let safe_key = if key.is_empty() { "data".to_owned() } else { key };
-        Some(bg_jobs::Job {
-            url: (*data_url).to_owned(),
-            dest: format!("{}/{safe_key}_data.zip", bg_jobs::QUEUE_DIR),
-            extract_to: data_dest.to_string_lossy().into_owned(),
-            name: format!("{} (Data)", entry.name),
-            md5: String::new(),
-            kind: bg_jobs::Kind::Data,
-            size: data_size,
-            overwrite: true,
-            title_id: entry.titleid.trim().to_owned(),
-        })
-    } else {
-        None
     };
     let key: String = entry
         .id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .collect();
-    let safe_key = if key.is_empty() { "app".to_owned() } else { key };
-    let vpk_job = bg_jobs::Job {
-        url: vpk_url.to_owned(),
-        dest: format!("{}/{safe_key}.vpk", bg_jobs::QUEUE_DIR),
-        extract_to: String::new(),
-        name: entry.name.clone(),
+    let safe_key = if key.is_empty() { "data".to_owned() } else { key };
+    let job = bg_jobs::Job {
+        url: data_url.to_owned(),
+        dest: format!("{}/{safe_key}_data.zip", bg_jobs::QUEUE_DIR),
+        extract_to: data_dest.to_string_lossy().into_owned(),
+        name: format!("{} (Data)", entry.name),
         md5: String::new(),
-        kind: bg_jobs::Kind::Vpk,
-        size: vpk_size,
+        kind: bg_jobs::Kind::Data,
+        size,
         overwrite: true,
         title_id: entry.titleid.trim().to_owned(),
     };
-
-    let _ = std::fs::remove_file(&vpk_job.dest);
-    // The plugin downloads it itself: Sony's bar caps a relay at ~166 KB/s (measured
-    // 2026-12-04) while the plugin pulls 7 MB/s. Progress lives in Downloads + notifications.
-    queue_with_card(dir, &vpk_job).await.context("Failed to queue background VPK download")?;
-    if let Some(djob) = data_job {
-        // distinct id (ids are millisecond stamps) and FIFO after the VPK
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-        let _ = std::fs::remove_file(&djob.dest);
-        queue_with_card(dir, &djob).await.context("Failed to queue background data download")?;
-    }
-    log_file(&format!("Queued '{}' for native background download", entry.name));
+    let _ = std::fs::remove_file(&job.dest);
+    queue_with_card(Path::new(bg_jobs::QUEUE_DIR), &job).await.context("Failed to queue background data download")?;
+    log_file(&format!("Queued the game data of '{}' for background download", entry.name));
     Ok(true)
 }
 
 /// Queues a background job: the plugin downloads it (fast path), or LiveArea's bar does (native).
 async fn queue_with_card(dir: &Path, job: &bg_jobs::Job) -> Result<String> {
-    // BGDL is only for NPS PS Vita games (run_nps_vita); homebrew, PSP/PS1 and ROMs always
-    // go through the plugin.
+    // Routing: NPS Vita PKGs go to LiveArea's BGDL (run_nps_vita); homebrew/port VPKs install
+    // in-app and only their game data comes here; PSP/PS1 PKGs and ROMs come here whole.
     // The plugin downloads and shows its own progress notification with the real size.
     bg_jobs::enqueue(dir, job)
 }
@@ -1462,16 +1423,15 @@ async fn run_vita(
 ) -> Result<Progress> {
     let _ = tx.send(Progress::Resolving);
     let resolving = std::time::Instant::now();
-    let (url, resolved_vpk_size) = match entry.source.as_deref() {
+    let url = match entry.source.as_deref() {
         Some(repo) => match download::or_cancelled(cancel, async { Ok(github::latest_release(repo).await) }).await? {
             Some(release) => {
                 println!("using github release {} for {}", release.tag, entry.name);
-                let sz = if release.vpk_size > 0 { release.vpk_size } else { entry.size_bytes };
-                (release.vpk_url, sz)
+                release.vpk_url
             }
-            None => (entry.download_url.clone(), entry.size_bytes),
+            None => entry.download_url.clone(),
         },
-        None => (entry.download_url.clone(), entry.size_bytes),
+        None => entry.download_url.clone(),
     };
     log_file(&format!("resolved the download link in {:.1}s", resolving.elapsed().as_secs_f32()));
     if url.is_empty() {
@@ -1501,9 +1461,8 @@ async fn run_vita(
         None => None,
     };
     let defer = data_plan.as_ref().is_some_and(|(_, d)| data_in_app_dir(d, &titleid));
-    if !defer && try_queue_native_bg_vita(entry, &url, resolved_vpk_size, data_plan.as_ref()).await? {
-        return Ok(Progress::Queued);
-    }
+    // The VPK always installs here; with the plugin ready, its data goes to the background after.
+    let bg_data = data_plan.is_some() && bg_queue_ready("bg data fallback");
     // Data kept inside the app dir (saves, ports' assets) must survive an update.
     for path in app_dirs_to_clear(&titleid, defer) {
         if installed::vita_fs::exists(&path) || Path::new(&path).exists() {
@@ -1516,7 +1475,9 @@ async fn run_vita(
         }
     }
     let mut deferred_md5 = None;
-    if let Some((data_url, _)) = &data_plan {
+    if bg_data {
+        download(&url, Path::new(TEMP_VPK), tx, cancel).await?;
+    } else if let Some((data_url, _)) = &data_plan {
         deferred_md5 = stage_data_and_vpk(data_url, &temp_data_path(entry), &url, defer, tx, cancel).await?;
         log_file(if defer { "game data downloaded, extracting after promote" } else { "game data staged, extracting the vpk" });
     } else {
@@ -1568,6 +1529,21 @@ async fn run_vita(
     if Path::new(EXTRACT_DIR).exists() {
         let _ = std::fs::remove_dir_all(EXTRACT_DIR);
         bail!("the system didn't accept the package");
+    }
+    if let (true, Some((data_url, data_dest))) = (bg_data, &data_plan) {
+        if defer {
+            installed::stamp_aux_hash(&Path::new("ux0:app").join(&titleid), &entry.hash2);
+        }
+        // Promoted first, so a failed VPK never leaves new data beside the old app.
+        if try_queue_bg_data(entry, data_url, data_dest).await? {
+            return Ok(Progress::Done);
+        }
+        let md5 = fetch_data(data_url, &temp_data_path(entry), tx, cancel).await?;
+        extract_after_promote(&temp_data_path(entry), data_dest, md5, tx, cancel).await?;
+        if defer {
+            installed::stamp_aux_hash(&Path::new("ux0:app").join(&titleid), &entry.hash2);
+        }
+        return Ok(Progress::Done);
     }
     if let (false, Some((_, data_dest))) = (defer, &data_plan) {
         let stage = PathBuf::from(DATA_STAGE_DIR);
@@ -1638,14 +1614,13 @@ async fn check_digest(entry: &AppEntry, dir: &Path) -> Result<()> {
         }
     }
 }
-async fn stage_data_and_vpk(
+/// Downloads a game's data ZIP to `dest` (resuming a partial one); returns its streamed md5.
+async fn fetch_data(
     data_url: &str,
     dest: &Path,
-    vpk_url: &str,
-    defer: bool,
     tx: &watch::Sender<Progress>,
     cancel: &Arc<AtomicBool>,
-) -> Result<Option<Option<String>>> {
+) -> Result<Option<String>> {
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("couldn't create {}", dir.display()))?;
     }
@@ -1669,7 +1644,18 @@ async fn stage_data_and_vpk(
         bytes as f64 / 1024.0 / secs,
         if fetched.is_ok() { "ok" } else { "failed" },
     ));
-    let md5 = fetched.context("couldn't download the required game data")?;
+    fetched.context("couldn't download the required game data")
+}
+
+async fn stage_data_and_vpk(
+    data_url: &str,
+    dest: &Path,
+    vpk_url: &str,
+    defer: bool,
+    tx: &watch::Sender<Progress>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<Option<Option<String>>> {
+    let md5 = fetch_data(data_url, dest, tx, cancel).await?;
     if defer {
         // Data lands inside the app dir: the promoter must run first, so only the VPK overlaps.
         let vpk_res = download(vpk_url, Path::new(TEMP_VPK), tx, cancel).await;
