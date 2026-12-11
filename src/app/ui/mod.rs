@@ -59,7 +59,6 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
             app.pending_catalog.is_some(),
             app.install.as_ref().map(|j| &j.progress),
             self_update,
-            app.loading_step(),
         ),
         AppState::Catalog(catalog) => {
             catalog_view(ctx, app, catalog)

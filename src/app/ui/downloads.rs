@@ -598,6 +598,24 @@ fn plugin_badge(ui: &mut egui::Ui, lang: Language) {
     ui.painter().galley(egui::pos2(rect.left() + 19.0, rect.center().y - galley.size().y / 2.0), galley, color);
 }
 
+/// Renders the Background Downloads Manager inside a Settings subpage.
+pub fn render(ui: &mut egui::Ui, lang: Language) {
+    ui.horizontal(|ui| {
+        plugin_badge(ui, lang);
+        ui.add_space(8.0);
+        if ui.button(lang.tr("dl-clear")).clicked() {
+            clear_finished();
+        }
+    });
+    ui.add_space(8.0);
+    let rows = grouped();
+    if rows.is_empty() {
+        empty_state(ui, lang);
+    } else {
+        render_list(ui, lang, &rows, None, &mut Vec::new());
+    }
+}
+
 /// Centered glass modal: active downloads, what's up next, and recent results.
 pub fn modal(ctx: &egui::Context, lang: Language, cursor: usize, commands: &mut Vec<crate::input::AppCommand>) {
     use crate::app::ui::detail::prompt_chip;

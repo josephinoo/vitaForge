@@ -329,6 +329,8 @@ impl InstalledIndex {
                 index.publish_themes(&themes);
                 ctx.request_repaint();
                 *index.scanned_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                // Free space read here, off the UI thread: Home shows it without querying on a tab switch.
+                crate::app::sysinfo::storage_fresh("ux0:");
                 index.scanning.store(false, Ordering::Release);
                 let pending = index.pending.lock().unwrap_or_else(|e| e.into_inner()).take();
                 if let Some(entries) = pending {

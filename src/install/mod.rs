@@ -307,7 +307,7 @@ pub fn space_shortfall(entry: &AppEntry) -> Option<(u64, u64)> {
     shortfall(
         entry.size_bytes,
         entry.data_size_bytes,
-        crate::app::sysinfo::storage("ux0:"),
+        crate::app::sysinfo::storage_fresh("ux0:"),
     )
 }
 fn check_free_space(
@@ -468,7 +468,7 @@ pub fn write_report(entry: &AppEntry, reason: &str) -> Result<String> {
     let dir = "ux0:data/vitaforge/reports";
     std::fs::create_dir_all(dir).context("couldn't create the reports folder")?;
     let path = format!("{dir}/{label}.txt");
-    let free = crate::app::sysinfo::storage("ux0:")
+    let free = crate::app::sysinfo::storage_fresh("ux0:")
         .map(|(used, total)| crate::data::cache_manager::format_bytes(total.saturating_sub(used)))
         .unwrap_or_else(|| "unknown".to_owned());
     let body = format!(
@@ -1131,7 +1131,7 @@ async fn run_self_update(
     if url.is_empty() {
         bail!("no download link for this update");
     }
-    check_free_space(entry.size_bytes, 0, crate::app::sysinfo::storage("ux0:"))?;
+    check_free_space(entry.size_bytes, 0, crate::app::sysinfo::storage_fresh("ux0:"))?;
     std::fs::create_dir_all(WORK_DIR).context("couldn't create the work folder")?;
     let _ = std::fs::remove_dir_all(SELF_STAGE_DIR);
     download(&url, Path::new(TEMP_VPK), tx, cancel).await?;
@@ -1480,7 +1480,7 @@ async fn run_vita(
     check_free_space(
         entry.size_bytes,
         entry.data_size_bytes,
-        crate::app::sysinfo::storage("ux0:"),
+        crate::app::sysinfo::storage_fresh("ux0:"),
     )?;
     std::fs::create_dir_all(WORK_DIR).context("couldn't create the work folder")?;
     let _ = std::fs::remove_dir_all(EXTRACT_DIR);
@@ -1745,6 +1745,7 @@ fn spawn_data_extract(
             }
         }
         if verdict.is_ok() {
+            record_data_dirs(&dest_owned, &data_dest_owned, &written);
             let _ = tx_worker.send(Progress::VerificationComplete);
             discard_data_download(&dest_owned);
         }
@@ -1824,6 +1825,53 @@ fn data_present(entry: &AppEntry) -> bool {
         }
         Err(_) => entry.data_extract_path.as_deref().is_some_and(|d| removable_data_dir(d) && non_empty(d)),
     }
+}
+
+/// Per game, the top-level folders its data zip created (the plugin writes the same file).
+const DATA_DIRS: &str = "ux0:data/vitaforge/datadirs";
+
+fn data_key(entry: &AppEntry) -> String {
+    entry.id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect()
+}
+
+/// `zip` is temp_data_path(entry): its parent folder is the entry key.
+fn record_data_dirs(zip: &Path, root: &Path, written: &[PathBuf]) {
+    let Some(key) = zip.parent().and_then(|p| p.file_name()).and_then(|k| k.to_str()) else { return };
+    let mut tops: Vec<PathBuf> = written
+        .iter()
+        .filter_map(|p| p.strip_prefix(root).ok()?.components().next())
+        .map(|c| root.join(c))
+        .collect();
+    tops.sort();
+    tops.dedup();
+    let body: String = tops.iter().map(|p| format!("{}\n", p.to_string_lossy())).collect();
+    let _ = std::fs::create_dir_all(DATA_DIRS);
+    let _ = std::fs::write(Path::new(DATA_DIRS).join(format!("{key}.txt")), body);
+}
+
+/// Only a game's own folder: one level under ux0:data/uma0:data, never VitaForge's or a root.
+fn removable_data_dir(path: &str) -> bool {
+    let p = path.trim().trim_end_matches('/').to_ascii_lowercase();
+    ["ux0:data/", "uma0:data/", "ur0:data/"].iter().any(|root| {
+        p.strip_prefix(root)
+            .is_some_and(|rest| !rest.is_empty() && !rest.contains('/') && !rest.contains("..") && rest != "vitaforge")
+    })
+}
+
+/// Deletes the game data an install left outside the app folder. Installs before this was
+/// recorded fall back to the catalog's own data path when it names a game folder.
+pub fn remove_game_data(entry: &AppEntry) {
+    let record = Path::new(DATA_DIRS).join(format!("{}.txt", data_key(entry)));
+    let listed: Vec<String> = match std::fs::read_to_string(&record) {
+        Ok(text) => text.lines().map(str::to_owned).collect(),
+        Err(_) => entry.data_extract_path.iter().cloned().collect(),
+    };
+    for dir in listed.iter().filter(|d| removable_data_dir(d)) {
+        let p = Path::new(dir.trim());
+        let gone = if p.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
+        log_file(&format!("uninstall: removed game data {dir} ({})", if gone.is_ok() { "ok" } else { "failed" }));
+    }
+    let _ = std::fs::remove_file(record);
 }
 
 fn data_in_app_dir(dest: &Path, titleid: &str) -> bool {

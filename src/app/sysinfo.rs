@@ -1,7 +1,6 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const STORAGE_CACHE_TTL: Duration = Duration::from_secs(15);
 const BATTERY_CACHE_TTL: Duration = Duration::from_secs(5);
 
 #[cfg(target_os = "vita")]
@@ -121,25 +120,26 @@ fn battery_percent_uncached() -> Option<u8> {
 }
 
 struct StorageCache {
-    at: Instant,
     value: Option<(u64, u64)>,
 }
 static STORAGE_CACHE: Mutex<Option<StorageCache>> = Mutex::new(None);
 
+/// Cached until the next installed scan (boot, back from LiveArea, after an install): Home and the footer read it every frame, and a fresh
+/// sceAppMgrGetDevInfo on the UI thread stalled the frame when coming back to Home.
 pub fn storage(dev: &str) -> Option<(u64, u64)> {
-    if let Ok(guard) = STORAGE_CACHE.lock() {
-        if let Some(cache) = guard.as_ref() {
-            if cache.at.elapsed() < STORAGE_CACHE_TTL {
-                return cache.value;
-            }
-        }
+    if let Ok(guard) = STORAGE_CACHE.lock()
+        && let Some(cache) = guard.as_ref()
+    {
+        return cache.value;
     }
+    storage_fresh(dev)
+}
+
+/// Queries now and updates the cache: from the scan thread and free-space checks, never a frame.
+pub fn storage_fresh(dev: &str) -> Option<(u64, u64)> {
     let value = storage_uncached(dev);
     if let Ok(mut guard) = STORAGE_CACHE.lock() {
-        *guard = Some(StorageCache {
-            at: Instant::now(),
-            value,
-        });
+        *guard = Some(StorageCache { value });
     }
     value
 }
