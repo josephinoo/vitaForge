@@ -44,6 +44,8 @@ uint32_t plat_user_idle_ms(void);
 int      plat_list(const char *dir, void (*cb)(const char *name, void *u), void *u);
 /* diagnostic breadcrumb (Vita: appends to bg/worker.log; host: no-op) */
 void     plat_log(const char *tag, int64_t value);
+/* 1: this thread's plat_log lines are batched; 0: written in one go (host: no-op) */
+void     plat_log_hold(int on);
 /* Worker priority (unzip/MD5/install: heavy CPU): below SceShell's UI threads (lower number = higher
  * priority, user range 64..191) so they never freeze the shell. */
 #define BG_PRIO 0xA0

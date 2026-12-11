@@ -55,6 +55,10 @@ int plat_mkdir_p(const char *path)
 	char t[PLAT_PATH_MAX];
 	size_t n = strlen(path);
 	if (n >= sizeof(t)) return -1;
+	/* the parent usually exists: one mkdir instead of a Dopen per level. "exists" is the same
+	 * 0x80010011 as plat_open's; any other refusal falls back to the walk below */
+	int r = sceIoMkdir(path, 0777);
+	if (r >= 0 || (unsigned)r == 0x80010011u) return 0;
 	memcpy(t, path, n + 1);
 	for (size_t i = 1; i <= n; i++)
 		if (t[i] == '/' || t[i] == 0) {
@@ -149,6 +153,22 @@ void plat_free(void *p)
 	}
 }
 
+static void log_write(const char *s, uint32_t n)
+{
+	int fd = sceIoOpen("ux0:data/vitaforge/bg/worker.log", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0777);
+	if (fd >= 0) { sceIoWrite(fd, s, n); sceIoClose(fd); }
+}
+
+/* plat_log_hold: a perf window's ~20 lines in one open/write/close instead of 20 */
+static SceUID log_hold_tid = -1;
+static char log_buf[2048];
+static uint32_t log_held;
+static void log_flush(void)
+{
+	if (log_held) log_write(log_buf, log_held);
+	log_held = 0;
+}
+
 void plat_log(const char *tag, int64_t v)
 {
 	static const char hx[] = "0123456789abcdef";
@@ -163,8 +183,22 @@ void plat_log(const char *tag, int64_t v)
 	*p++ = ' '; *p++ = '0'; *p++ = 'x';
 	for (int s = 28; s >= 0; s -= 4) *p++ = hx[((uint32_t)v >> s) & 15];
 	*p++ = '\n';
-	int fd = sceIoOpen("ux0:data/vitaforge/bg/worker.log", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0777);
-	if (fd >= 0) { sceIoWrite(fd, line, (uint32_t)(p - line)); sceIoClose(fd); }
+	uint32_t n = (uint32_t)(p - line);
+	/* held by this thread: batch the line (proxy threads log too, they always write straight) */
+	if (log_hold_tid >= 0 && sceKernelGetThreadId() == log_hold_tid) {
+		if (log_held + n > sizeof(log_buf)) log_flush();
+		memcpy(log_buf + log_held, line, n);
+		log_held += n;
+		return;
+	}
+	log_write(line, n);
+}
+
+void plat_log_hold(int on)
+{
+	if (on) { log_hold_tid = sceKernelGetThreadId(); return; }
+	log_flush();
+	log_hold_tid = -1;
 }
 
 int plat_thread_prio(int prio)
@@ -198,14 +232,16 @@ void plat_io_prio_restore(int old)
 volatile uint32_t plat_probe_late_max_us, plat_probe_stat_max_us;
 static volatile int probe_run;
 static SceUID probe_tid = -1;
+#define PROBE_US 50000
 static int probe_thread(SceSize a, void *p)
 {
 	(void)a; (void)p;
 	uint64_t next_stat = plat_us();
 	while (probe_run) {
 		uint64_t t0 = plat_us();
-		sceKernelDelayThread(10000);
-		uint64_t t1 = plat_us(), late = t1 - t0 > 10000 ? t1 - t0 - 10000 : 0;
+		/* 50 ms, not 10: at 0x60 (SceShell's UI priority) a 100 Hz probe was itself a cost */
+		sceKernelDelayThread(PROBE_US);
+		uint64_t t1 = plat_us(), late = t1 - t0 > PROBE_US ? t1 - t0 - PROBE_US : 0;
 		if (late > plat_probe_late_max_us) plat_probe_late_max_us = (uint32_t)late;
 		if (t1 >= next_stat) {
 			SceIoStat st;

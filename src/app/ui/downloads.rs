@@ -290,13 +290,19 @@ fn cache() -> &'static Mutex<Cache> {
 /// Rows in display order (active, queued, recent). Cached 1s so the modal doesn't hit the
 /// disk every frame; `refresh` forces a re-read. Speeds come from the byte delta between reads.
 /// The running or queued background download of title `name`, if any (detail button, duplicate guard).
+/// Called every frame on the detail page: finds the row under the lock instead of cloning them all.
 pub fn in_flight(name: &str) -> Option<BgDownloadRow> {
-    grouped().into_iter().find(|r| {
+    rows_locked().rows.iter().find(|r| {
         r.title == name && matches!(r.section, Section::Active | Section::Queued) && matches!(r.tone, Tone::Busy | Tone::Paused)
-    })
+    }).cloned()
 }
 
 pub fn grouped() -> Vec<BgDownloadRow> {
+    rows_locked().rows.clone()
+}
+
+/// The cache, with a background re-read started when it is due.
+fn rows_locked() -> std::sync::MutexGuard<'static, Cache> {
     let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
     // snapshot() lists the queue and every LiveArea card on the card: a stall of several
     // frames that made Home flicker under the open modal (2026-12-05). Read it off the UI thread.
@@ -306,7 +312,8 @@ pub fn grouped() -> Vec<BgDownloadRow> {
     let every = Duration::from_secs(if idle { 10 } else { 1 });
     if !c.busy && c.at.is_none_or(|t| t.elapsed() >= every) {
         c.busy = true;
-        let spawned = std::thread::Builder::new().name("dl-rows".into()).spawn(|| {
+        // 256 KiB like the tokio workers: std's default reserved 2 MiB for every re-read
+        let spawned = std::thread::Builder::new().name("dl-rows".into()).stack_size(256 * 1024).spawn(|| {
             let rows = snapshot();
             let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
             apply(&mut c, rows);
@@ -319,7 +326,7 @@ pub fn grouped() -> Vec<BgDownloadRow> {
             c.busy = false;
         }
     }
-    c.rows.clone()
+    c
 }
 
 fn apply(c: &mut Cache, mut rows: Vec<BgDownloadRow>) {

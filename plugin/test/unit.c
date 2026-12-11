@@ -45,6 +45,47 @@ static void pace_tests(void)
 	}
 }
 
+extern unsigned long plat_posix_reads;
+static void le16(FILE *f, unsigned v) { fputc(v & 255, f); fputc(v >> 8 & 255, f); }
+static void le32(FILE *f, unsigned long v) { le16(f, v & 0xFFFF); le16(f, v >> 16 & 0xFFFF); }
+static void count_top(const char *name, void *u) { (void)name; (*(int *)u)++; }
+
+/* zipx_top_names on a zip of 500 empty stored files in 3 folders: the 3 names, and a few
+ * windowed reads instead of two tiny reads per entry (6,500 card requests for 3,215 files) */
+static void top_names_test(const char *dir)
+{
+	enum { N = 500 };
+	char p[600], name[32];
+	unsigned long lho[N];
+	snprintf(p, sizeof p, "%s/many.zip", dir);
+	FILE *f = fopen(p, "wb");
+	if (!f) { CHECK(0); return; }
+	for (int i = 0; i < N; i++) {
+		int nl = snprintf(name, sizeof name, "d%d/f%04d.bin", i % 3, i);
+		lho[i] = (unsigned long)ftell(f);
+		le32(f, 0x04034b50); le16(f, 20); le16(f, 0); le16(f, 0); le32(f, 0);
+		le32(f, 0); le32(f, 0); le32(f, 0); le16(f, (unsigned)nl); le16(f, 0);
+		fwrite(name, 1, (size_t)nl, f);
+	}
+	unsigned long cd = (unsigned long)ftell(f);
+	for (int i = 0; i < N; i++) {
+		int nl = snprintf(name, sizeof name, "d%d/f%04d.bin", i % 3, i);
+		le32(f, 0x02014b50); le16(f, 20); le16(f, 20); le16(f, 0); le16(f, 0); le32(f, 0);
+		le32(f, 0); le32(f, 0); le32(f, 0); le16(f, (unsigned)nl); le16(f, 0); le16(f, 0);
+		le16(f, 0); le16(f, 0); le32(f, 0); le32(f, lho[i]);
+		fwrite(name, 1, (size_t)nl, f);
+	}
+	unsigned long cd_len = (unsigned long)ftell(f) - cd;
+	le32(f, 0x06054b50); le16(f, 0); le16(f, 0); le16(f, N); le16(f, N);
+	le32(f, cd_len); le32(f, cd); le16(f, 0);
+	fclose(f);
+	int tops = 0;
+	unsigned long before = plat_posix_reads;
+	CHECK(zipx_top_names(p, count_top, &tops) == ZIPX_OK);
+	CHECK(tops == 3);
+	CHECK(plat_posix_reads - before < 20);
+}
+
 int main(int argc, char **argv)
 {
 	pace_tests();
@@ -114,6 +155,7 @@ int main(int argc, char **argv)
 		snprintf(p, sizeof p, "%s/nope.job", argv[1]);
 		CHECK(job_read(p, &k) < 0);
 		CHECK(!plat_exists("/nonexistent/x"));
+		top_names_test(argv[1]);
 	}
 	printf(fails ? "unit: %d FAILED\n" : "unit: all passed\n", fails);
 	return fails != 0;

@@ -64,7 +64,8 @@ static int cat(char *dst, size_t cap, const char *a, const char *b, const char *
 static void save(int force)
 {
 	uint64_t now = plat_now();
-	if (!force && now == C.last_save) return; /* at most once a second */
+	/* progress at most every 2 s: each save is ~5 card ops SceShell queues behind; status changes force */
+	if (!force && now >= C.last_save && now - C.last_save < 2) return; /* a clock set back still saves */
 	C.last_save = now;
 	C.st.updated = now;
 	if (plat_file_size(C.job_path) < 0) return; /* removed from VitaForge meanwhile: don't recreate its state */
@@ -230,6 +231,7 @@ static void ex_perf(uint64_t done)
 	uint64_t now = plat_us();
 	if (!X.win) { X.win = X.last = now; X.bytes0 = done; return; }
 	if (now - X.win < 10000000u) return;
+	plat_log_hold(1);
 	plat_log("perf ex window ms", (int64_t)((now - X.win) / 1000));
 	plat_log("perf ex inflate+io ms", (int64_t)(X.work / 1000));
 	plat_log("perf ex notify ms", (int64_t)(X.notes / 1000));
@@ -248,6 +250,7 @@ static void ex_perf(uint64_t done)
 	plat_log("perf ex read+write ms", (int64_t)(zipx_io_us / 1000));
 	zipx_meta_us = zipx_inflate_us = zipx_io_us = 0;
 	ex_max_log();
+	plat_log_hold(0);
 	uint64_t keep = X.last;
 	memset(&X, 0, sizeof(X));
 	X.win = now; X.last = keep; X.bytes0 = done;
@@ -335,7 +338,9 @@ static int verify_md5(const char *path)
 		return 0;
 	}
 	live_ok = 0;
-	enum { MD5_BUF = 16384 };
+	/* 128 KB reads (as the download's RBUF_SZ): 16 KB made a resumed 2 GB file 131k card
+	 * requests; the 4 ms rest per block keeps the same share of idle time */
+	enum { MD5_BUF = 128 * 1024 };
 	unsigned char *buf = (unsigned char *)plat_alloc(MD5_BUF);
 	if (!buf) return -1;
 	char hex[33];
@@ -345,7 +350,7 @@ static int verify_md5(const char *path)
 	md5_init(&m);
 	for (int n; (n = plat_read(fd, buf, MD5_BUF)) > 0;) {
 		md5_update(&m, buf, (size_t)n);
-		plat_sleep_ms(1);
+		plat_sleep_ms(4);
 		if (cancel_requested()) { plat_close(fd); plat_free(buf); return 2; }
 	}
 	plat_close(fd);
@@ -414,10 +419,12 @@ static int extract_job(int vpk, char tid[16])
 	plat_probe_stop();
 	plat_io_prio_restore(prev_io);
 	plat_thread_prio(prev);
+	plat_log_hold(1);
 	ex_max_log();
 	if (X.cancel_at) plat_log("perf ex cancel->return ms", (int64_t)((plat_us() - X.cancel_at) / 1000));
 	plat_log("perf ex total s", (int64_t)((plat_us() - t0) / 1000000u));
 	plat_log("perf ex rc", rc);
+	plat_log_hold(0);
 	return rc;
 }
 

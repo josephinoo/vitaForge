@@ -270,7 +270,9 @@ pub fn log_file(msg: &str) {
     }
     if let Some(f) = log.as_mut() {
         use std::io::Write;
-        if writeln!(f, "{} [LOG] {msg}", crate::app::sysinfo::log_stamp()).is_err() {
+        // one write: writeln! on an unbuffered File is a sceIoWrite per piece (4 per line)
+        let line = format!("{} [LOG] {msg}\n", crate::app::sysinfo::log_stamp());
+        if f.write_all(line.as_bytes()).is_err() {
             *log = None; // reopen next time (card removed, file deleted over FTP)
         }
     }
@@ -300,15 +302,22 @@ fn shortfall(size_bytes: u64, data_size_bytes: u64, storage: Option<(u64, u64)>)
 }
 /// `(needed, available)` when the memory card cannot hold this install, so the
 /// page can say so before the download starts.
+/// Reads the live free space: for the checks right before an install.
 pub fn space_shortfall(entry: &AppEntry) -> Option<(u64, u64)> {
+    space_shortfall_with(entry, crate::app::sysinfo::storage_fresh)
+}
+
+/// Same, from the cached free space: for the UI, which asks every frame. `storage_fresh` there
+/// was an uncached `sceAppMgrGetDevInfo` per frame on the detail page.
+pub fn space_shortfall_cached(entry: &AppEntry) -> Option<(u64, u64)> {
+    space_shortfall_with(entry, crate::app::sysinfo::storage)
+}
+
+fn space_shortfall_with(entry: &AppEntry, storage: fn(&str) -> Option<(u64, u64)>) -> Option<(u64, u64)> {
     if entry.platform != crate::data::Platform::Vita {
         return None;
     }
-    shortfall(
-        entry.size_bytes,
-        entry.data_size_bytes,
-        crate::app::sysinfo::storage_fresh("ux0:"),
-    )
+    shortfall(entry.size_bytes, entry.data_size_bytes, storage("ux0:"))
 }
 fn check_free_space(
     size_bytes: u64,
@@ -761,7 +770,16 @@ fn bg_pkg_path(entry: &AppEntry) -> PathBuf {
 /// file, and installing it again from the catalog picks it up).
 pub fn next_bg_pkg_ready() -> Option<AppEntry> {
     let dir = Path::new(bg_jobs::QUEUE_DIR);
-    for id in bg_jobs::list(dir) {
+    // Runs every 3 s on the UI thread: one listing, and only jobs that have a `.entry` (PSP
+    // PKGs). Opening `<id>.entry` for every job in the queue mostly failed, one ux0 call each.
+    let mut ids: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.strip_suffix(".entry").map(str::to_string))
+        .collect();
+    ids.sort_by_key(|id| std::cmp::Reverse((id.len(), id.clone()))); // newest first, as bg_jobs::list
+    for id in ids {
         let record = dir.join(format!("{id}.entry"));
         let Ok(text) = std::fs::read_to_string(&record) else { continue };
         if bg_jobs::read_state(dir, &id).map(|s| s.status) != Some(bg_jobs::Status::Completed) {
@@ -2054,7 +2072,9 @@ fn extract_streaming(
     let mut file = 0u32;
     enum Chunk {
         Open(PathBuf),
-        Data(Vec<u8>),
+        /// A pool buffer and how many of its bytes are data. The buffer keeps its full length,
+        /// so recycling it never has to zero it again (that was ~250 KB of memset per small file).
+        Data(Vec<u8>, usize),
     }
     const CHUNK_BUF_CAP: usize = 256 * 1024;
     const POOL_SLOTS: usize = 4;
@@ -2073,14 +2093,11 @@ fn extract_streaming(
                         out = Some(std::fs::File::create(&path)
                             .with_context(|| format!("couldn't write {}", path.display()))?);
                     }
-                    Chunk::Data(mut data) => {
+                    Chunk::Data(data, n) => {
                         if let Some(out) = out.as_mut() {
-                            out.write_all(&data)?;
+                            out.write_all(&data[..n])?;
                         }
-                        if data.capacity() >= CHUNK_BUF_CAP {
-                            data.resize(CHUNK_BUF_CAP, 0);
-                            let _ = tx_recycle.try_send(data);
-                        }
+                        let _ = tx_recycle.try_send(data);
                     }
                 }
             }
@@ -2105,9 +2122,9 @@ fn extract_streaming(
                     bail!("the zip has an unsafe path: {}", entry.name);
                 }
                 let out_path = dest.join(relative);
-                let raw = (&mut reader).take(entry.compressed);
+                let mut raw = (&mut reader).take(entry.compressed);
                 if entry.name.ends_with('/') {
-                    std::io::copy(&mut { raw }, &mut std::io::sink())?;
+                    std::io::copy(&mut raw, &mut std::io::sink())?;
                     if created_dirs.insert(out_path.clone()) {
                         std::fs::create_dir_all(&out_path)?;
                     }
@@ -2124,10 +2141,12 @@ fn extract_streaming(
                 if tx.send(Chunk::Open(out_path)).is_err() {
                     return Ok(());
                 }
+                // `raw` is already buffered (a Take over the 256 KB BufReader): no second
+                // BufReader per entry, which was an allocation and an extra copy per file.
                 let mut data: Box<dyn Read + '_> = if entry.method == 8 {
-                    Box::new(flate2::bufread::DeflateDecoder::new(std::io::BufReader::with_capacity(256 * 1024, raw)))
+                    Box::new(flate2::bufread::DeflateDecoder::new(&mut raw))
                 } else {
-                    Box::new(raw)
+                    Box::new(&mut raw)
                 };
                 let mut crc = crc32fast::Hasher::new();
                 let mut size = 0u64;
@@ -2135,18 +2154,14 @@ fn extract_streaming(
                     let mut buf = rx_free
                         .try_recv()
                         .unwrap_or_else(|_| vec![0u8; CHUNK_BUF_CAP]);
-                    if buf.len() < CHUNK_BUF_CAP {
-                        buf.resize(CHUNK_BUF_CAP, 0);
-                    }
                     let n = data.read(&mut buf)?;
                     if n == 0 {
                         let _ = tx_free.try_send(buf);
                         break;
                     }
-                    buf.truncate(n);
-                    crc.update(&buf);
+                    crc.update(&buf[..n]);
                     size += n as u64;
-                    if tx.send(Chunk::Data(buf)).is_err() {
+                    if tx.send(Chunk::Data(buf, n)).is_err() {
                         return Ok(());
                     }
                     if last_reported.elapsed() >= std::time::Duration::from_millis(250) {
@@ -2156,6 +2171,10 @@ fn extract_streaming(
                     }
                 }
                 std::io::copy(&mut data, &mut std::io::sink())?;
+                drop(data);
+                // the decoder reads only what the deflate stream needs: skip any trailing
+                // bytes of the entry so the next local header is where `pos` says
+                std::io::copy(&mut raw, &mut std::io::sink())?;
                 if size != entry.size || crc.finalize() != entry.crc {
                     bail!("the game data was corrupted ({} failed its crc check), please try again", entry.name);
                 }

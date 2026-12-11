@@ -1465,7 +1465,7 @@ fn stats_row(ui: &mut egui::Ui, lang: Language, entry: &crate::data::AppEntry, v
     let (size_cap, size_color) = if let Some((used, total)) = crate::app::sysinfo::storage("ux0:") {
         let available = total.saturating_sub(used);
         let free_gb = available as f64 / (1024.0 * 1024.0 * 1024.0);
-        let is_short = crate::install::space_shortfall(entry).is_some();
+        let is_short = crate::install::space_shortfall_cached(entry).is_some();
         (
             format!("{free_gb:.1} GB ux0:"),
             if is_short { pal().danger } else { pal().text },
@@ -1542,7 +1542,7 @@ fn install_action(
                 action,
                 DetailAction::Install | DetailAction::Update | DetailAction::Reinstall
             )
-            .then(|| crate::install::space_shortfall(entry))
+            .then(|| crate::install::space_shortfall_cached(entry))
             .flatten();
             let (base, hover) = if short.is_some() {
                 let red = pal().danger_bg;
