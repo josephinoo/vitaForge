@@ -10,11 +10,5 @@ PKG_CONFIG_armv7_sony_vita_newlibeabihf = { value = "tools/vita-pkg-config", rel
 
 [target.armv7-sony-vita-newlibeabihf]
 linker = "tools/vita-gcc"
-# `simd-adler32` (pulled in by the `png` feature of `image`, used here for icon/screenshot assets)
-# picks a NEON-accelerated path on this target that is still unstable for this toolchain and fails to
-# build. Disabling the NEON target feature falls back to its portable scalar implementation.
-# NOTE: `cargo-vita`'s own build wrapper does not forward this setting through to rustc (plain
-# `cargo build --target armv7-sony-vita-newlibeabihf` does honor it) - when building via
-# `cargo vita build`, export RUSTFLAGS="-C target-feature=-neon" in the shell instead (the
-# Makefile in this repo already does this).
-rustflags = ["-C", "target-feature=-neon"]
+# NEON stays on (the target's default). simd-adler32's NEON path, which used to fail on this
+# target and forced `-C target-feature=-neon` on everything, is patched in vendor/simd-adler32.

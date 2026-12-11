@@ -6,6 +6,7 @@ use crate::input::AppCommand;
 pub(crate) fn loading_screen(
     ctx: &egui::Context,
     lang: Language,
+    checking_installed: bool,
     install_progress: Option<&crate::install::Progress>,
     self_update: Option<&crate::app::SelfUpdateInfo>,
 ) -> Vec<AppCommand> {
@@ -30,7 +31,8 @@ pub(crate) fn loading_screen(
                             logo.id(),
                             icon_rect,
                             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                            egui::Color32::WHITE,
+                            // The logo art is white: tint it so it shows on light themes.
+                            if crate::app::ui::theme::active_theme().is_light() { pal().accent } else { egui::Color32::WHITE },
                         );
                         ui.add_space(18.0);
                         ui.label(
@@ -71,7 +73,7 @@ pub(crate) fn loading_screen(
                             );
                         } else {
                             ui.label(
-                                egui::RichText::new(lang.tr("loading-catalog"))
+                                egui::RichText::new(lang.tr(if checking_installed { "loading-installed" } else { "loading-catalog" }))
                                 .color(pal().text_dim)
                                 .size(FONT_BODY),
                             );

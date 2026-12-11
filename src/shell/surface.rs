@@ -34,6 +34,9 @@ impl VitaSurface {
         crate::shell::vgl_splash_stub::retain_splash_stubs();
         crate::install::log_file("boot: vglInitExtended begin");
         unsafe {
+            // Bytes, split across the display buffers. Tiny on purpose: the painter draws only from
+            // VBO/IBO, so the pool is unused and this frees ~32 MiB. Drawing from client-side
+            // arrays would overflow it on every draw (malloc + GC per draw): raise it first.
             vglSetCircularPoolSize(3 * 1024);
             let resolution_fallback = vglInitExtended(
                 0,

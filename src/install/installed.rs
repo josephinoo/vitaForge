@@ -253,6 +253,9 @@ impl InstalledIndex {
             installed_at: installed_at(&index_key(entry)),
         })
     }
+    pub fn is_scanning(&self) -> bool {
+        self.scanning.load(Ordering::Acquire)
+    }
     pub fn force_refresh(&self, ctx: &egui::Context, entries: &[AppEntry]) -> bool {
         *self.scanned_at.lock().unwrap() = None;
         self.refresh(ctx, entries)
@@ -380,7 +383,7 @@ impl InstalledIndex {
         let missing = || std::io::Error::from(std::io::ErrorKind::NotFound);
         let wanted = Wanted::from_entry(entry).ok_or_else(missing)?;
         let dir = locate(&wanted).ok_or_else(missing)?;
-        stamp_pending_install(&wanted.key, &wanted.hash, &wanted.catalog_version, None);
+        stamp_pending_install(&wanted.key, &wanted.hash, &wanted.hash2, &wanted.catalog_version, None);
         for (name, hash) in [("hash.vdb", &wanted.hash), ("aux_hash.vdb", &wanted.hash2)] {
             if hash.len() == HASH_LEN {
                 std::fs::write(dir.join(name), hash.to_lowercase())?;
@@ -443,7 +446,13 @@ pub fn hash_file_path(titleid: &str) -> PathBuf {
 pub fn version_file_path(titleid: &str) -> PathBuf {
     PathBuf::from(HASH_CACHE_DIR).join(format!("{}.ver", titleid.trim().to_uppercase()))
 }
-pub fn stamp_pending_install(titleid: &str, hash: &str, version: &str, extract_dir: Option<&Path>) {
+pub fn stamp_pending_install(
+    titleid: &str,
+    hash: &str,
+    hash2: &str,
+    version: &str,
+    extract_dir: Option<&Path>,
+) {
     if titleid.is_empty() {
         return;
     }
@@ -462,10 +471,18 @@ pub fn stamp_pending_install(titleid: &str, hash: &str, version: &str, extract_d
     } else {
         let _ = std::fs::write(version_file_path(titleid), version);
     }
-    if let Some(extract_dir) = extract_dir
-        && !lower_hash.is_empty()
-    {
-        let _ = std::fs::write(extract_dir.join("hash.vdb"), &lower_hash);
+    if let Some(extract_dir) = extract_dir {
+        if !lower_hash.is_empty() {
+            let _ = std::fs::write(extract_dir.join("hash.vdb"), &lower_hash);
+        }
+        stamp_aux_hash(extract_dir, hash2);
+    }
+}
+/// Records the catalog's asset digest, so a runtime port reads as current until the catalog moves.
+pub fn stamp_aux_hash(app_dir: &Path, hash2: &str) {
+    let hash2 = hash2.trim();
+    if hash2.len() == HASH_LEN {
+        let _ = std::fs::write(app_dir.join("aux_hash.vdb"), hash2.to_lowercase());
     }
 }
 
@@ -640,14 +657,8 @@ fn scan(
             super::sfo::read_app_ver(&app_dir.join(sfo_name)),
         );
         let effective_version = resolved_version.as_deref();
-        let already_current = effective_version.is_some_and(|installed| {
-            entries
-                .iter()
-                .all(|entry| version_is_at_least(installed, &entry.catalog_version))
-        });
-        let state = if already_current {
-            InstallState::Installed
-        } else {
+        // Like VitaDB-Downloader the catalog digest decides; versions are only the fallback.
+        let state = {
             let hash_entries: Vec<&Wanted> = entries
                 .iter()
                 .copied()
@@ -658,6 +669,12 @@ fn scan(
                 if hash_entries.iter().any(|entry| {
                     hash_state(key, app_dir, &entry.hash, &entry.hash2) == InstallState::Installed
                 }) {
+                    InstallState::Installed
+                } else if effective_version.is_some_and(|installed| {
+                    entries.iter().any(|entry| version_is_current(installed, &entry.catalog_version))
+                }) {
+                    // Like PSVitaAlive: a digest mismatch with a version that is already current
+                    // (local or self-built eboot) is never offered as an update or downgrade.
                     InstallState::Installed
                 } else {
                     InstallState::Outdated
@@ -757,11 +774,12 @@ fn comparable_parts(installed: &str, catalog: &str) -> Option<(Vec<u64>, Vec<u64
     let looks_like_date = |nums: &[u64]| nums.first().is_some_and(|&first| first >= 1000);
     (looks_like_date(&a) == looks_like_date(&b)).then_some((a, b))
 }
+/// True only when both versions parse and the installed one is equal or newer.
+fn version_is_current(installed: &str, catalog: &str) -> bool {
+    comparable_parts(installed, catalog).is_some_and(|(a, b)| a >= b)
+}
 pub fn version_is_older(installed: &str, catalog: &str) -> bool {
     comparable_parts(installed, catalog).is_some_and(|(a, b)| a < b)
-}
-fn version_is_at_least(installed: &str, catalog: &str) -> bool {
-    comparable_parts(installed, catalog).is_some_and(|(a, b)| a >= b)
 }
 fn locate(entry: &Wanted) -> Option<PathBuf> {
     for root in entry.roots() {
@@ -933,9 +951,7 @@ fn aux_state(app_dir: &Path, expected: &str) -> Option<InstallState> {
         .map(|name| app_dir.join(name))
         .find(|path| path.is_file())?;
     let cache = app_dir.join("aux_hash.vdb");
-    if is_cache_fresh(&cache, &asset)
-        && let Some(cached) = read_hash_file(&cache)
-    {
+    if let Some(cached) = read_hash_file(&cache) {
         return Some(compare(&cached, expected));
     }
     let digest = md5_file(&asset)?;
@@ -943,20 +959,14 @@ fn aux_state(app_dir: &Path, expected: &str) -> Option<InstallState> {
     Some(compare(&digest, expected))
 }
 fn executable_state(titleid: &str, app_dir: &Path, expected: &str) -> InstallState {
+    // Like VitaDB-Downloader, a readable cache is trusted as is: ux0 mtimes can't be relied on.
     let caches = [app_dir.join("hash.vdb"), app_dir.join("HASH.VDB")];
-    let Some(executable) = find_executable(app_dir) else {
-        return caches
-            .iter()
-            .find_map(|cache| read_hash_file(cache))
-            .map_or(InstallState::Installed, |cached| compare(&cached, expected));
-    };
-    let cached = caches
-        .iter()
-        .find(|cache| is_cache_fresh(cache, &executable))
-        .and_then(|cache| read_hash_file(cache));
-    if let Some(cached) = cached {
+    if let Some(cached) = caches.iter().find_map(|cache| read_hash_file(cache)) {
         return compare(&cached, expected);
     }
+    let Some(executable) = find_executable(app_dir) else {
+        return InstallState::Installed;
+    };
     let Some(digest) = md5_file(&executable) else {
         return InstallState::Installed;
     };
@@ -964,16 +974,6 @@ fn executable_state(titleid: &str, app_dir: &Path, expected: &str) -> InstallSta
     let _ = std::fs::write(hash_file_path(titleid), &digest);
     let _ = std::fs::write(app_dir.join("hash.vdb"), &digest);
     compare(&digest, expected)
-}
-fn is_cache_fresh(cache: &Path, described: &Path) -> bool {
-    let (Ok(cache_meta), Ok(described_meta)) = (cache.metadata(), described.metadata()) else {
-        return false;
-    };
-    let (Ok(cache_time), Ok(described_time)) = (cache_meta.modified(), described_meta.modified())
-    else {
-        return true;
-    };
-    cache_time >= described_time
 }
 fn find_executable(app_dir: &Path) -> Option<PathBuf> {
     for name in &[
@@ -1039,9 +1039,17 @@ pub(super) fn md5_file(path: &Path) -> Option<String> {
 mod tests {
     use super::{
         HASH_CACHE_DIR, InstallState, compare, count_states, format_ymd, hash_file_path,
-        hash_state, md5_file, read_hash_file, resolve_version, version_is_at_least,
-        version_is_older,
+        hash_state, md5_file, read_hash_file, resolve_version,
+        version_is_current, version_is_older,
     };
+    #[test]
+    fn current_needs_a_comparable_equal_or_newer_version() {
+        assert!(version_is_current("0.1.18", "0.1.18"));
+        assert!(version_is_current("1.2", "1.1"));
+        assert!(!version_is_current("1.1", "1.2"));
+        assert!(!version_is_current("nightly", "1.2"));
+        assert!(!version_is_current("01.00", "0.5"));
+    }
     use std::collections::HashMap;
     #[test]
     fn resolve_version_prefers_newer_sfo_in_same_format() {
@@ -1052,10 +1060,8 @@ mod tests {
         // SFO padded tenths ("01.10" for 1.1) must not outrank the stamp or a 1.2 catalog entry
         assert_eq!(pick("v.1.1", "01.10").as_deref(), Some("v.1.1"));
         assert!(version_is_older("01.10", "v.1.2"));
-        assert!(!version_is_at_least("01.10", "v.1.2"));
         // vita-mksfoex default "01.00" must not override a 0.x stamp or block a 0.x update
         assert_eq!(pick("0.2", "01.00").as_deref(), Some("0.2"));
-        assert!(!version_is_at_least("01.00", "0.3"));
         // different segment counts are never compared
         assert_eq!(pick("0.1.4", "01.05").as_deref(), Some("0.1.4"));
         assert_eq!(resolve_version(None, Some("01.00".into())).as_deref(), Some("01.00"));
@@ -1195,20 +1201,26 @@ mod tests {
     }
 
     #[test]
-    fn a_hash_vdb_older_than_a_reinstall_done_elsewhere_is_ignored() {
-        let dir = scratch_app_dir("elsewhere");
+    fn a_cached_digest_is_trusted_even_when_the_files_are_newer() {
+        let dir = scratch_app_dir("trusted");
         std::fs::write(dir.join("hash.vdb"), CURRENT).unwrap();
+        std::fs::write(dir.join("aux_hash.vdb"), ALTERNATE).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(10));
-        std::fs::write(dir.join("eboot.bin"), b"a fresh reinstall").unwrap();
-        let fresh_digest = md5_file(&dir.join("eboot.bin")).unwrap();
-        assert_eq!(
-            hash_state("TESTID06", &dir, &fresh_digest, ""),
-            InstallState::Installed
-        );
-        assert_eq!(
-            read_hash_file(&dir.join("hash.vdb")).as_deref(),
-            Some(fresh_digest.as_str())
-        );
+        std::fs::write(dir.join("eboot.bin"), b"newer than the cache").unwrap();
+        std::fs::write(dir.join("index.lua"), b"newer than the cache").unwrap();
+        assert_eq!(hash_state("TESTID06", &dir, CURRENT, ""), InstallState::Installed);
+        assert_eq!(hash_state("TESTID06", &dir, CURRENT, ALTERNATE), InstallState::Installed);
+        assert_eq!(hash_state("TESTID06", &dir, CURRENT, CURRENT), InstallState::Outdated);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stamping_writes_the_asset_digest_only_when_published() {
+        let dir = scratch_app_dir("stampaux");
+        super::stamp_aux_hash(&dir, "");
+        assert!(!dir.join("aux_hash.vdb").exists());
+        super::stamp_aux_hash(&dir, &ALTERNATE.to_uppercase());
+        assert_eq!(read_hash_file(&dir.join("aux_hash.vdb")).as_deref(), Some(ALTERNATE));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -21,6 +21,8 @@ pub(super) fn tile_art_url(app: &AppEntry) -> Option<&str> {
 }
 
 const MAX_PRECACHE_PER_LAUNCH: usize = 150;
+/// Home never waits longer than this for the first installed scan.
+const PENDING_SCAN_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
 const CATALOG_REFRESH_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
 const CATALOG_RETRY_EMPTY_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
 fn precache_art_urls(apps: &[AppEntry]) -> Vec<String> {
@@ -840,7 +842,7 @@ pub struct App {
     pub install: Option<InstallJob>,
     pub self_update: Option<SelfUpdateInfo>,
     pub self_update_prompt: bool,
-    needs_installed_rescan: bool,
+    pub needs_installed_rescan: bool,
     load_rx: Option<oneshot::Receiver<CatalogSource>>,
     theme_detail_rx: Option<oneshot::Receiver<(String, data::psvt::Detail)>>,
     themes_rx: Option<oneshot::Receiver<Option<Vec<AppEntry>>>>,
@@ -851,6 +853,8 @@ pub struct App {
     themes_reorder: bool,
     themes_sort: data::psvt::Sort,
     load_started_at: std::time::Instant,
+    /// The catalog is ready but Home waits for the first installed scan, so its counts appear complete.
+    pub pending_catalog: Option<(CatalogState, std::time::Instant)>,
     self_update_rx: Option<oneshot::Receiver<SelfUpdateInfo>>,
     comments_rx: Option<oneshot::Receiver<(String, Vec<data::api::Comment>)>>,
     /// Top-level comment id the OSK text will be posted under; None = new top-level comment.
@@ -1150,6 +1154,7 @@ impl App {
             themes_reorder: false,
             themes_sort: data::psvt::Sort::default(),
             load_started_at: std::time::Instant::now(),
+            pending_catalog: None,
             self_update_rx: Some(self_update_rx),
             comments_rx: None,
             comment_reply_to: None,
@@ -1391,6 +1396,14 @@ impl App {
         self.icons.publish_completed(ctx);
         self.roms.poll();
         self.sync_chat_client();
+        if let Some((_, since)) = &self.pending_catalog
+            && (!self.installed.is_scanning() || since.elapsed() >= PENDING_SCAN_LIMIT)
+            && matches!(self.state, AppState::Loading)
+        {
+            let (catalog, _) = self.pending_catalog.take().expect("checked above");
+            self.state = AppState::Catalog(catalog);
+            ctx.request_repaint();
+        }
         if self.needs_installed_rescan {
             let entries: &[AppEntry] = match &self.state {
                 AppState::Catalog(catalog) => &catalog.apps,
@@ -1616,13 +1629,12 @@ impl App {
                     match &mut self.state {
                         AppState::Loading => {
                             let catalog = CatalogState::new(apps);
-                            self.installed.force_refresh(ctx, &catalog.apps);
                             self.icons.precache_background(precache_catalog_urls(&catalog));
-                            self.state = AppState::Catalog(catalog);
+                            self.hold_for_scan(ctx, catalog);
                         }
+                        // A catalog refresh keeps the known install states: scans run on entry only.
                         AppState::Catalog(catalog) => {
                             catalog.replace_apps(apps);
-                            self.installed.force_refresh(ctx, &catalog.apps);
                             if catalog.tab != StoreTab::Categories {
                                 catalog.apply_install_filter(&self.installed, catalog.tab == StoreTab::Updates);
                             }
@@ -1630,7 +1642,6 @@ impl App {
                         }
                         AppState::Detail { previous, .. } | AppState::Settings { previous, .. } => {
                             previous.replace_apps(apps);
-                            self.installed.force_refresh(ctx, &previous.apps);
                             if previous.tab != StoreTab::Categories {
                                 previous.apply_install_filter(&self.installed, previous.tab == StoreTab::Updates);
                             }
@@ -1641,22 +1652,20 @@ impl App {
             }
             Ok(CatalogSource::Failed) => {
                 self.load_rx = None;
-                if matches!(self.state, AppState::Loading) && !self.install_busy() {
+                if matches!(self.state, AppState::Loading) && self.pending_catalog.is_none() && !self.install_busy() {
                     let apps = data::api::load_cached_catalog_sync().unwrap_or_default();
                     eprintln!("live catalog fetch failed; fallback to {} cached entries", apps.len());
                     if apps.is_empty() {
                         self.refresh_due_at = std::time::Instant::now() + CATALOG_RETRY_EMPTY_EVERY;
                     }
-                    let catalog = CatalogState::new(apps);
-                    self.installed.force_refresh(ctx, &catalog.apps);
-                    self.state = AppState::Catalog(catalog);
-                    ctx.request_repaint();
+                    self.hold_for_scan(ctx, CatalogState::new(apps));
                 } else if matches!(&self.state, AppState::Catalog(c) if c.apps.is_empty()) {
                     self.refresh_due_at = std::time::Instant::now() + CATALOG_RETRY_EMPTY_EVERY;
                 }
             }
             Err(oneshot::error::TryRecvError::Empty) => {
                 if matches!(self.state, AppState::Loading)
+                    && self.pending_catalog.is_none()
                     && self.load_started_at.elapsed() >= LOAD_WATCHDOG
                 {
                     let apps = data::api::load_cached_catalog_sync().unwrap_or_default();
@@ -1666,16 +1675,22 @@ impl App {
                             LOAD_WATCHDOG.as_secs(),
                             apps.len(),
                         ));
-                        let catalog = CatalogState::new(apps);
-                        self.installed.force_refresh(ctx, &catalog.apps);
-                        self.state = AppState::Catalog(catalog);
-                        ctx.request_repaint();
+                        self.hold_for_scan(ctx, CatalogState::new(apps));
                     }
                 }
             }
             Err(oneshot::error::TryRecvError::Closed) => self.load_rx = None,
         }
         Ok(())
+    }
+    /// Starts the installed scan and keeps the splash up until it ends (see `pending_catalog`).
+    fn hold_for_scan(&mut self, ctx: &egui::Context, catalog: CatalogState) {
+        self.installed.force_refresh(ctx, &catalog.apps);
+        // This scan is the boot scan: don't run a second one once Home shows.
+        self.needs_installed_rescan = false;
+        let since = self.pending_catalog.take().map_or_else(std::time::Instant::now, |(_, at)| at);
+        self.pending_catalog = Some((catalog, since));
+        ctx.request_repaint();
     }
     fn sync_account_rows(&mut self) {
         let can_verify = matches!(self.verifier_status.as_deref(), Some("not_applied" | "rejected" | "unavailable"));
@@ -1765,6 +1780,10 @@ impl App {
                     let notice = self.lang.tr("tai-migrated");
                     self.tai_finish(result, notice);
                 }
+                return Ok(());
+            }
+            Some(Row::BgDownloadMode | Row::BgDownloadPlugin) if !crate::data::settings::BG_DOWNLOADS_AVAILABLE => {
+                self.tai_notice = Some(self.lang.tr("bg-downloads-in-development"));
                 return Ok(());
             }
             Some(Row::BgDownloadMode) => {
@@ -2195,7 +2214,6 @@ impl App {
             close_settings_sub(nav);
             let previous = std::mem::replace(previous.as_mut(), CatalogState::empty());
             self.state = AppState::Catalog(previous);
-            self.needs_installed_rescan = true;
             self.audio.play(crate::audio::Sfx::MenuFlyOut);
         }
     }
@@ -3664,7 +3682,6 @@ impl App {
                     }
                     previous.apply_store_tab(tab, &self.installed);
                     self.state = AppState::Catalog(previous);
-                    self.needs_installed_rescan = true;
                     self.audio.play(crate::audio::Sfx::TabTransition);
                 }
             }
@@ -3687,7 +3704,6 @@ impl App {
                     previous.category_filter = None;
                     previous.refresh_filter();
                     self.state = AppState::Catalog(previous);
-                    self.needs_installed_rescan = true;
                     self.audio.play(crate::audio::Sfx::OutOfDetail);
                 }
             }

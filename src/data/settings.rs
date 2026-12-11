@@ -150,9 +150,15 @@ pub fn set_bg_download_mode(mode: BackgroundDownloadMode) {
 /// u8::MAX = not read yet.
 static BG_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
 
+/// shortcut: the plugin route is paused while in-app installs are improved; flip to re-enable.
+pub const BG_DOWNLOADS_AVAILABLE: bool = false;
+
 /// The saved mode without touching the disk after the first call (Settings draws it every frame).
 pub fn bg_download_mode() -> BackgroundDownloadMode {
     use std::sync::atomic::Ordering::Relaxed;
+    if !BG_DOWNLOADS_AVAILABLE {
+        return BackgroundDownloadMode::Off;
+    }
     match BG_MODE.load(Relaxed) {
         0 => BackgroundDownloadMode::Off,
         1 => BackgroundDownloadMode::DownloadOnly,

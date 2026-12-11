@@ -678,8 +678,7 @@ fn cache_digest(url: &str) -> Option<String> {
     if clean_url.rsplit('/').next().is_none_or(str::is_empty) {
         return None;
     }
-    let digest = md5::Md5::digest(clean_url.as_bytes());
-    Some(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+    Some(format!("{:x}", md5::Md5::digest(clean_url.as_bytes())))
 }
 fn cache_path_for_digest(digest: &str) -> Option<PathBuf> {
     disk_lru::file_path(std::path::Path::new(CACHE_DIR), digest)
@@ -844,6 +843,7 @@ fn throttle_delay(headers: &reqwest::header::HeaderMap) -> Duration {
         .unwrap_or(DEFAULT_THROTTLE)
 }
 async fn fetch_bytes(url: &str) -> FetchOutcome {
+    let url = &*crate::data::api::rebase_url(url);
     let mut request = crate::net::client().get(url);
     if !url.contains("wsrv.nl") {
         request = request.header("X-Client-ID", crate::data::client_id::get());
@@ -889,6 +889,9 @@ unsafe extern "C" {
     ) -> *mut u8;
 
     fn vita_free_png_pixels(pixels: *mut u8);
+
+    #[allow(non_upper_case_globals)]
+    static vita_jpeg_last_used_hw: i32;
 }
 
 fn downsample_box_slice(src: &[u8], src_w: usize, src_h: usize, max_side: usize) -> (Vec<u8>, usize, usize) {
@@ -964,6 +967,12 @@ fn try_decode_fast_native(bytes: &[u8], max_side: u32) -> Option<egui::ColorImag
                 &mut h as *mut i32,
             )
         };
+        // One line per run: tells whether the sceJpegArm path ever works or everything falls to stb.
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            let used_hw = unsafe { vita_jpeg_last_used_hw };
+            crate::install::log_file(&format!("jpeg: first decode res={res} sceJpegArm={used_hw}"));
+        });
         if res >= 0 && w > 0 && h > 0 {
             let size = (w as usize) * (h as usize) * 4;
             if size <= guard.len() {

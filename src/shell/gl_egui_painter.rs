@@ -13,11 +13,11 @@ const MAX_PENDING_SERVICED_PER_FRAME: usize = 4;
 pub const INITIAL_ICON_POOL_SIZE: usize = 24;
 pub const ICON_FREE_POOL_CAP: usize = 32;
 pub const ICON_FREE_POOL_WARM_LOW: usize = 8;
+// ponytail: pools are FIFO on purpose. vitaGL reallocates and copies a texture on
+// glTexSubImage2D when it was drawn in the last 4 frames, so reuse the oldest freed one.
 const HERO_FREE_POOL_CAP: usize = 6;
 const MAX_PENDING_UPLOADS: usize = 16;
 const VERTEX_STRIDE: usize = 8;
-const INITIAL_VBO_VERTS: usize = 4096;
-const INITIAL_IBO_INDICES: usize = 8192;
 
 #[repr(align(16))]
 struct AlignedShader<const N: usize>([u8; N]);
@@ -59,16 +59,15 @@ pub struct GlEguiPainter {
     pending: HashMap<egui::TextureId, PendingUpload>,
     pending_order: VecDeque<egui::TextureId>,
     dropped: Vec<egui::TextureId>,
-    icon_free_pool: Vec<GLuint>,
-    hero_free_pool: Vec<GLuint>,
+    icon_free_pool: VecDeque<GLuint>,
+    hero_free_pool: VecDeque<GLuint>,
     vertices: Vec<f32>,
     indices: Vec<u32>,
+    indices16: Vec<u16>,
     scratch: Vec<u8>,
     program: GLuint,
     vbo: GLuint,
     ibo: GLuint,
-    vbo_bytes: usize,
-    ibo_bytes: usize,
     attr_pos: GLint,
     attr_uv: GLint,
     attr_color: GLint,
@@ -115,16 +114,15 @@ impl GlEguiPainter {
             pending: HashMap::new(),
             pending_order: VecDeque::new(),
             dropped: Vec::new(),
-            icon_free_pool: Vec::new(),
-            hero_free_pool: Vec::new(),
+            icon_free_pool: VecDeque::new(),
+            hero_free_pool: VecDeque::new(),
             vertices: Vec::new(),
             indices: Vec::new(),
+            indices16: Vec::new(),
             scratch: Vec::new(),
             program: 0,
             vbo: 0,
             ibo: 0,
-            vbo_bytes: 0,
-            ibo_bytes: 0,
             attr_pos: -1,
             attr_uv: -1,
             attr_color: -1,
@@ -168,7 +166,6 @@ impl GlEguiPainter {
 
             glGenBuffers(1, &mut self.vbo);
             glGenBuffers(1, &mut self.ibo);
-            self.ensure_buffer_capacity(INITIAL_VBO_VERTS, INITIAL_IBO_INDICES);
 
             self.white_texture = create_empty_texture(1, 1)?;
             let white = [255u8, 255, 255, 255];
@@ -195,12 +192,12 @@ impl GlEguiPainter {
     pub fn prewarm(&mut self) {
         for _ in 0..INITIAL_ICON_POOL_SIZE {
             if let Ok(texture) = create_empty_texture(MAX_ICON_SIDE, MAX_ICON_SIDE) {
-                self.icon_free_pool.push(texture);
+                self.icon_free_pool.push_back(texture);
             }
         }
         for _ in 0..2 {
             if let Ok(texture) = create_empty_texture(HERO_SIDE, HERO_SIDE) {
-                self.hero_free_pool.push(texture);
+                self.hero_free_pool.push_back(texture);
             }
         }
     }
@@ -361,14 +358,24 @@ impl GlEguiPainter {
 
         if !self.indices.is_empty() {
             let vert_count = self.vertices.len() / VERTEX_STRIDE;
-            self.ensure_buffer_capacity(vert_count, self.indices.len());
+            // 16-bit indices halve the index upload; vitaGL draws either without conversion.
+            let short_indices = vert_count <= u16::MAX as usize + 1;
+            let (index_type, index_size) = if short_indices {
+                self.indices16.clear();
+                self.indices16.extend(self.indices.iter().map(|&i| i as u16));
+                (GL_UNSIGNED_SHORT, std::mem::size_of::<u16>())
+            } else {
+                (GL_UNSIGNED_INT, std::mem::size_of::<u32>())
+            };
             unsafe {
+                // glBufferData, not glBufferSubData: on a buffer drawn in the last frames vitaGL's
+                // SubData allocates the whole buffer again and copies the old contents too.
                 glBindBuffer(GL_ARRAY_BUFFER, self.vbo);
-                glBufferSubData(
+                glBufferData(
                     GL_ARRAY_BUFFER,
-                    0,
                     (self.vertices.len() * std::mem::size_of::<f32>()) as isize,
                     self.vertices.as_ptr() as *const _,
+                    GL_DYNAMIC_DRAW,
                 );
                 let stride = (VERTEX_STRIDE * std::mem::size_of::<f32>()) as i32;
                 glVertexAttribPointer(
@@ -399,11 +406,16 @@ impl GlEguiPainter {
                 );
                 glEnableVertexAttribArray(self.attr_color as u32);
                 glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, self.ibo);
-                glBufferSubData(
+                let index_ptr = if short_indices {
+                    self.indices16.as_ptr() as *const _
+                } else {
+                    self.indices.as_ptr() as *const _
+                };
+                glBufferData(
                     GL_ELEMENT_ARRAY_BUFFER,
-                    0,
-                    (self.indices.len() * std::mem::size_of::<u32>()) as isize,
-                    self.indices.as_ptr() as *const _,
+                    (self.indices.len() * index_size) as isize,
+                    index_ptr,
+                    GL_DYNAMIC_DRAW,
                 );
             }
             for range in &draw_ranges {
@@ -418,8 +430,8 @@ impl GlEguiPainter {
                     glDrawElements(
                         GL_TRIANGLES,
                         range.index_count,
-                        GL_UNSIGNED_INT,
-                        (range.index_start * std::mem::size_of::<u32>()) as *const _,
+                        index_type,
+                        (range.index_start * index_size) as *const _,
                     );
                 }
                 draw_calls += 1;
@@ -470,35 +482,6 @@ impl GlEguiPainter {
         let fb_h = self.screen_h as i32;
         unsafe {
             glScissor(x, fb_h - y - h, w, h);
-        }
-    }
-
-    fn ensure_buffer_capacity(&mut self, vert_count: usize, index_count: usize) {
-        let vert_bytes = vert_count * VERTEX_STRIDE * std::mem::size_of::<f32>();
-        let index_bytes = index_count * std::mem::size_of::<u32>();
-        unsafe {
-            if vert_bytes > self.vbo_bytes {
-                self.vbo_bytes = vert_bytes.next_power_of_two().max(INITIAL_VBO_VERTS * 32);
-                glBindBuffer(GL_ARRAY_BUFFER, self.vbo);
-                glBufferData(
-                    GL_ARRAY_BUFFER,
-                    self.vbo_bytes as isize,
-                    ptr::null(),
-                    GL_DYNAMIC_DRAW,
-                );
-            }
-            if index_bytes > self.ibo_bytes {
-                self.ibo_bytes = index_bytes
-                    .next_power_of_two()
-                    .max(INITIAL_IBO_INDICES * 4);
-                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, self.ibo);
-                glBufferData(
-                    GL_ELEMENT_ARRAY_BUFFER,
-                    self.ibo_bytes as isize,
-                    ptr::null(),
-                    GL_DYNAMIC_DRAW,
-                );
-            }
         }
     }
 
@@ -679,7 +662,7 @@ impl GlEguiPainter {
             && self.icon_free_pool.len() < ICON_FREE_POOL_WARM_LOW
             && let Ok(texture) = create_empty_texture(MAX_ICON_SIDE, MAX_ICON_SIDE)
         {
-            self.icon_free_pool.push(texture);
+            self.icon_free_pool.push_back(texture);
         }
         uploaded
     }
@@ -691,7 +674,7 @@ impl GlEguiPainter {
         pixels: &[u8],
         budget: &mut FrameUploadBudget,
     ) -> UploadOutcome {
-        if let Some(texture) = self.hero_free_pool.pop() {
+        if let Some(texture) = self.hero_free_pool.pop_front() {
             self.finish_hero_upload(texture, texture_id, size, pixels);
             return UploadOutcome::Done { created: false };
         }
@@ -733,7 +716,7 @@ impl GlEguiPainter {
         {
             eprintln!("couldn't patch a pooled hero texture, will retry: {err}");
             if self.hero_free_pool.len() < HERO_FREE_POOL_CAP {
-                self.hero_free_pool.push(texture);
+                self.hero_free_pool.push_back(texture);
             } else {
                 delete_texture(texture);
             }
@@ -762,7 +745,7 @@ impl GlEguiPainter {
         pixels: &[u8],
         budget: &mut FrameUploadBudget,
     ) -> UploadOutcome {
-        if let Some(texture) = self.icon_free_pool.pop() {
+        if let Some(texture) = self.icon_free_pool.pop_front() {
             self.finish_icon_upload(texture, texture_id, size, pixels);
             return UploadOutcome::Done { created: false };
         }
@@ -807,7 +790,7 @@ impl GlEguiPainter {
         {
             eprintln!("couldn't patch a pooled icon texture, will retry: {err}");
             if self.icon_free_pool.len() < ICON_FREE_POOL_CAP {
-                self.icon_free_pool.push(texture);
+                self.icon_free_pool.push_back(texture);
             } else {
                 delete_texture(texture);
             }
@@ -845,12 +828,12 @@ impl GlEguiPainter {
             && height == MAX_ICON_SIDE
             && self.icon_free_pool.len() < ICON_FREE_POOL_CAP
         {
-            self.icon_free_pool.push(texture);
+            self.icon_free_pool.push_back(texture);
         } else if width == HERO_SIDE
             && height == HERO_SIDE
             && self.hero_free_pool.len() < HERO_FREE_POOL_CAP
         {
-            self.hero_free_pool.push(texture);
+            self.hero_free_pool.push_back(texture);
         } else {
             delete_texture(texture);
         }

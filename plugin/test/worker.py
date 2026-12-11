@@ -110,6 +110,19 @@ r = run(q); check("native: waits for the shell", r == (0, 0) and state(q, "j12")
 shutil.copy(good, w + "/j12.zip")
 r = run(q); check("native: extracts the delivered file", state(q, "j12")["status"] == "completed" and r[1] == 0 and os.path.exists(w + "/out/a.txt"))
 
+# 13. game data waits for its app's VPK and is dropped if that VPK failed
+def vpk_job(q, work, jid, status, bgdl):
+    open(f"{q}{jid}.job", "w").write(
+        f"url=file://{good}\ndest={work}/{jid}.vpk\nname=T\nkind=vpk\nsize={good_size}\noverwrite=1\ncreated=1\n" + ("bgdl=1\n" if bgdl else ""))
+    if status:
+        open(f"{q}{jid}.state", "w").write(f"status={status}\ndownloaded=0\ntotal=1\nextract_done=0\nextract_total=0\nupdated=1\nerror=\n")
+q, w = new_case(); job(q, w, "k_data", "file://" + good); vpk_job(q, w, "k", "failed", False)
+run(q); check("data: dropped when its VPK failed", state(q, "k_data")["status"] == "failed" and not os.path.exists(w + "/out"))
+q, w = new_case(); job(q, w, "m_data", "file://" + good, size=good_size); vpk_job(q, w, "m", None, True)
+run(q); check("data: waits while its VPK is pending", state(q, "m_data")["status"] == "queued" and not os.path.exists(w + "/out"))
+shutil.copy(good, w + "/m.vpk")
+run(q); check("data: extracted once its VPK installed", state(q, "m")["status"] == "completed" and state(q, "m_data")["status"] == "completed" and os.path.exists(w + "/out/a.txt"))
+
 shutil.rmtree(root)
 print("worker: all passed" if not fails else f"worker: {fails} FAILED")
 sys.exit(1 if fails else 0)

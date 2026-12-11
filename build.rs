@@ -6,6 +6,7 @@ fn main() {
         println!("cargo:rustc-link-arg=-Wl,-T,tools/vita-sce-gap.ld");
     }
     println!("cargo:rerun-if-env-changed=SERVER_URL");
+    println!("cargo:rerun-if-env-changed=SERVER_URL_FALLBACK");
     println!("cargo:rerun-if-env-changed=GITHUB_API_URL");
     println!("cargo:rerun-if-changed=.env");
     println!("cargo:rerun-if-changed=src/install/puff.c");

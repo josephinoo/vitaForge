@@ -3,8 +3,8 @@
 # Without this the build never sees SERVER_URL and silently falls back to the
 # default catalog url baked into the source.
 -include .env
-export SERVER_URL
-RUSTFLAGS ?= -C target-feature=-neon -A internal_features
+export SERVER_URL SERVER_URL_FALLBACK
+RUSTFLAGS ?= -A internal_features
 # vitaForge's renderer is validated against the stock VitaSDK libvitaGL. The SDK
 # copy is shared with other projects and may be rebuilt with other flags or from
 # upstream HEAD (that left Vita3K drawing nothing), so link a pinned copy when

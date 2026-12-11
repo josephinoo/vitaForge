@@ -585,7 +585,11 @@ fn content(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCommand
                     focused,
                     false,
                     |ui| {
-                        value(ui, mode.label());
+                        if crate::data::settings::BG_DOWNLOADS_AVAILABLE {
+                            value(ui, mode.label());
+                        } else {
+                            pill(ui, &lang.tr("bg-downloads-in-development-short"), pal().warning, None);
+                        }
                     },
                 )
             }

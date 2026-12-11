@@ -214,6 +214,12 @@ int vpk_install(const char *vpk_path, zipx_progress cb, void *user, char tid[16]
 		rm_tree(VPK_STAGE, 0);
 		return rc;
 	}
+	/* Never promote a package without an eboot: it would replace a working app. */
+	if (!path_exists(VPK_STAGE "/eboot.bin")) {
+		plat_log("no eboot.bin in package", 0);
+		rm_tree(VPK_STAGE, 0);
+		return ZIPX_E_FORMAT;
+	}
 	int hb = build_head_bin(VPK_STAGE, tid);
 	if (hb) {
 		plat_log("head_bin", hb);
