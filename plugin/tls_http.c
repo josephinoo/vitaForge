@@ -227,6 +227,50 @@ static uint64_t parse_u64(const char* s) {
     return v;
 }
 
+static int read_range_number(const char** cursor, uint64_t* value) {
+    const char* p = *cursor;
+    if (*p < '0' || *p > '9') return 0;
+    uint64_t result = 0;
+    while (*p >= '0' && *p <= '9') {
+        unsigned digit = (unsigned)(*p++ - '0');
+        if (result > (UINT64_MAX - digit) / 10) return 0;
+        result = result * 10 + digit;
+    }
+    *cursor = p;
+    *value = result;
+    return 1;
+}
+
+/* The 206's Content-Range must be exactly the range asked for (ported from PSVitaHub 1.4.0). */
+static int validate_content_range(const char* request, const char* response,
+                                  uint64_t* contentLen, uint64_t* totalLen) {
+    if (!response || strncmp(request, "bytes=", 6) != 0) return 0;
+    request += 6;
+    uint64_t requestedStart, requestedEnd = 0;
+    if (!read_range_number(&request, &requestedStart) || *request++ != '-') return 0;
+    int bounded = *request != '\0';
+    if (bounded && (!read_range_number(&request, &requestedEnd) || *request != '\0')) return 0;
+
+    response += sizeof("\ncontent-range:") - 1;
+    while (*response == ' ' || *response == '\t') ++response;
+    if (strncmp(response, "bytes ", 6) != 0) return 0;
+    response += 6;
+
+    uint64_t start, end, total;
+    if (!read_range_number(&response, &start) || *response++ != '-' ||
+        !read_range_number(&response, &end) || *response++ != '/' ||
+        !read_range_number(&response, &total)) return 0;
+    while (*response == ' ' || *response == '\t') ++response;
+    if (*response != '\r' || start != requestedStart || end < start || end >= total) return 0;
+
+    uint64_t expectedEnd = bounded && requestedEnd < total ? requestedEnd : total - 1;
+    uint64_t length = end - start + 1;
+    if (end != expectedEnd || (*contentLen && *contentLen != length)) return 0;
+    *contentLen = length;
+    *totalLen = total;
+    return 1;
+}
+
 static int parse_url(const char* url, int* isTls, char* host, size_t hostCap,
                      uint16_t* port, char* path, size_t pathCap) {
     *isTls = 0;
@@ -605,6 +649,12 @@ DaemonHttpStream* daemon_http_open_ex(const char* url,
         if (clHdr) cl = parse_u64(clHdr + 16);
 
         const char* crHdr = find_ci(hdrBuf, "\ncontent-range:");
+        /* A 206 for another range would splice the wrong bytes into a resumed download (PSVitaHub 1.4.0). */
+        if (rangeHdr && rangeHdr[0] && status == 206 && !validate_content_range(rangeHdr, crHdr, &cl, &tot)) {
+            daemon_http_close(s);
+            if (outErr) *outErr = -20;
+            goto fail;
+        }
         if (crHdr) {
             const char* crEnd = strchr(crHdr + 15, '\n');
             const char* sl = strchr(crHdr + 15, '/');
