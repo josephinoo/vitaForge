@@ -28,7 +28,7 @@ arm-vita-eabi-gcc $QM_DEF -std=gnu17 -Os -fno-builtin -ffunction-sections -fdata
   -Ithird_party/bearssl/inc \
   -Wl,-q -Wl,--gc-sections -Wl,--undefined=module_start -Wl,--undefined=module_stop -nostdlib -nostartfiles \
   -o $OUT/plugin.elf \
-  plugin.c worker.c pace.c jobs.c zipx.c md5.c plat_vita.c dl_vita.c tls_http.c vpk_vita.c notify_vita.c compat.c bgproxy.c proxy_vita.c hook_vita.c \
+  plugin.c worker.c pace.c dl_sched.c jobs.c zipx.c md5.c plat_vita.c dl_vita.c tls_http.c vpk_vita.c notify_vita.c compat.c bgproxy.c proxy_vita.c hook_vita.c \
   "$BSSL_OUT/libbearssl.a" $QM_LIBS \
   -lz -lSceLibKernel_stub_weak -lSceSysmem_stub_weak -lSceIofilemgr_stub_weak -lSceKernelThreadMgr_stub_weak \
   -lSceRtc_stub_weak -lSceNet_stub_weak -lSceSysmodule_stub_weak \

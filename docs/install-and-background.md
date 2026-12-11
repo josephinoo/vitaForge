@@ -92,6 +92,34 @@ the time left, for example `Downloading 120 MB / 1.5 GB (8%) · 12 min`:
 LiveArea BGDL downloads (NPS Vita, PSP/PS1 on LiveArea) show Sony's own
 notification, which we don't control.
 
+### 2.2b Adaptive parallel keep-alive downloads (`plugin/dl_sched.c`, `plugin/dl_vita.c`, `plugin/tls_http.c`)
+
+**Problem.** A single TCP flow over PS Vita's 2.4 GHz Wi-Fi (`SceNet`) to high-RTT
+nodes such as `dn*.archive.org` (~120 ms RTT from Europe) collapses to ~20–45 KB/s
+under light wireless loss or per-socket shaping. The earlier `dl_stream_ia` opened
+4 fresh TLS connections per 128 KB block with a per-round barrier, starving the
+pipeline and hanging on stragglers.
+
+**Design.** For Range-capable files `>= 4 MiB`, `dl_get` runs a decoupled
+keep-alive pipeline grounded in recent transfer-optimization literature:
+
+- **Falcon** (Arifuzzaman, Bockelman, Basney & Arslan, *IEEE TPDS '23* / *SC '21*):
+  online concurrency controller (`1..3` workers, starting at `2`) that probes up
+  every 10 s / 30 s and keeps the extra stream only when aggregate throughput
+  rises by `> 15%`, avoiding self-inflicted Wi-Fi contention.
+- **AutoMDT** (Swargo, Arslan & Arifuzzaman, *SC '25 / INDIS*): decouples network
+  concurrency (`1..3` persistent-TLS `Connection: keep-alive` readers) from disk
+  I/O (**1 sequential writer** into the single `.part` file through a bounded
+  `4 × 128 KiB` sliding window), respecting `ux0:`'s no-sparse-seek limit with
+  zero extra disk space, contiguous resume, and live MD5.
+- **LÆDGE** (Primorac, Argyraki & Bugnion, *USENIX NSDI '21*): work-conserving
+  straggler hedging — only when a worker would sit idle because `next_write` has
+  blocked the window for `>= 6 s` does it hedge `next_write` into a dedicated
+  fifth buffer, aborting the losing socket via `sceNetSocketAbort`.
+
+Small files (`< 4 MiB`), servers without `206` support, or SceShell allocation
+failures fall back transparently to the single-stream `dl_get` loop.
+
 ### 2.3 Extraction without freezing the console (`plugin/pace.c`)
 
 **Problem.** ZIPs with thousands of files in one folder (e.g. 3,215 files)
