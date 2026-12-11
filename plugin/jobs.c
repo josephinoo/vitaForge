@@ -73,6 +73,9 @@ static int atomic_write(const char *path, const char *buf, int n)
 	int w = plat_write(fd, buf, (uint32_t)n);
 	plat_close(fd);
 	if (w != n) { plat_remove(tmp); return -1; }
+	/* ux0's rename never replaces: removing first skips the failed rename + stat that
+	 * plat_rename would spend finding that out, on every state save */
+	plat_remove(path);
 	if (plat_rename(tmp, path)) { plat_remove(tmp); return -1; }
 	return 0;
 }

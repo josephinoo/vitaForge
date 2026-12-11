@@ -18,7 +18,8 @@ int plat_open(const char *p, int m)
 	int fd = open(p, fl, 0644);
 	return fd < 0 && errno == EEXIST ? PLAT_EEXIST : fd;
 }
-int plat_read(int fd, void *b, uint32_t n) { return (int)read(fd, b, n); }
+unsigned long plat_posix_reads; /* tests count card requests with it */
+int plat_read(int fd, void *b, uint32_t n) { plat_posix_reads++; return (int)read(fd, b, n); }
 /* PLAT_WRITE_FAIL_AFTER=<bytes>: writes fail once that many bytes went out (a card filling up) */
 int plat_write(int fd, const void *b, uint32_t n)
 {
@@ -73,6 +74,7 @@ int plat_list(const char *dir, void (*cb)(const char *, void *), void *u)
 	return 0;
 }
 void plat_log(const char *tag, int64_t v) { (void)tag; (void)v; }
+void plat_log_hold(int on) { (void)on; }
 
 uint64_t plat_us(void)
 {

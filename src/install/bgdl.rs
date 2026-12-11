@@ -557,7 +557,7 @@ fn log_tagged(tag: &str, msg: &str) {
         .open("ux0:data/vitaforge/vitaforge.log")
     {
         use std::io::Write;
-        let _ = writeln!(f, "{} {tag} {msg}", crate::app::sysinfo::log_stamp());
+        let _ = f.write_all(format!("{} {tag} {msg}\n", crate::app::sysinfo::log_stamp()).as_bytes());
     }
 }
 #[cfg(target_os = "vita")]

@@ -105,7 +105,24 @@ Sony's exFAT driver; we can only choose *when* to pay that cost.
 **What was already in place:** extraction at the lowest user priority
 (`PLAT_PRIO_EXTRACT = 0xBF`), low SceIo priority, a yield on every callback,
 direct writes (one card operation per file instead of `.vfpart` + rename), a
-single inflater per ZIP, and notification and state saves at most once a second.
+single inflater per ZIP, the notification at most once a second and progress
+state saves at most every 2 s (status changes are saved at once).
+
+**Fewer card operations (2026-12-11).** Each one queues ahead of SceShell's own
+reads, so these were removed without touching priorities, pacing or slice size:
+
+- `zipx_top_names` (the folder list written after a data ZIP) reads the index
+  through the same 64 KB windows as the extraction: a few reads instead of two
+  tiny ones per entry. `plugin/test/unit.c` counts them.
+- A state save removes the old file before the rename (ux0's rename never
+  replaces), so the failed rename + stat are gone.
+- The md5 re-check of a resumed download reads 128 KB at a time with a 4 ms rest
+  per block (was 16 KB + 1 ms).
+- The responsiveness probe wakes every 50 ms (was 10 ms) and the 10 s perf
+  window is written to `worker.log` in one open/write/close (`plat_log_hold`).
+- `plat_mkdir_p` tries one `sceIoMkdir` of the whole path first and only walks
+  the levels if that fails. **Untested on hardware:** it assumes "already exists"
+  is `0x80010011`, as for `sceIoOpen`; any other code falls back to the walk.
 
 **Adaptive pacing.** After each slice, `ex_cb` sleeps for
 `pace_rest_ms(...)`. The design follows these papers:

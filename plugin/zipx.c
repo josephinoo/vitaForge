@@ -415,6 +415,11 @@ int zipx_top_names(const char *zip_path, void (*cb)(const char *name, void *u), 
 	uint64_t count;
 	entry_t e;
 	int rc = find_cd(fd, fsize, &cd, &count);
+	/* the read windows again: without them each entry was 2 seek+read of a few bytes, thousands
+	 * of tiny card requests in a row right after a data zip finished */
+	memset(W, 0, sizeof(W));
+	W[0].buf = (unsigned char *)plat_alloc(WIN);
+	W[1].buf = (unsigned char *)plat_alloc(WIN);
 	for (uint64_t i = 0, off = (uint64_t)cd; rc == ZIPX_OK && i < count; i++) {
 		rc = read_entry(fd, (int64_t)off, &e);
 		if (rc) break;
@@ -432,6 +437,9 @@ int zipx_top_names(const char *zip_path, void (*cb)(const char *name, void *u), 
 		memcpy(seen[nseen++], top, n + 1);
 		cb(top, u);
 	}
+	plat_free(W[0].buf);
+	plat_free(W[1].buf);
+	memset(W, 0, sizeof(W));
 	plat_close(fd);
 	return rc;
 }
