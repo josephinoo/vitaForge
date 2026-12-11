@@ -1,3 +1,4 @@
+#include "../dl_sched.h"
 #include "../jobs.h"
 #include "../md5.h"
 #include "../pace.h"
@@ -86,9 +87,75 @@ static void top_names_test(const char *dir)
 	CHECK(plat_posix_reads - before < 20);
 }
 
+/* dl_sched.c: ordered window, Falcon online concurrency, LÆDGE work-conserving hedging */
+static void dl_sched_tests(void)
+{
+	dl_sched_t s;
+	dl_task_t t0, t1, t2, th;
+	int win, ab, bidx;
+	uint64_t off;
+	uint32_t len;
+
+	/* Resume from 1000 with 5 chunks (last chunk partial = 100 bytes) */
+	dl_sched_init(&s, 1000, 1000 + 4 * 1024 + 100, 1024);
+	CHECK(s.total_chunks == 5 && s.active_workers == 2);
+	/* Worker 2 sleeps while active_workers == 2 */
+	CHECK(dl_sched_take(&s, 2, 100, &t2) == 0);
+	CHECK(dl_sched_take(&s, 0, 100, &t0) == 1 && t0.chunk_idx == 0 && t0.off == 1000 && t0.len == 1024 && !t0.is_hedge);
+	CHECK(dl_sched_take(&s, 1, 200, &t1) == 1 && t1.chunk_idx == 1 && t1.off == 2024 && t1.len == 1024 && !t1.is_hedge);
+
+	/* Out-of-order completion: chunk 1 finishes before chunk 0 -> writer still blocked on 0 */
+	dl_sched_done(&s, 1, 1, 0, &win, &ab);
+	CHECK(win == 1 && ab == -1);
+	CHECK(!dl_sched_peek_ready(&s, &bidx, &off, &len));
+
+	/* Fast worker 1 pulls chunks 2 and 3 while worker 0 is stalled on chunk 0 */
+	CHECK(dl_sched_take(&s, 1, 300, &t1) == 1 && t1.chunk_idx == 2);
+	dl_sched_done(&s, 1, 2, 0, &win, &ab);
+	CHECK(dl_sched_take(&s, 1, 400, &t1) == 1 && t1.chunk_idx == 3);
+	dl_sched_done(&s, 1, 3, 0, &win, &ab);
+
+	/* Window is now full (slots 1..3 ready, slot 0 inflight): no hedge before DL_HEDGE_US */
+	CHECK(dl_sched_take(&s, 1, 100 + DL_HEDGE_US - 1, &th) == 0);
+	/* After DL_HEDGE_US, idle worker 1 hedges head chunk 0 into dedicated hedge buffer */
+	CHECK(dl_sched_take(&s, 1, 100 + DL_HEDGE_US, &th) == 1 && th.chunk_idx == 0 && th.is_hedge && th.buf_idx == DL_WIN_SLOTS);
+	CHECK(s.hedges == 1);
+	/* Hedger wins -> tells caller to abort stalled worker 0 */
+	dl_sched_done(&s, 1, 0, 1, &win, &ab);
+	CHECK(win == 1 && ab == 0);
+	/* Writer pops 0 (from hedge buf), then 1, 2, 3 in strict order */
+	CHECK(dl_sched_peek_ready(&s, &bidx, &off, &len) && bidx == DL_WIN_SLOTS && off == 1000 && len == 1024);
+	dl_sched_release_written(&s);
+	/* Stalled worker 0 finishes aborting -> slot 0 becomes reusable for chunk 4 */
+	dl_sched_fail(&s, 0, 0, 0);
+	for (uint64_t want = 1; want <= 3; want++) {
+		CHECK(dl_sched_peek_ready(&s, &bidx, &off, &len) && off == 1000 + want * 1024);
+		dl_sched_release_written(&s);
+	}
+	/* Tail chunk 4 has exact remaining length (100 bytes); fail once -> re-queued and succeeds */
+	CHECK(dl_sched_take(&s, 0, 900, &t0) == 1 && t0.chunk_idx == 4 && t0.len == 100);
+	dl_sched_fail(&s, 0, 4, 0);
+	CHECK(!s.failed);
+	CHECK(dl_sched_take(&s, 1, 950, &t1) == 1 && t1.chunk_idx == 4 && t1.len == 100);
+	dl_sched_done(&s, 1, 4, 0, &win, &ab);
+	CHECK(dl_sched_peek_ready(&s, &bidx, &off, &len) && len == 100);
+	dl_sched_release_written(&s);
+	CHECK(dl_sched_finished(&s));
+
+	/* Falcon online concurrency controller: 2 -> probe 3 -> keep if >15% gain, else back off */
+	dl_sched_init(&s, 0, 10 * 1024 * 1024, 256 * 1024);
+	CHECK(dl_sched_adapt(&s, 500 * 1024, 10000) == 3);        /* baseline 50 KB/s -> probe 3 */
+	CHECK(dl_sched_adapt(&s, 520 * 1024, 10000) == 2);        /* +4% (<15%) -> back off to 2 */
+	CHECK(dl_sched_adapt(&s, 500 * 1024, 10000) == 2);        /* settled win 1 */
+	CHECK(dl_sched_adapt(&s, 500 * 1024, 10000) == 2);        /* settled win 2 */
+	CHECK(dl_sched_adapt(&s, 500 * 1024, 10000) == 3);        /* settled win 3 -> re-probe 3 */
+	CHECK(dl_sched_adapt(&s, 800 * 1024, 10000) == 3);        /* +60% (>15%) -> keep 3 */
+}
+
 int main(int argc, char **argv)
 {
 	pace_tests();
+	dl_sched_tests();
 	char h[33];
 	md5_of("", h);                CHECK(!strcmp(h, "d41d8cd98f00b204e9800998ecf8427e"));
 	md5_of("abc", h);             CHECK(!strcmp(h, "900150983cd24fb0d6963f7d28e17f72"));

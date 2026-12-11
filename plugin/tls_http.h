@@ -32,3 +32,13 @@ int daemon_http_read(DaemonHttpStream* s, void* buf, size_t len);
 void daemon_http_close(DaemonHttpStream* s);
 /* the stream's socket, for sceNetSocketAbort from another thread; -1 if none */
 int daemon_http_sock(const DaemonHttpStream* s);
+
+/* Persistent-TLS (Connection: keep-alive) 206 Range GET on a pre-resolved URL.
+ * Reuses *sp when idle on the same host:port, transparently reconnecting once if closed.
+ * Returns 1 on HTTP 206 (with validated Content-Range), 0 on error (closes *sp on failure). */
+int daemon_http_range_reuse(DaemonHttpStream** sp,
+                            const char* url,
+                            const char* rangeHdr,
+                            int* outErr,
+                            int* outStatus,
+                            uint64_t* outContentLen);

@@ -108,6 +108,10 @@ struct DaemonHttpStream {
     int chunked;
     uint64_t chunkRem;
     int chunkEof;
+    int keepAlive;
+    uint64_t bodyRem;
+    char host[256];
+    uint16_t port;
     br_ssl_client_context sc;
     NoVerifyX509 x509;
     br_sslio_context ioc;
@@ -135,7 +139,7 @@ static const char* find_ci(const char* hay, const char* needle);
 
 /* A header line the response parser reads (case-insensitive name match). */
 static int is_needed_header(const char* line, size_t n) {
-    static const char* const keep[] = { "location:", "content-length:", "content-range:", "transfer-encoding:" };
+    static const char* const keep[] = { "location:", "content-length:", "content-range:", "transfer-encoding:", "connection:" };
     for (size_t k = 0; k < sizeof(keep) / sizeof(keep[0]); ++k) {
         size_t kl = strlen(keep[k]), i = 0;
         while (i < kl && i < n && (line[i] | 0x20) == keep[k][i]) ++i;
@@ -371,15 +375,192 @@ typedef struct {
     char nextUrl[2048];
 } OpenScratch;
 
-DaemonHttpStream* daemon_http_open_ex(const char* url,
-                                      const char* method,
-                                      const char* rangeHdr,
-                                      int* outErr,
-                                      int* outStatus,
-                                      uint64_t* outContentLen,
-                                      uint64_t* outTotalLen,
-                                      char* outFinalUrl,
-                                      size_t outFinalUrlCap) {
+/* Sends one HTTP/1.1 request on an open stream and parses its response headers.
+ * Returns: 1 = final response ready, 2 = 3xx redirect (sc->nextUrl filled), 0 = error. */
+static int http_roundtrip(DaemonHttpStream* s,
+                          OpenScratch* sc,
+                          const char* method,
+                          const char* rangeHdr,
+                          int keepAliveReq,
+                          int* outErr,
+                          int* outStatus,
+                          uint64_t* outContentLen,
+                          uint64_t* outTotalLen) {
+    s->prePos = 0;
+    s->preLen = 0;
+    s->chunked = 0;
+    s->chunkRem = 0;
+    s->chunkEof = 0;
+    s->keepAlive = 0;
+    s->bodyRem = 0;
+    sc->nextUrl[0] = '\0';
+
+    int isIaHost = (find_ci(sc->host, "archive.org") != NULL);
+    const char* uaStr = isIaHost ? "internetarchive/4.1.0 (VitaForge)" : "VitaForge";
+    const char* connStr = keepAliveReq ? "keep-alive" : "close";
+    char iaCookie[384];
+    iaCookie[0] = '\0';
+    if (isIaHost) load_ia_cookie_header(iaCookie, sizeof(iaCookie));
+
+    int reqLen = 0;
+    if (rangeHdr && rangeHdr[0]) {
+        if (iaCookie[0]) {
+            reqLen = sceClibSnprintf(sc->reqBuf, sizeof(sc->reqBuf),
+                                     "%s %s HTTP/1.1\r\n"
+                                     "Host: %s\r\n"
+                                     "User-Agent: %s\r\n"
+                                     "Accept: */*\r\n"
+                                     "Cookie: %s\r\n"
+                                     "Range: %s\r\n"
+                                     "Connection: %s\r\n\r\n",
+                                     method, sc->path, sc->host, uaStr, iaCookie, rangeHdr, connStr);
+        } else {
+            reqLen = sceClibSnprintf(sc->reqBuf, sizeof(sc->reqBuf),
+                                     "%s %s HTTP/1.1\r\n"
+                                     "Host: %s\r\n"
+                                     "User-Agent: %s\r\n"
+                                     "Accept: */*\r\n"
+                                     "Range: %s\r\n"
+                                     "Connection: %s\r\n\r\n",
+                                     method, sc->path, sc->host, uaStr, rangeHdr, connStr);
+        }
+    } else {
+        if (iaCookie[0]) {
+            reqLen = sceClibSnprintf(sc->reqBuf, sizeof(sc->reqBuf),
+                                     "%s %s HTTP/1.1\r\n"
+                                     "Host: %s\r\n"
+                                     "User-Agent: %s\r\n"
+                                     "Accept: */*\r\n"
+                                     "Cookie: %s\r\n"
+                                     "Connection: %s\r\n\r\n",
+                                     method, sc->path, sc->host, uaStr, iaCookie, connStr);
+        } else {
+            reqLen = sceClibSnprintf(sc->reqBuf, sizeof(sc->reqBuf),
+                                     "%s %s HTTP/1.1\r\n"
+                                     "Host: %s\r\n"
+                                     "User-Agent: %s\r\n"
+                                     "Accept: */*\r\n"
+                                     "Connection: %s\r\n\r\n",
+                                     method, sc->path, sc->host, uaStr, connStr);
+        }
+    }
+    if (reqLen <= 0 || !raw_write_all(s, sc->reqBuf, (size_t)reqLen)) {
+        if (outErr) *outErr = s->isTls ? -(1000 + br_ssl_engine_last_error(&s->sc.eng)) : -14;
+        return 0;
+    }
+
+    char hdrBuf[4096];
+    size_t hdrLen = 0;
+    const char* hdrEnd = NULL;
+    int skipping = 0;
+    for (;;) {
+        if (hdrLen + 1 >= sizeof(hdrBuf)) {
+            size_t kept = keep_needed_headers(hdrBuf, hdrLen);
+            if (kept == hdrLen) {
+                size_t ls = hdrLen;
+                while (ls > 0 && hdrBuf[ls - 1] != '\n') --ls;
+                if (ls == 0 || is_needed_header(hdrBuf + ls, hdrLen - ls)) break;
+                kept = ls;
+                skipping = 1;
+            }
+            hdrLen = kept;
+            hdrBuf[hdrLen] = '\0';
+        }
+        size_t before = hdrLen;
+        int r = raw_read(s, hdrBuf + hdrLen, sizeof(hdrBuf) - 1 - hdrLen);
+        if (r <= 0) break;
+        hdrLen += (size_t)r;
+        if (skipping) {
+            size_t i = before;
+            while (i < hdrLen && hdrBuf[i] != '\n') ++i;
+            if (i == hdrLen) { hdrLen = before; continue; }
+            memmove(hdrBuf + before, hdrBuf + i + 1, hdrLen - i - 1);
+            hdrLen = before + (hdrLen - i - 1);
+            skipping = 0;
+        }
+        hdrBuf[hdrLen] = '\0';
+        hdrEnd = strstr(hdrBuf, "\r\n\r\n");
+        if (hdrEnd) break;
+    }
+    if (!hdrEnd) {
+        if (outErr) *outErr = s->isTls ? -(2000 + br_ssl_engine_last_error(&s->sc.eng)) : -15;
+        return 0;
+    }
+
+    size_t bodyOff = (size_t)((hdrEnd + 4) - hdrBuf);
+    if (bodyOff < hdrLen) {
+        size_t rem = hdrLen - bodyOff;
+        if (rem > sizeof(s->preBuf)) rem = sizeof(s->preBuf);
+        sceClibMemcpy(s->preBuf, hdrBuf + bodyOff, rem);
+        s->prePos = 0;
+        s->preLen = rem;
+    }
+    hdrBuf[bodyOff] = '\0';
+
+    int status = 0;
+    const char* sp = strchr(hdrBuf, ' ');
+    if (sp) status = (int)parse_u64(sp + 1);
+    if (outStatus) *outStatus = status;
+
+    if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+        const char* loc = find_ci(hdrBuf, "\nlocation:");
+        if (loc) {
+            loc += 10;
+            while (*loc == ' ' || *loc == '\t') ++loc;
+            size_t w = 0;
+            while (*loc && *loc != '\r' && *loc != '\n' && w + 1 < sizeof(sc->nextUrl)) {
+                sc->nextUrl[w++] = *loc++;
+            }
+            sc->nextUrl[w] = '\0';
+            return 2;
+        }
+    }
+
+    uint64_t cl = 0, tot = 0;
+    const char* clHdr = find_ci(hdrBuf, "\ncontent-length:");
+    if (clHdr) cl = parse_u64(clHdr + 16);
+
+    const char* crHdr = find_ci(hdrBuf, "\ncontent-range:");
+    if (rangeHdr && rangeHdr[0] && status == 206 && !validate_content_range(rangeHdr, crHdr, &cl, &tot)) {
+        if (outErr) *outErr = -20;
+        return 0;
+    }
+    if (crHdr) {
+        const char* crEnd = strchr(crHdr + 15, '\n');
+        const char* sl = strchr(crHdr + 15, '/');
+        if (sl && (!crEnd || sl < crEnd)) {
+            tot = parse_u64(sl + 1);
+        }
+    }
+    if (tot == 0 && status == 200 && cl > 0) tot = cl;
+
+    const char* teHdr = find_ci(hdrBuf, "\ntransfer-encoding:");
+    if (teHdr && find_ci(teHdr, "chunked") != NULL) {
+        s->chunked = 1;
+    }
+
+    const char* connHdr = find_ci(hdrBuf, "\nconnection:");
+    int srvClose = (connHdr != NULL && find_ci(connHdr, "close") != NULL);
+    if (keepAliveReq && !s->chunked && !srvClose && cl > 0) {
+        s->keepAlive = 1;
+        s->bodyRem = cl;
+    }
+
+    if (outContentLen) *outContentLen = cl;
+    if (outTotalLen) *outTotalLen = tot;
+    return 1;
+}
+
+static DaemonHttpStream* open_ex_internal(const char* url,
+                                          const char* method,
+                                          const char* rangeHdr,
+                                          int keepAliveReq,
+                                          int* outErr,
+                                          int* outStatus,
+                                          uint64_t* outContentLen,
+                                          uint64_t* outTotalLen,
+                                          char* outFinalUrl,
+                                          size_t outFinalUrlCap) {
     if (outErr) *outErr = 0;
     if (outStatus) *outStatus = 0;
     if (outContentLen) *outContentLen = 0;
@@ -448,6 +629,8 @@ DaemonHttpStream* daemon_http_open_ex(const char* url,
         sceClibMemset(s, 0, sizeof(*s));
         s->sock = sock;
         s->isTls = isTls;
+        s->port = port;
+        sceClibSnprintf(s->host, sizeof(s->host), "%s", sc->host);
 
         if (isTls) {
             br_x509_minimal_context* dummyXc =
@@ -503,174 +686,24 @@ DaemonHttpStream* daemon_http_open_ex(const char* url,
             br_sslio_init(&s->ioc, &s->sc.eng, sock_read_cb, &s->sock, sock_write_cb, &s->sock);
         }
 
-        int isIaHost = (find_ci(sc->host, "archive.org") != NULL);
-        const char* uaStr = isIaHost ? "internetarchive/4.1.0 (VitaForge)" : "VitaForge";
-        char iaCookie[384];
-        iaCookie[0] = '\0';
-        if (isIaHost) load_ia_cookie_header(iaCookie, sizeof(iaCookie));
-
-        int reqLen = 0;
-        if (rangeHdr && rangeHdr[0]) {
-            if (iaCookie[0]) {
-                reqLen = sceClibSnprintf(sc->reqBuf, sizeof(sc->reqBuf),
-                                         "%s %s HTTP/1.1\r\n"
-                                         "Host: %s\r\n"
-                                         "User-Agent: %s\r\n"
-                                         "Accept: */*\r\n"
-                                         "Cookie: %s\r\n"
-                                         "Range: %s\r\n"
-                                         "Connection: close\r\n\r\n",
-                                         method, sc->path, sc->host, uaStr, iaCookie, rangeHdr);
+        int rt = http_roundtrip(s, sc, method, rangeHdr, keepAliveReq, outErr, outStatus, outContentLen, outTotalLen);
+        if (rt == 0) {
+            daemon_http_close(s);
+            goto fail;
+        }
+        if (rt == 2) {
+            daemon_http_close(s);
+            if (sc->nextUrl[0] == '/') {
+                sceClibSnprintf(sc->curUrl, sizeof(sc->curUrl), "%s://%s%s",
+                                isTls ? "https" : "http", sc->host, sc->nextUrl);
+            } else if (strncmp(sc->nextUrl, "http://", 7) == 0 || strncmp(sc->nextUrl, "https://", 8) == 0) {
+                sceClibSnprintf(sc->curUrl, sizeof(sc->curUrl), "%s", sc->nextUrl);
             } else {
-                reqLen = sceClibSnprintf(sc->reqBuf, sizeof(sc->reqBuf),
-                                         "%s %s HTTP/1.1\r\n"
-                                         "Host: %s\r\n"
-                                         "User-Agent: %s\r\n"
-                                         "Accept: */*\r\n"
-                                         "Range: %s\r\n"
-                                         "Connection: close\r\n\r\n",
-                                         method, sc->path, sc->host, uaStr, rangeHdr);
+                if (outErr) *outErr = -16;
+                goto fail;
             }
-        } else {
-            if (iaCookie[0]) {
-                reqLen = sceClibSnprintf(sc->reqBuf, sizeof(sc->reqBuf),
-                                         "%s %s HTTP/1.1\r\n"
-                                         "Host: %s\r\n"
-                                         "User-Agent: %s\r\n"
-                                         "Accept: */*\r\n"
-                                         "Cookie: %s\r\n"
-                                         "Connection: close\r\n\r\n",
-                                         method, sc->path, sc->host, uaStr, iaCookie);
-            } else {
-                reqLen = sceClibSnprintf(sc->reqBuf, sizeof(sc->reqBuf),
-                                         "%s %s HTTP/1.1\r\n"
-                                         "Host: %s\r\n"
-                                         "User-Agent: %s\r\n"
-                                         "Accept: */*\r\n"
-                                         "Connection: close\r\n\r\n",
-                                         method, sc->path, sc->host, uaStr);
-            }
+            continue;
         }
-        if (reqLen <= 0 || !raw_write_all(s, sc->reqBuf, (size_t)reqLen)) {
-            if (outErr) {
-                *outErr = isTls ? -(1000 + br_ssl_engine_last_error(&s->sc.eng)) : -14;
-            }
-            daemon_http_close(s);
-            goto fail;
-        }
-
-        /* Read HTTP response headers */
-        char hdrBuf[4096];
-        size_t hdrLen = 0;
-        const char* hdrEnd = NULL;
-        int skipping = 0; /* dropping the rest of an over-long header line we never read */
-        for (;;) {
-            if (hdrLen + 1 >= sizeof(hdrBuf)) {
-                /* GitHub redirects send ~6 KB of headers, one CSP line alone is 4.2 KB: keep only what we parse */
-                size_t kept = keep_needed_headers(hdrBuf, hdrLen);
-                if (kept == hdrLen) {
-                    size_t ls = hdrLen;
-                    while (ls > 0 && hdrBuf[ls - 1] != '\n') --ls;
-                    if (ls == 0 || is_needed_header(hdrBuf + ls, hdrLen - ls)) break;
-                    kept = ls; /* the unfinished line is one we don't need: skip to its end */
-                    skipping = 1;
-                }
-                hdrLen = kept;
-                hdrBuf[hdrLen] = '\0';
-            }
-            size_t before = hdrLen;
-            int r = raw_read(s, hdrBuf + hdrLen, sizeof(hdrBuf) - 1 - hdrLen);
-            if (r <= 0) break;
-            hdrLen += (size_t)r;
-            if (skipping) {
-                size_t i = before;
-                while (i < hdrLen && hdrBuf[i] != '\n') ++i;
-                if (i == hdrLen) { hdrLen = before; continue; }
-                memmove(hdrBuf + before, hdrBuf + i + 1, hdrLen - i - 1);
-                hdrLen = before + (hdrLen - i - 1);
-                skipping = 0;
-            }
-            hdrBuf[hdrLen] = '\0';
-            hdrEnd = strstr(hdrBuf, "\r\n\r\n");
-            if (hdrEnd) break;
-        }
-        if (!hdrEnd) {
-            if (outErr) {
-                *outErr = isTls ? -(2000 + br_ssl_engine_last_error(&s->sc.eng)) : -15;
-            }
-            daemon_http_close(s);
-            goto fail;
-        }
-
-        size_t bodyOff = (size_t)((hdrEnd + 4) - hdrBuf);
-        if (bodyOff < hdrLen) {
-            size_t rem = hdrLen - bodyOff;
-            if (rem > sizeof(s->preBuf)) rem = sizeof(s->preBuf);
-            sceClibMemcpy(s->preBuf, hdrBuf + bodyOff, rem);
-            s->prePos = 0;
-            s->preLen = rem;
-        }
-        hdrBuf[bodyOff] = '\0';
-
-        /* Parse status code */
-        int status = 0;
-        const char* sp = strchr(hdrBuf, ' ');
-        if (sp) status = (int)parse_u64(sp + 1);
-        if (outStatus) *outStatus = status;
-
-        /* Handle 301/302/303/307/308 redirects */
-        if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
-            const char* loc = find_ci(hdrBuf, "\nlocation:");
-            if (loc) {
-                loc += 10;
-                while (*loc == ' ' || *loc == '\t') ++loc;
-                size_t w = 0;
-                while (*loc && *loc != '\r' && *loc != '\n' && w + 1 < sizeof(sc->nextUrl)) {
-                    sc->nextUrl[w++] = *loc++;
-                }
-                sc->nextUrl[w] = '\0';
-                daemon_http_close(s);
-                if (sc->nextUrl[0] == '/') {
-                    sceClibSnprintf(sc->curUrl, sizeof(sc->curUrl), "%s://%s%s",
-                                    isTls ? "https" : "http", sc->host, sc->nextUrl);
-                } else if (strncmp(sc->nextUrl, "http://", 7) == 0 || strncmp(sc->nextUrl, "https://", 8) == 0) {
-                    sceClibSnprintf(sc->curUrl, sizeof(sc->curUrl), "%s", sc->nextUrl);
-                } else {
-                    if (outErr) *outErr = -16;
-                    goto fail;
-                }
-                continue;
-            }
-        }
-
-        /* Parse Content-Length, Content-Range, Transfer-Encoding */
-        uint64_t cl = 0, tot = 0;
-        const char* clHdr = find_ci(hdrBuf, "\ncontent-length:");
-        if (clHdr) cl = parse_u64(clHdr + 16);
-
-        const char* crHdr = find_ci(hdrBuf, "\ncontent-range:");
-        /* A 206 for another range would splice the wrong bytes into a resumed download (PSVitaHub 1.4.0). */
-        if (rangeHdr && rangeHdr[0] && status == 206 && !validate_content_range(rangeHdr, crHdr, &cl, &tot)) {
-            daemon_http_close(s);
-            if (outErr) *outErr = -20;
-            goto fail;
-        }
-        if (crHdr) {
-            const char* crEnd = strchr(crHdr + 15, '\n');
-            const char* sl = strchr(crHdr + 15, '/');
-            if (sl && (!crEnd || sl < crEnd)) {
-                tot = parse_u64(sl + 1);
-            }
-        }
-        if (tot == 0 && status == 200 && cl > 0) tot = cl;
-
-        const char* teHdr = find_ci(hdrBuf, "\ntransfer-encoding:");
-        if (teHdr && find_ci(teHdr, "chunked") != NULL) {
-            s->chunked = 1;
-        }
-
-        if (outContentLen) *outContentLen = cl;
-        if (outTotalLen) *outTotalLen = tot;
         if (outFinalUrl && outFinalUrlCap > 0) {
             sceClibSnprintf(outFinalUrl, outFinalUrlCap, "%s", sc->curUrl);
         }
@@ -682,6 +715,69 @@ DaemonHttpStream* daemon_http_open_ex(const char* url,
 fail:
     free(sc);
     return NULL;
+}
+
+DaemonHttpStream* daemon_http_open_ex(const char* url,
+                                      const char* method,
+                                      const char* rangeHdr,
+                                      int* outErr,
+                                      int* outStatus,
+                                      uint64_t* outContentLen,
+                                      uint64_t* outTotalLen,
+                                      char* outFinalUrl,
+                                      size_t outFinalUrlCap) {
+    return open_ex_internal(url, method, rangeHdr, 0, outErr, outStatus,
+                            outContentLen, outTotalLen, outFinalUrl, outFinalUrlCap);
+}
+
+int daemon_http_range_reuse(DaemonHttpStream** sp,
+                            const char* url,
+                            const char* rangeHdr,
+                            int* outErr,
+                            int* outStatus,
+                            uint64_t* outContentLen) {
+    if (outErr) *outErr = 0;
+    if (outStatus) *outStatus = 0;
+    if (outContentLen) *outContentLen = 0;
+    if (!sp || !url || !rangeHdr || !rangeHdr[0]) return 0;
+
+    if (*sp && (*sp)->keepAlive && (*sp)->bodyRem == 0) {
+        OpenScratch* sc = (OpenScratch*)malloc(sizeof(OpenScratch));
+        if (sc) {
+            int isTls = 0;
+            uint16_t port = 80;
+            if (parse_url(url, &isTls, sc->host, sizeof(sc->host), &port, sc->path, sizeof(sc->path)) &&
+                isTls == (*sp)->isTls && port == (*sp)->port && strcmp(sc->host, (*sp)->host) == 0) {
+                int st = 0, err = 0;
+                uint64_t cl = 0, tot = 0;
+                int rt = http_roundtrip(*sp, sc, "GET", rangeHdr, 1, &err, &st, &cl, &tot);
+                free(sc);
+                if (rt == 1 && st == 206) {
+                    if (outStatus) *outStatus = st;
+                    if (outContentLen) *outContentLen = cl;
+                    return 1;
+                }
+            } else {
+                free(sc);
+            }
+        }
+        daemon_http_close(*sp);
+        *sp = NULL;
+    } else if (*sp) {
+        daemon_http_close(*sp);
+        *sp = NULL;
+    }
+
+    uint64_t tot = 0;
+    int st = 0;
+    *sp = open_ex_internal(url, "GET", rangeHdr, 1, outErr, &st, outContentLen, &tot, NULL, 0);
+    if (outStatus) *outStatus = st;
+    if (*sp && st == 206) return 1;
+    if (*sp) {
+        daemon_http_close(*sp);
+        *sp = NULL;
+    }
+    return 0;
 }
 
 DaemonHttpStream* daemon_http_open(const char* url,
@@ -698,6 +794,13 @@ DaemonHttpStream* daemon_http_open(const char* url,
 int daemon_http_read(DaemonHttpStream* s, void* buf, size_t len) {
     if (!s || !buf || len == 0) return -1;
     if (!s->chunked) {
+        if (s->keepAlive) {
+            if (s->bodyRem == 0) return 0;
+            if ((uint64_t)len > s->bodyRem) len = (size_t)s->bodyRem;
+            int r = raw_read(s, buf, len);
+            if (r > 0) s->bodyRem -= (uint64_t)r;
+            return r;
+        }
         return raw_read(s, buf, len);
     }
     if (s->chunkEof) return 0;
