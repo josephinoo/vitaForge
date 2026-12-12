@@ -376,16 +376,19 @@ typedef struct {
 } OpenScratch;
 
 /* Sends one HTTP/1.1 request on an open stream and parses its response headers.
- * Returns: 1 = final response ready, 2 = 3xx redirect (sc->nextUrl filled), 0 = error. */
+ * Returns: 1 = final response ready, 2 = 3xx redirect (outNextUrl filled), 0 = error. */
 static int http_roundtrip(DaemonHttpStream* s,
-                          OpenScratch* sc,
+                          const char* host,
+                          const char* path,
                           const char* method,
                           const char* rangeHdr,
                           int keepAliveReq,
                           int* outErr,
                           int* outStatus,
                           uint64_t* outContentLen,
-                          uint64_t* outTotalLen) {
+                          uint64_t* outTotalLen,
+                          char* outNextUrl,
+                          size_t outNextUrlCap) {
     s->prePos = 0;
     s->preLen = 0;
     s->chunked = 0;
@@ -393,19 +396,20 @@ static int http_roundtrip(DaemonHttpStream* s,
     s->chunkEof = 0;
     s->keepAlive = 0;
     s->bodyRem = 0;
-    sc->nextUrl[0] = '\0';
+    if (outNextUrl && outNextUrlCap > 0) outNextUrl[0] = '\0';
 
-    int isIaHost = (find_ci(sc->host, "archive.org") != NULL);
+    int isIaHost = (find_ci(host, "archive.org") != NULL);
     const char* uaStr = isIaHost ? "internetarchive/4.1.0 (VitaForge)" : "VitaForge";
     const char* connStr = keepAliveReq ? "keep-alive" : "close";
     char iaCookie[384];
     iaCookie[0] = '\0';
     if (isIaHost) load_ia_cookie_header(iaCookie, sizeof(iaCookie));
 
+    char reqBuf[2560];
     int reqLen = 0;
     if (rangeHdr && rangeHdr[0]) {
         if (iaCookie[0]) {
-            reqLen = sceClibSnprintf(sc->reqBuf, sizeof(sc->reqBuf),
+            reqLen = sceClibSnprintf(reqBuf, sizeof(reqBuf),
                                      "%s %s HTTP/1.1\r\n"
                                      "Host: %s\r\n"
                                      "User-Agent: %s\r\n"
@@ -413,38 +417,38 @@ static int http_roundtrip(DaemonHttpStream* s,
                                      "Cookie: %s\r\n"
                                      "Range: %s\r\n"
                                      "Connection: %s\r\n\r\n",
-                                     method, sc->path, sc->host, uaStr, iaCookie, rangeHdr, connStr);
+                                     method, path, host, uaStr, iaCookie, rangeHdr, connStr);
         } else {
-            reqLen = sceClibSnprintf(sc->reqBuf, sizeof(sc->reqBuf),
+            reqLen = sceClibSnprintf(reqBuf, sizeof(reqBuf),
                                      "%s %s HTTP/1.1\r\n"
                                      "Host: %s\r\n"
                                      "User-Agent: %s\r\n"
                                      "Accept: */*\r\n"
                                      "Range: %s\r\n"
                                      "Connection: %s\r\n\r\n",
-                                     method, sc->path, sc->host, uaStr, rangeHdr, connStr);
+                                     method, path, host, uaStr, rangeHdr, connStr);
         }
     } else {
         if (iaCookie[0]) {
-            reqLen = sceClibSnprintf(sc->reqBuf, sizeof(sc->reqBuf),
+            reqLen = sceClibSnprintf(reqBuf, sizeof(reqBuf),
                                      "%s %s HTTP/1.1\r\n"
                                      "Host: %s\r\n"
                                      "User-Agent: %s\r\n"
                                      "Accept: */*\r\n"
                                      "Cookie: %s\r\n"
                                      "Connection: %s\r\n\r\n",
-                                     method, sc->path, sc->host, uaStr, iaCookie, connStr);
+                                     method, path, host, uaStr, iaCookie, connStr);
         } else {
-            reqLen = sceClibSnprintf(sc->reqBuf, sizeof(sc->reqBuf),
+            reqLen = sceClibSnprintf(reqBuf, sizeof(reqBuf),
                                      "%s %s HTTP/1.1\r\n"
                                      "Host: %s\r\n"
                                      "User-Agent: %s\r\n"
                                      "Accept: */*\r\n"
                                      "Connection: %s\r\n\r\n",
-                                     method, sc->path, sc->host, uaStr, connStr);
+                                     method, path, host, uaStr, connStr);
         }
     }
-    if (reqLen <= 0 || !raw_write_all(s, sc->reqBuf, (size_t)reqLen)) {
+    if (reqLen <= 0 || !raw_write_all(s, reqBuf, (size_t)reqLen)) {
         if (outErr) *outErr = s->isTls ? -(1000 + br_ssl_engine_last_error(&s->sc.eng)) : -14;
         return 0;
     }
@@ -502,16 +506,17 @@ static int http_roundtrip(DaemonHttpStream* s,
     if (sp) status = (int)parse_u64(sp + 1);
     if (outStatus) *outStatus = status;
 
-    if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+    if (outNextUrl && outNextUrlCap > 0 &&
+        (status == 301 || status == 302 || status == 303 || status == 307 || status == 308)) {
         const char* loc = find_ci(hdrBuf, "\nlocation:");
         if (loc) {
             loc += 10;
             while (*loc == ' ' || *loc == '\t') ++loc;
             size_t w = 0;
-            while (*loc && *loc != '\r' && *loc != '\n' && w + 1 < sizeof(sc->nextUrl)) {
-                sc->nextUrl[w++] = *loc++;
+            while (*loc && *loc != '\r' && *loc != '\n' && w + 1 < outNextUrlCap) {
+                outNextUrl[w++] = *loc++;
             }
-            sc->nextUrl[w] = '\0';
+            outNextUrl[w] = '\0';
             return 2;
         }
     }
@@ -598,8 +603,9 @@ static DaemonHttpStream* open_ex_internal(const char* url,
 
         int sndTo = 15 * 1000 * 1000;
         int rcvTo = 30 * 1000 * 1000;
-        int rcvBuf = 256 * 1024; /* PSVitaHub daemon values (rcv 256K / snd 64K) inside SceShell */
-        int sndBuf = 64 * 1024;
+        /* Keep-alive parallel workers share SceShell's SceNet pool: 3 x 64K stays below 1 x 256K */
+        int rcvBuf = keepAliveReq ? (64 * 1024) : (256 * 1024);
+        int sndBuf = keepAliveReq ? (16 * 1024) : (64 * 1024);
         int noDelay = 1;
         sceNetSetsockopt(sock, SCE_NET_SOL_SOCKET, SCE_NET_SO_SNDTIMEO, &sndTo, sizeof(sndTo));
         sceNetSetsockopt(sock, SCE_NET_SOL_SOCKET, SCE_NET_SO_RCVTIMEO, &rcvTo, sizeof(rcvTo));
@@ -686,7 +692,9 @@ static DaemonHttpStream* open_ex_internal(const char* url,
             br_sslio_init(&s->ioc, &s->sc.eng, sock_read_cb, &s->sock, sock_write_cb, &s->sock);
         }
 
-        int rt = http_roundtrip(s, sc, method, rangeHdr, keepAliveReq, outErr, outStatus, outContentLen, outTotalLen);
+        int rt = http_roundtrip(s, sc->host, sc->path, method, rangeHdr, keepAliveReq,
+                                outErr, outStatus, outContentLen, outTotalLen,
+                                sc->nextUrl, sizeof(sc->nextUrl));
         if (rt == 0) {
             daemon_http_close(s);
             goto fail;
@@ -742,23 +750,34 @@ int daemon_http_range_reuse(DaemonHttpStream** sp,
     if (!sp || !url || !rangeHdr || !rangeHdr[0]) return 0;
 
     if (*sp && (*sp)->keepAlive && (*sp)->bodyRem == 0) {
-        OpenScratch* sc = (OpenScratch*)malloc(sizeof(OpenScratch));
-        if (sc) {
-            int isTls = 0;
-            uint16_t port = 80;
-            if (parse_url(url, &isTls, sc->host, sizeof(sc->host), &port, sc->path, sizeof(sc->path)) &&
-                isTls == (*sp)->isTls && port == (*sp)->port && strcmp(sc->host, (*sp)->host) == 0) {
+        /* Zero heap allocations on the hot keep-alive reuse path (avoids SceSysmem memblock thrashing) */
+        const char* p = NULL;
+        int isTls = 0;
+        uint16_t port = 80;
+        if (strncmp(url, "https://", 8) == 0) { isTls = 1; port = 443; p = url + 8; }
+        else if (strncmp(url, "http://", 7) == 0) { isTls = 0; port = 80; p = url + 7; }
+        if (p) {
+            const char* slash = strchr(p, '/');
+            const char* hostEnd = slash ? slash : (p + strlen(p));
+            const char* colon = NULL;
+            for (const char* q = p; q < hostEnd; ++q) if (*q == ':') colon = q;
+            size_t hlen = colon ? (size_t)(colon - p) : (size_t)(hostEnd - p);
+            if (colon && colon + 1 < hostEnd) {
+                uint64_t pt = parse_u64(colon + 1);
+                if (pt > 0 && pt <= 65535) port = (uint16_t)pt;
+            }
+            const char* path = slash ? slash : "/";
+            if (isTls == (*sp)->isTls && port == (*sp)->port &&
+                hlen == strlen((*sp)->host) && memcmp(p, (*sp)->host, hlen) == 0) {
                 int st = 0, err = 0;
                 uint64_t cl = 0, tot = 0;
-                int rt = http_roundtrip(*sp, sc, "GET", rangeHdr, 1, &err, &st, &cl, &tot);
-                free(sc);
+                int rt = http_roundtrip(*sp, (*sp)->host, path, "GET", rangeHdr, 1,
+                                        &err, &st, &cl, &tot, NULL, 0);
                 if (rt == 1 && st == 206) {
                     if (outStatus) *outStatus = st;
                     if (outContentLen) *outContentLen = cl;
                     return 1;
                 }
-            } else {
-                free(sc);
             }
         }
         daemon_http_close(*sp);
