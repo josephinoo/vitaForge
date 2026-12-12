@@ -5,6 +5,7 @@
 #include "plat.h"
 #include "tls_http.h"
 #include <psp2/kernel/threadmgr.h>
+#include <psp2/kernel/cpu.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/clib.h>
 #include <psp2/net/net.h>
@@ -163,6 +164,9 @@ typedef struct {
 static int par_worker(SceSize args, void *argp)
 {
 	(void)args;
+	/* Stay off Core 0 (where SceShell renders and runs watchdogs), matching worker_thread */
+	sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(),
+	                                     SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2);
 	par_arg_t *pa = *(par_arg_t **)argp;
 	par_ctx_t *ctx = pa->ctx;
 	int id = pa->id;
@@ -287,7 +291,7 @@ static int dl_get_parallel(const char *url, const char *part, int64_t have, dl_p
 		args[i].ctx = &ctx;
 		args[i].id = i;
 		ptrs[i] = &args[i];
-		SceUID th = sceKernelCreateThread("vitaforge_dl", par_worker, 0x80, 0x8000, 0, 0, NULL);
+		SceUID th = sceKernelCreateThread("vitaforge_dl", par_worker, BG_PRIO, 0x8000, 0, 0, NULL);
 		if (th < 0) break;
 		if (sceKernelStartThread(th, sizeof(ptrs[i]), &ptrs[i]) < 0) { sceKernelDeleteThread(th); break; }
 		tids[started++] = th;
