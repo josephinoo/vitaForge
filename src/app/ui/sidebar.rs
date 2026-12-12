@@ -41,6 +41,7 @@ pub fn active_sidebar_index(
         match sort_order {
             SortOrder::Rating => SidebarSlot::Featured,
             SortOrder::Downloads => SidebarSlot::Downloads,
+            SortOrder::Recent => SidebarSlot::Recent,
             _ => SidebarSlot::All,
         }
     };

@@ -565,9 +565,11 @@ fn catalog_screen(
     if !picking && !self_update_prompt && !settings_open && !can_go_back {
         hints.retain(|(glyph, _)| *glyph != Glyph::Circle);
     }
-    // Browsing gets the whole screen; the hint bar only explains the screens that take it over.
+    // Browsing gets the whole screen; the full hint bar only explains the screens that take it over.
     if picking || self_update_prompt || settings_open {
         commands.extend(button_hints(ctx, lang, &hints, Some(status_note(installed, icons))));
+    } else {
+        footer::floating_button_hints(ctx, &hints);
     }
     // Settings fills the space above the footer itself; the catalog body would only sit under it.
     if settings_open {

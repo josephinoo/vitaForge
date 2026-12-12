@@ -236,8 +236,14 @@ fn banner(
     commands: &mut Vec<AppCommand>,
 ) {
     let count = filtered.len().min(SLIDES);
-    let (index, fade, progress) = slide_at(ui.input(|i| i.time), count);
-    CURRENT_HOME_SLIDE.store(index, Ordering::Relaxed);
+    let (index, fade, progress) = if focused {
+        let locked = CURRENT_HOME_SLIDE.load(Ordering::Relaxed).min(count.saturating_sub(1));
+        (locked, 1.0, 0.0)
+    } else {
+        let state = slide_at(ui.input(|i| i.time), count);
+        CURRENT_HOME_SLIDE.store(state.0, Ordering::Relaxed);
+        state
+    };
     let slide = |i: usize| filtered.get(i).and_then(|&app| apps.get(app));
     let Some(entry) = slide(index) else {
         return;
