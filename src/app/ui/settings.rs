@@ -312,7 +312,7 @@ pub(crate) fn settings_page(ctx: &egui::Context, view: SettingsView) -> Vec<AppC
                             let output = area.show(ui, |ui| {
                                     ui.set_width(ui.available_width() - SCROLLBAR_RESERVE);
                                     content(ui, &view, &mut commands);
-                                    ui.add_space(14.0);
+                                    ui.add_space(44.0);
                                 });
                             follow_focus(ctx, &output);
                         },

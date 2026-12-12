@@ -565,8 +565,9 @@ fn catalog_screen(
     if !picking && !self_update_prompt && !settings_open && !can_go_back {
         hints.retain(|(glyph, _)| *glyph != Glyph::Circle);
     }
-    // Browsing gets the whole screen; the full hint bar only explains the screens that take it over.
-    if picking || self_update_prompt || settings_open {
+    // Browsing and Settings get the whole screen with floating corner hints;
+    // the full bottom bar only explains modal pickers / prompts.
+    if picking || self_update_prompt {
         commands.extend(button_hints(ctx, lang, &hints, Some(status_note(installed, icons))));
     } else {
         footer::floating_button_hints(ctx, &hints);
