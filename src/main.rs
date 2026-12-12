@@ -106,7 +106,7 @@ fn run() -> anyhow::Result<()> {
         .enable_all()
         // 2 decode permits used both; cache writes, cache clears and other blocking work
         // queued behind icon decodes
-        .max_blocking_threads(4)
+        .max_blocking_threads(if cfg!(target_os = "vita") { 3 } else { 4 })
         .thread_stack_size(256 * 1024)
         .on_thread_start(lower_background_priority)
         .build()?;

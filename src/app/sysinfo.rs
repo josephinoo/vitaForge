@@ -75,28 +75,39 @@ pub fn local_date() -> Option<(usize, u16, u16)> {
 struct BatteryCache {
     at: Instant,
     percent: Option<u8>,
+    charging: bool,
 }
 static BATTERY_CACHE: Mutex<Option<BatteryCache>> = Mutex::new(None);
 
-pub fn battery_percent() -> Option<u8> {
+fn battery_snapshot() -> (Option<u8>, bool) {
     if let Ok(guard) = BATTERY_CACHE.lock() {
         if let Some(cache) = guard.as_ref() {
             if cache.at.elapsed() < BATTERY_CACHE_TTL {
-                return cache.percent;
+                return (cache.percent, cache.charging);
             }
         }
     }
     let percent = battery_percent_uncached();
+    let charging = battery_charging_uncached();
     if let Ok(mut guard) = BATTERY_CACHE.lock() {
         *guard = Some(BatteryCache {
             at: Instant::now(),
             percent,
+            charging,
         });
     }
-    percent
+    (percent, charging)
+}
+
+pub fn battery_percent() -> Option<u8> {
+    battery_snapshot().0
 }
 
 pub fn battery_charging() -> bool {
+    battery_snapshot().1
+}
+
+fn battery_charging_uncached() -> bool {
     #[cfg(target_os = "vita")]
     unsafe {
         vitasdk_sys::scePowerIsBatteryCharging() == 1

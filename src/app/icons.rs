@@ -42,7 +42,13 @@ const RETRY_DEFERRED: Duration = Duration::from_millis(80);
 const BACKGROUND_PACING: Duration = Duration::from_millis(15);
 const LIVE_PRIORITY_WINDOW: Duration = Duration::from_millis(100);
 const SCROLL_SETTLE_DELAY: Duration = Duration::from_millis(150);
+#[cfg(target_os = "vita")]
+const READY_RESULTS_PER_FRAME: usize = 1;
+#[cfg(not(target_os = "vita"))]
 const READY_RESULTS_PER_FRAME: usize = 4;
+#[cfg(target_os = "vita")]
+const MAX_COMPLETED_RESULTS: usize = 4;
+#[cfg(not(target_os = "vita"))]
 const MAX_COMPLETED_RESULTS: usize = 12;
 enum IconState {
     Loading,
