@@ -74,6 +74,7 @@ pub enum Progress {
     },
 
     Queued,
+    DataQueued,
     Done,
     RebootRequired,
     Restarting,
@@ -146,6 +147,7 @@ impl Progress {
             Self::Extracting { .. } => text("progress-preparing-extract"),
             Self::Installing { elapsed_secs } => format!("{} · {} {}", text("progress-installing"), format_clock(*elapsed_secs as u64), text("progress-elapsed")),
             Self::Queued => text("progress-queued"),
+            Self::DataQueued => text("progress-data-queued"),
             Self::Done => text("progress-done"),
             Self::RebootRequired => text("progress-reboot"),
             Self::Restarting => text("progress-restarting"),
@@ -166,7 +168,7 @@ impl Progress {
             Progress::Extracting { done, total, .. } if *total > 0 => {
                 Some((*done as f32 / *total as f32).clamp(0.0, 1.0))
             }
-            Progress::Queued | Progress::Done | Progress::RebootRequired | Progress::Restarting => {
+            Progress::Queued | Progress::DataQueued | Progress::Done | Progress::RebootRequired | Progress::Restarting => {
                 Some(1.0)
             }
             _ => None,
@@ -176,6 +178,7 @@ impl Progress {
         matches!(
             self,
             Progress::Queued
+                | Progress::DataQueued
                 | Progress::Done
                 | Progress::RebootRequired
                 | Progress::Restarting
@@ -1521,7 +1524,7 @@ async fn run_vita(
         }
         // Promoted first, so a failed VPK never leaves new data beside the old app.
         if try_queue_bg_data(entry, data_url, data_dest).await? {
-            return Ok(Progress::Done);
+            return Ok(Progress::DataQueued);
         }
         let md5 = fetch_data(data_url, &temp_data_path(entry), tx, cancel).await?;
         extract_after_promote(&temp_data_path(entry), data_dest, md5, tx, cancel).await?;
@@ -2433,6 +2436,9 @@ mod progress_tests {
         assert_eq!(Progress::Extracting { done: 1, total: 4, file: 0, files: 0 }.fraction(), Some(0.25));
         assert_eq!(Progress::Installing { elapsed_secs: 3 }.fraction(), None);
         assert_eq!(Progress::Done.fraction(), Some(1.0));
+        assert_eq!(Progress::DataQueued.fraction(), Some(1.0));
+        assert!(Progress::DataQueued.is_finished());
+        assert_eq!(Progress::DataQueued.label_for(crate::app::i18n::Language::Spanish), "App instalada — datos del juego en cola en segundo plano");
         assert_eq!(Progress::VerificationComplete.fraction(), None);
         assert!(!Progress::VerificationComplete.is_finished());
         assert_eq!(Progress::VerificationComplete.label_for(crate::app::i18n::Language::Spanish), "Verificación completada · esperando al instalador…");

@@ -1629,7 +1629,7 @@ fn install_action(
                     pal().success_hover,
                     pal().success.gamma_multiply(0.30),
                 ),
-                Progress::Queued => (
+                Progress::Queued | Progress::DataQueued => (
                     pal().warning.gamma_multiply(0.2),
                     pal().warning,
                     pal().warning.gamma_multiply(0.2),

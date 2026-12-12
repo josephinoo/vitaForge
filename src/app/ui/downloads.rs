@@ -293,7 +293,9 @@ fn cache() -> &'static Mutex<Cache> {
 /// Called every frame on the detail page: finds the row under the lock instead of cloning them all.
 pub fn in_flight(name: &str) -> Option<BgDownloadRow> {
     rows_locked().rows.iter().find(|r| {
-        r.title == name && matches!(r.section, Section::Active | Section::Queued) && matches!(r.tone, Tone::Busy | Tone::Paused)
+        r.title.strip_suffix(" (Data)").unwrap_or(&r.title) == name
+            && matches!(r.section, Section::Active | Section::Queued)
+            && matches!(r.tone, Tone::Busy | Tone::Paused)
     }).cloned()
 }
 

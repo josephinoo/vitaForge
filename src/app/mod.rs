@@ -1460,11 +1460,20 @@ impl App {
                     crate::install::notify::install_finished(self.lang, &job.title);
                 }
             }
-            if previous != job.progress && job.progress == crate::install::Progress::Done {
+            if previous != job.progress
+                && matches!(
+                    job.progress,
+                    crate::install::Progress::Done | crate::install::Progress::DataQueued
+                )
+            {
                 self.installed.mark_installed(&job.app_id_title);
                 crate::install::requirements::invalidate_all();
                 if self.install_notifications {
-                    crate::install::notify::install_finished(self.lang, &job.title);
+                    if job.progress == crate::install::Progress::DataQueued {
+                        crate::install::notify::install_data_queued(self.lang, &job.title);
+                    } else {
+                        crate::install::notify::install_finished(self.lang, &job.title);
+                    }
                 }
                 let app_id = job.app_id.clone();
                 tokio::spawn(async move {
