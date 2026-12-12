@@ -89,9 +89,26 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
                 // a background job for this title shows on the same button, so it no longer reads "Install"
                 .or_else(|| {
                     downloads::in_flight(&entry.name).map(|row| {
-                        // paused in the queue: say so ("queued"), not a frozen "downloading"
-                        if row.paused {
-                            crate::install::Progress::Queued
+                        let is_data = row.title.ends_with(" (Data)");
+                        if row.paused || row.section == downloads::Section::Queued {
+                            if is_data {
+                                crate::install::Progress::DataQueued
+                            } else {
+                                crate::install::Progress::Queued
+                            }
+                        } else if row.phase == "dl-phase-extracting" {
+                            crate::install::Progress::Extracting {
+                                done: (row.done_bytes / (1024 * 1024)) as u32,
+                                total: (row.total_bytes / (1024 * 1024)) as u32,
+                                file: 0,
+                                files: 0,
+                            }
+                        } else if is_data {
+                            crate::install::Progress::DownloadingData {
+                                received: row.done_bytes,
+                                total: (row.total_bytes > 0).then_some(row.total_bytes),
+                                elapsed_secs: 0,
+                            }
                         } else {
                             crate::install::Progress::Downloading {
                                 received: row.done_bytes,

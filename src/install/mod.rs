@@ -1247,6 +1247,17 @@ async fn probe_remote_length(url: &str) -> Option<u64> {
 /// Routes a Vita VPK (and optional Game Data ZIP) through Sony's native LiveArea
 /// download bar + `vitaforge_bg.suprx` when the plugin is active. Returns `Ok(false)`
 /// to fall back cleanly to the foreground installer.
+/// Silent check for UI copy: whether the background plugin is currently ready to accept jobs.
+pub fn is_bg_queue_ready() -> bool {
+    if crate::data::settings::bg_download_mode() == crate::data::settings::BackgroundDownloadMode::Off {
+        return false;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    bg_jobs::native_ready(Path::new(bg_jobs::QUEUE_DIR), now)
+}
+
 /// Whether the plugin can take a background job right now (cheap: no network).
 fn bg_queue_ready(what: &str) -> bool {
     if crate::data::settings::bg_download_mode() == crate::data::settings::BackgroundDownloadMode::Off {

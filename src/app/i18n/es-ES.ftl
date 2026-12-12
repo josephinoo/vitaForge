@@ -170,6 +170,7 @@ status-updates = { $count } updates
 library-empty = Aún no hay apps instaladas
 updates-empty = Todo está actualizado
 data-prompt-body = Esta app necesita descargar datos extra para poder funcionar.
+data-prompt-body-bg = Esta app necesita datos extra. La app se instalará ahora y los datos del juego se pondrán en cola en segundo plano.
 about-app = Acerca de esta app
 also-needs = También necesita
 ready-to-play = Listo para jugar

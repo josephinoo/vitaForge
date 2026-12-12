@@ -2502,7 +2502,12 @@ fn choice_step(
     ui.set_width(420.0);
     ui.label(egui::RichText::new(lang.data_choice_title()).size(FONT_LARGE).strong().color(pal().text));
     ui.add_space(8.0);
-    ui.add(egui::Label::new(egui::RichText::new(lang.data_prompt_body()).size(FONT_BODY).color(pal().text_dim)).wrap());
+    let body = if crate::install::is_bg_queue_ready() {
+        lang.tr("data-prompt-body-bg")
+    } else {
+        lang.data_prompt_body().to_owned()
+    };
+    ui.add(egui::Label::new(egui::RichText::new(body).size(FONT_BODY).color(pal().text_dim)).wrap());
     if entry.data_size_bytes > 0 {
         ui.add_space(4.0);
         ui.label(egui::RichText::new(entry.data_size_label()).size(FONT_BODY).strong().color(pal().warning));

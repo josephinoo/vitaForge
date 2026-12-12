@@ -183,6 +183,7 @@ changelog-label = Nouveautés
 comments-label = Commentaires
 community-label = Communauté
 data-prompt-body = Cette application a besoin de données supplémentaires avant de pouvoir se lancer.
+data-prompt-body-bg = Cette app nécessite des données supplémentaires. L'app s'installera maintenant et les données du jeu seront mises en file d'attente en arrière-plan.
 description-label = Description
 download-btn = TÉLÉCHARGER
 downloads-label = Téléchargements
