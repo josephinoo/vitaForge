@@ -93,7 +93,7 @@ pub fn cached_missing_dependency(app_id: &str, apps: &[crate::data::AppEntry]) -
 
 pub fn items(ctx: &egui::Context, app_id: &str, titleid: &str, requirements: &str) -> Arc<Vec<ReqItem>> {
     {
-        let mut cache = cache().lock().unwrap();
+        let mut cache = cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(done) = cache.done.get(app_id) {
             return done.clone();
         }
@@ -112,7 +112,7 @@ pub fn items(ctx: &egui::Context, app_id: &str, titleid: &str, requirements: &st
                 ReqItem { text, status }
             })
             .collect();
-        let mut cache = cache().lock().unwrap();
+        let mut cache = cache().lock().unwrap_or_else(|e| e.into_inner());
         cache.pending.remove(&app_id);
         cache.done.insert(app_id, Arc::new(checked));
         ctx.request_repaint();
@@ -123,7 +123,7 @@ pub fn items(ctx: &egui::Context, app_id: &str, titleid: &str, requirements: &st
 /// Anything on disk may have changed (an install, a plugin, a delete), so every
 /// cached check is dropped and redone the next time its page is open.
 pub fn invalidate_all() {
-    cache().lock().unwrap().done.clear();
+    cache().lock().unwrap_or_else(|e| e.into_inner()).done.clear();
 }
 
 fn plain_file_name(line: &str) -> Option<String> {
@@ -160,7 +160,7 @@ pub fn dependency(apps: &[crate::data::AppEntry], line: &str) -> Option<Dependen
         return None;
     }
     let found = FOUND.get_or_init(Default::default);
-    let cached = found.lock().unwrap().get(&wanted).cloned();
+    let cached = found.lock().unwrap_or_else(|e| e.into_inner()).get(&wanted).cloned();
     let (id, name) = match cached {
         Some(hit) => hit,
         None => {
@@ -173,7 +173,7 @@ pub fn dependency(apps: &[crate::data::AppEntry], line: &str) -> Option<Dependen
                             .is_some_and(|config| config.trim().to_lowercase().ends_with(&wanted)))
             })?;
             let pair = (hit.id.clone(), hit.name.clone());
-            found.lock().unwrap().insert(wanted, pair.clone());
+            found.lock().unwrap_or_else(|e| e.into_inner()).insert(wanted, pair.clone());
             pair
         }
     };

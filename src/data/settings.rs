@@ -57,15 +57,15 @@ impl PspStorage {
 pub enum BackgroundDownloadMode {
     #[default]
     Off,
-    DownloadOnly,
+    /// "download_only" was removed: old settings files load as install.
+    #[serde(alias = "download_only")]
     DownloadAndInstall,
 }
 
 impl BackgroundDownloadMode {
     pub const fn cycle(self) -> Self {
         match self {
-            Self::DownloadAndInstall => Self::DownloadOnly,
-            Self::DownloadOnly => Self::Off,
+            Self::DownloadAndInstall => Self::Off,
             Self::Off => Self::DownloadAndInstall,
         }
     }
@@ -73,7 +73,6 @@ impl BackgroundDownloadMode {
     pub const fn label(self) -> &'static str {
         match self {
             Self::DownloadAndInstall => "Download & Install",
-            Self::DownloadOnly => "Download Only",
             Self::Off => "Off (In-App)",
         }
     }
@@ -104,6 +103,9 @@ pub struct Settings {
     pub psp_storage: PspStorage,
     #[serde(default)]
     pub bg_download_mode: BackgroundDownloadMode,
+    /// Old "transfer mode" choice, no longer read: kept so older settings files still load.
+    #[serde(default)]
+    pub bg_native_bar: bool,
 }
 
 const fn default_install_notifications() -> bool { true }
@@ -124,6 +126,7 @@ impl Default for Settings {
             psp_install_target: PspInstallTarget::default(),
             psp_storage: PspStorage::default(),
             bg_download_mode: BackgroundDownloadMode::default(),
+            bg_native_bar: false,
         }
     }
 }
@@ -150,8 +153,8 @@ pub fn set_bg_download_mode(mode: BackgroundDownloadMode) {
 /// u8::MAX = not read yet.
 static BG_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
 
-/// shortcut: the plugin route is paused while in-app installs are improved; flip to re-enable.
-pub const BG_DOWNLOADS_AVAILABLE: bool = false;
+/// The plugin route (Settings → background downloads). false hides it and forces in-app installs.
+pub const BG_DOWNLOADS_AVAILABLE: bool = true;
 
 /// The saved mode without touching the disk after the first call (Settings draws it every frame).
 pub fn bg_download_mode() -> BackgroundDownloadMode {
@@ -161,8 +164,7 @@ pub fn bg_download_mode() -> BackgroundDownloadMode {
     }
     match BG_MODE.load(Relaxed) {
         0 => BackgroundDownloadMode::Off,
-        1 => BackgroundDownloadMode::DownloadOnly,
-        2 => BackgroundDownloadMode::DownloadAndInstall,
+        1 => BackgroundDownloadMode::DownloadAndInstall,
         _ => {
             let mode = load().bg_download_mode;
             BG_MODE.store(mode as u8, Relaxed);
@@ -246,10 +248,7 @@ pub fn load() -> Settings {
     let path = settings_path();
     match std::fs::read(&path) {
         Ok(bytes) => match serde_json::from_slice::<Settings>(&bytes) {
-            Ok(settings) => {
-                crate::install::log_file(&format!("settings loaded: theme={:?}", settings.theme));
-                settings
-            }
+            Ok(settings) => settings,
             Err(err) => {
                 crate::install::log_file(&format!("settings json parse failed: {err}"));
                 Settings::default()

@@ -397,18 +397,19 @@ pub fn start_bgdl(title: &str, url: &str, rif: Option<&[u8]>, bgdl_type: u32) ->
             "couldn't read ux0:bgdl/t ({code:#010x}); skipping the queue-depth check"
         )),
     }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let license_path = format!("ux0:bgdl/temp_{nanos}.dat");
+    // usagi-pkgj/pkgj: one fixed temp file (SceDownload copies it into the bgdl folder
+    // when queued), sized exactly for the content type, zero-padded like their buffer.
+    let license_path = "ux0:bgdl/temp.dat".to_owned();
     let rif_str = if let Some(rif_data) = rif {
-        let max = match bgdl_type {
+        let size = match bgdl_type {
             BGDL_TYPE_PSP => PSP_RIF_SIZE,
             BGDL_TYPE_PSM => PSM_RIF_SIZE,
             _ => RIF_SIZE,
         };
-        let rif_data = &rif_data[..rif_data.len().min(max)];
+        let mut padded = vec![0u8; size];
+        let n = rif_data.len().min(size);
+        padded[..n].copy_from_slice(&rif_data[..n]);
+        let rif_data = &padded[..];
         vita_save_file(&license_path, rif_data)
             .context("Failed to write temporary license file")?;
         log_bgdl(&format!(
@@ -467,7 +468,7 @@ pub fn start_bgdl(title: &str, url: &str, rif: Option<&[u8]>, bgdl_type: u32) ->
         let icon_path = if std::path::Path::new("ux0:data/vitaforge/bgdl_icon.png").exists() {
             "ux0:data/vitaforge/bgdl_icon.png"
         } else {
-            "ux0:bgdl/icon0.png"
+            "ux0:app/VITAFORGE/sce_sys/icon0.png"
         };
         copy_cstr(icon_path, &mut (*addr_dc0).icon_path);
         (*addr_dc0).type_[0] = bgdl_type;
@@ -486,7 +487,8 @@ pub fn start_bgdl(title: &str, url: &str, rif: Option<&[u8]>, bgdl_type: u32) ->
         log_bgdl(&format!(
             "change_state #1 res={res_change:#010x}, result={result:#010x}, bgdlid={bgdlid}"
         ));
-        if res_change < 0 || result < 0 || bgdlid < 0 {
+        // usagi-pkgj also treats a negative DC0 pointer written back by the shell as a failure
+        if res_change < 0 || result < 0 || bgdlid < 0 || ((*init).addr_dc0 as isize) < 0 {
             let err_msg = format!(
                 "SceDownload change_state failed. res:{res_change:#010x} result:{result:#010x} bgdlid:{bgdlid}"
             );
@@ -555,7 +557,7 @@ fn log_tagged(tag: &str, msg: &str) {
         .open("ux0:data/vitaforge/vitaforge.log")
     {
         use std::io::Write;
-        let _ = writeln!(f, "{} {tag} {msg}", crate::app::sysinfo::log_stamp());
+        let _ = f.write_all(format!("{} {tag} {msg}\n", crate::app::sysinfo::log_stamp()).as_bytes());
     }
 }
 #[cfg(target_os = "vita")]

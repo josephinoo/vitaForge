@@ -834,6 +834,9 @@ pub struct VerifyDraft {
     pub focus: usize,
 }
 
+/// Mirrors `App::pending_reboot` for the Home tile, which is drawn far from `App`.
+pub static REBOOT_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub struct App {
     pub state: AppState,
     pub icons: IconCache,
@@ -884,6 +887,8 @@ pub struct App {
     pub roms_dirs: Vec<String>,
     update_queue: std::collections::VecDeque<AppEntry>,
     pub update_active: bool,
+    /// Last look for PSP/PS1 PKGs the plugin finished (a few file reads: not every frame).
+    bg_pkg_check: std::time::Instant,
     pub update_total: usize,
     update_done: usize,
     update_failed: usize,
@@ -921,10 +926,11 @@ pub struct App {
     /// △ remove in the plugin list / ✕ restore in the backups: the first press arms.
     pub tai_armed: bool,
     pub tai_notice: Option<String>,
+    pub tai_notice_error: bool,
     /// config.txt as it was when □ picked a line up; the reorder is saved on ✕.
     tai_move_base: Option<String>,
     refresh_due_at: std::time::Instant,
-    updatable_cache: std::sync::Mutex<Option<((usize, usize, usize), usize)>>,
+    updatable_cache: std::sync::Mutex<Option<((u64, usize), usize)>>,
     pub roms: RomsUiState,
 }
 
@@ -935,6 +941,8 @@ pub struct RomsUiState {
     pub loading: bool,
     pub failed: bool,
     pub entries: Vec<crate::roms::RomEntry>,
+    /// Bumped on every change to `entries`: the UI's filter memo keys on it.
+    pub entries_gen: u64,
     /// `entries` as grid tiles, same order.
     tiles: Vec<AppEntry>,
     pub genre_counts: Vec<(String, usize)>,
@@ -968,6 +976,7 @@ impl RomsUiState {
             scroll_to_selected: false,
             sidebar_focus: false,
             sidebar_cursor: 0,
+            entries_gen: 0,
             etag: None,
             catalog_rx: None,
         }
@@ -981,6 +990,7 @@ impl RomsUiState {
             loading: self.loading,
             failed: self.failed,
             entries: &self.entries,
+            entries_gen: self.entries_gen,
             tiles: &self.tiles,
             genre_counts: &self.genre_counts,
             region_counts: &self.region_counts,
@@ -1078,6 +1088,7 @@ impl RomsUiState {
                         let dir = crate::roms::storage_dir_for(&self.rom_type);
                         self.tiles = entries.iter().map(|e| e.to_app_entry_in(&self.rom_type, &dir)).collect();
                         self.entries = entries;
+                        self.entries_gen += 1;
                         if etag.is_some() {
                             self.etag = etag;
                         }
@@ -1137,6 +1148,7 @@ impl App {
         crate::install::log_file(&format!("boot: applied theme {:?} from settings", settings.theme));
         // So catalog outdated scans compare semver against this build, not missing SFO APP_VER.
         crate::install::installed::stamp_running_self();
+        crate::install::bg_jobs::write_strings(settings.language.unwrap_or_else(Language::detect));
         Ok(Self {
             state: AppState::Loading,
             icons: IconCache::new(),
@@ -1180,6 +1192,7 @@ impl App {
             roms_dirs: data::settings::all_roms_dirs(&settings),
             update_queue: std::collections::VecDeque::new(),
             update_active: false,
+            bg_pkg_check: std::time::Instant::now(),
             update_total: 0,
             update_done: 0,
             update_failed: 0,
@@ -1208,6 +1221,7 @@ impl App {
             reboot_armed: false,
             tai_armed: false,
             tai_notice: None,
+            tai_notice_error: false,
             tai_move_base: None,
             refresh_due_at: std::time::Instant::now() + CATALOG_REFRESH_EVERY,
             updatable_cache: std::sync::Mutex::new(None),
@@ -1355,11 +1369,12 @@ impl App {
             && detail_actions::removable_or_plugin(entry)
     }
     pub fn updatable_count(&self, apps: &[AppEntry]) -> usize {
-        let (installed, outdated) = self.installed.counts();
+        let (_, outdated) = self.installed.counts();
         if outdated == 0 {
             return 0;
         }
-        let key = (installed, outdated, apps.len());
+        // generation moves on every scan publish, even when the totals stay equal
+        let key = (self.installed.generation(), apps.len());
         let mut cache = self.updatable_cache.lock().unwrap();
         if let Some((cached_key, count)) = *cache
             && cached_key == key
@@ -1374,6 +1389,14 @@ impl App {
             .count();
         *cache = Some((key, count));
         count
+    }
+    fn tai_ok(&mut self, notice: String) {
+        self.tai_notice = Some(notice);
+        self.tai_notice_error = false;
+    }
+    fn tai_error(&mut self, notice: String) {
+        self.tai_notice = Some(notice);
+        self.tai_notice_error = true;
     }
     pub fn install_busy(&self) -> bool {
         self.install.as_ref().is_some_and(|job| !job.progress.is_finished())
@@ -1431,6 +1454,7 @@ impl App {
             if previous != job.progress && job.progress == crate::install::Progress::RebootRequired {
                 crate::install::requirements::invalidate_all();
                 self.pending_reboot = true;
+                REBOOT_PENDING.store(true, std::sync::atomic::Ordering::Relaxed);
                 self.needs_installed_rescan = true;
                 if self.install_notifications {
                     crate::install::notify::install_finished(self.lang, &job.title);
@@ -1457,6 +1481,7 @@ impl App {
             }
         }
         self.advance_update_queue();
+        self.install_finished_bg_pkgs();
         if let Some(rx) = &mut self.uninstall_rx
             && let Ok((key, name, result)) = rx.try_recv()
         {
@@ -1465,6 +1490,7 @@ impl App {
                 Ok(()) => {
                     if key.starts_with("PLUGIN-") {
                         self.pending_reboot = true;
+                        REBOOT_PENDING.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
                     self.installed.mark_removed(&key);
                     crate::install::requirements::invalidate_all();
@@ -1783,7 +1809,7 @@ impl App {
                 return Ok(());
             }
             Some(Row::BgDownloadMode | Row::BgDownloadPlugin) if !crate::data::settings::BG_DOWNLOADS_AVAILABLE => {
-                self.tai_notice = Some(self.lang.tr("bg-downloads-in-development"));
+                self.tai_ok(self.lang.tr("bg-downloads-in-development"));
                 return Ok(());
             }
             Some(Row::BgDownloadMode) => {
@@ -1804,7 +1830,7 @@ impl App {
                 use crate::install::bg_plugin::{self, PluginStatus};
                 match bg_plugin::status() {
                     PluginStatus::Active | PluginStatus::NeedsReboot => {
-                        self.tai_notice = Some("Already installed — use Plugin Manager to disable".to_owned());
+                        self.tai_ok("Already installed — use Plugin Manager to disable".to_owned());
                     }
                     PluginStatus::NotInstalled | PluginStatus::UpdateAvailable => {
                         self.bg_plugin_prompt = Some(crate::data::settings::load().bg_download_mode);
@@ -1825,7 +1851,7 @@ impl App {
                     && let Err(err) = crate::install::lifecycle::reboot()
                 {
                     let reason = format!("{err:#}");
-                    self.tai_notice = Some(self.lang.tr_args("tai-reboot-failed", &[("reason", &reason)]));
+                    self.tai_error(self.lang.tr_args("tai-reboot-failed", &[("reason", &reason)]));
                 }
                 return Ok(());
             }
@@ -1971,12 +1997,13 @@ impl App {
         match result {
             Ok(_) => {
                 self.pending_reboot = true;
-                self.tai_notice = Some(notice);
+                REBOOT_PENDING.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.tai_ok(notice);
             }
             Err(err) => {
                 let reason = format!("{err:#}");
                 crate::install::log_file(&format!("config.txt edit failed: {reason}"));
-                self.tai_notice = Some(self.lang.tr_args("tai-error", &[("reason", &reason)]));
+                self.tai_error(self.lang.tr_args("tai-error", &[("reason", &reason)]));
             }
         }
         self.refresh_tai();
@@ -2093,8 +2120,8 @@ impl App {
             let saved = profile::save(dir, &profile::capture(&format!("Profile {n}"), &tai.config));
             let notice = self.lang.tr("tai-profile-saved");
             match saved {
-                Ok(()) => self.tai_notice = Some(notice),
-                Err(err) => self.tai_notice = Some(self.lang.tr_args("tai-error", &[("reason", &format!("{err:#}"))])),
+                Ok(()) => self.tai_ok(notice),
+                Err(err) => self.tai_error(self.lang.tr_args("tai-error", &[("reason", &format!("{err:#}"))])),
             }
             self.refresh_tai();
             self.audio.play(crate::audio::Sfx::Activation);
@@ -2107,8 +2134,8 @@ impl App {
             let result = profile::import(&path, dir);
             let notice = self.lang.tr("tai-profile-imported");
             match result {
-                Ok(_) => self.tai_notice = Some(notice),
-                Err(err) => self.tai_notice = Some(self.lang.tr_args("tai-error", &[("reason", &format!("{err:#}"))])),
+                Ok(_) => self.tai_ok(notice),
+                Err(err) => self.tai_error(self.lang.tr_args("tai-error", &[("reason", &format!("{err:#}"))])),
             }
             self.refresh_tai();
             self.audio.play(crate::audio::Sfx::Activation);
@@ -2142,8 +2169,8 @@ impl App {
         }
         let result = crate::install::tai::profile::delete(std::path::Path::new(crate::install::tai::profile::PROFILE_DIR), &name);
         match result {
-            Ok(()) => self.tai_notice = Some(self.lang.tr("tai-profile-deleted")),
-            Err(err) => self.tai_notice = Some(self.lang.tr_args("tai-error", &[("reason", &format!("{err:#}"))])),
+            Ok(()) => self.tai_ok(self.lang.tr("tai-profile-deleted")),
+            Err(err) => self.tai_error(self.lang.tr_args("tai-error", &[("reason", &format!("{err:#}"))])),
         }
         self.refresh_tai();
     }
@@ -2166,8 +2193,8 @@ impl App {
         }
         let result = crate::install::tai::profile::rename(std::path::Path::new(crate::install::tai::profile::PROFILE_DIR), old, new);
         match result {
-            Ok(()) => self.tai_notice = Some(self.lang.tr("tai-profile-renamed")),
-            Err(err) => self.tai_notice = Some(self.lang.tr_args("tai-error", &[("reason", &format!("{err:#}"))])),
+            Ok(()) => self.tai_ok(self.lang.tr("tai-profile-renamed")),
+            Err(err) => self.tai_error(self.lang.tr_args("tai-error", &[("reason", &format!("{err:#}"))])),
         }
         self.refresh_tai();
     }
@@ -2181,8 +2208,8 @@ impl App {
             std::path::Path::new(crate::install::tai::profile::EXPORT_DIR),
         );
         match result {
-            Ok(_) => self.tai_notice = Some(self.lang.tr("tai-profile-exported")),
-            Err(err) => self.tai_notice = Some(self.lang.tr_args("tai-error", &[("reason", &format!("{err:#}"))])),
+            Ok(_) => self.tai_ok(self.lang.tr("tai-profile-exported")),
+            Err(err) => self.tai_error(self.lang.tr_args("tai-error", &[("reason", &format!("{err:#}"))])),
         }
         self.refresh_tai();
     }
@@ -2469,7 +2496,7 @@ impl App {
                         self.tai_finish(Ok(()), "Background plugin installed — rebooting...".to_owned());
                         if let Err(err) = crate::install::lifecycle::reboot() {
                             let reason = format!("{err:#}");
-                            self.tai_notice = Some(self.lang.tr_args("tai-reboot-failed", &[("reason", &reason)]));
+                            self.tai_error(self.lang.tr_args("tai-reboot-failed", &[("reason", &reason)]));
                         }
                     } else {
                         self.tai_finish(result, String::new());
@@ -2920,10 +2947,14 @@ impl App {
                             let _ = tx.send((key, name, result));
                         });
                     } else {
+                        let game = app.clone();
                         tokio::spawn(async move {
                             let result = crate::install::lifecycle::uninstall(&titleid)
                                 .await
                                 .map_err(|err| format!("{err:#}"));
+                            if result.is_ok() {
+                                let _ = tokio::task::spawn_blocking(move || crate::install::remove_game_data(&game)).await;
+                            }
                             let _ = tx.send((key, name, result));
                         });
                     }
@@ -3633,6 +3664,7 @@ impl App {
                     self.roms.region_counts.clear();
                     self.roms.selected = 0;
                     self.roms.entries.clear();
+                    self.roms.entries_gen += 1;
                     self.roms.tiles.clear();
                     self.roms.scroll_to_selected = true;
                     self.roms.etag = None;
@@ -3877,6 +3909,7 @@ impl App {
             }
             AppCommand::SetLanguage(lang) => {
                 self.lang = lang;
+                crate::install::bg_jobs::write_strings(lang);
                 data::settings::set_language(lang);
                 if let AppState::Settings { nav, .. } = &mut self.state {
                     nav.sub = None;
@@ -4206,6 +4239,23 @@ impl App {
         }
         if let AppState::Detail { data_prompt, .. } = &mut self.state {
             *data_prompt = false;
+        }
+    }
+    /// Converts a PSP/PS1 PKG the plugin downloaded while VitaForge was closed or busy.
+    fn install_finished_bg_pkgs(&mut self) {
+        if self.update_active
+            || self.install.as_ref().is_some_and(|j| !j.progress.is_finished())
+            || self.bg_pkg_check.elapsed() < std::time::Duration::from_secs(3)
+        {
+            return;
+        }
+        self.bg_pkg_check = std::time::Instant::now();
+        if let Some(entry) = crate::install::next_bg_pkg_ready() {
+            // Show the game's own page so its conversion progress is in view, unless a page is already open.
+            if matches!(self.state, AppState::Catalog(_)) {
+                self.open_entry(entry.clone(), None);
+            }
+            self.start_install(entry);
         }
     }
     fn advance_update_queue(&mut self) {

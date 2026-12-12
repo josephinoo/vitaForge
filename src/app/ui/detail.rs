@@ -17,6 +17,8 @@ pub(crate) fn detail_screen(
     lang: Language,
     entry: &crate::data::AppEntry,
     install: Option<&crate::install::Progress>,
+    // false for a background (plugin/BGDL) job: it shows on the button only, never as the blocking modal
+    install_modal: bool,
     busy: bool,
     cancel_armed: bool,
     scroll_delta: f32,
@@ -29,7 +31,8 @@ pub(crate) fn detail_screen(
     data_language: usize,
     data_step: crate::input::DataStep,
     uninstall_prompt: bool,
-    prompt_confirm_focused: bool,
+    // A modal drawn by the caller (clash, downloads) owns the buttons: no footer hints.
+    other_modal: bool,
     report_notice: Option<&str>,
     apps: &[crate::data::AppEntry],
     dep_job: Option<(&str, &crate::install::Progress)>,
@@ -65,12 +68,12 @@ pub(crate) fn detail_screen(
     let cancellable = install.is_some_and(|job| job.is_cancellable());
     let primary = detail_actions::primary(entry, state);
     let failed = install.is_some_and(|job| matches!(job, crate::install::Progress::Failed(_)));
-    if busy {
-        let hints: &[(Glyph, &str)] = if cancellable {
-            &[(Glyph::Circle, if cancel_armed { lang.cancel_confirm() } else { lang.cancel_btn() })]
-        } else {
-            &[]
-        };
+    if other_modal {
+    } else if busy || (install_modal && cancellable) {
+        // ✕ cancels (twice), ○ leaves: the install keeps running while the user browses
+        let cancel = if cancel_armed { lang.cancel_confirm() } else { lang.cancel_btn() };
+        let with_cancel = [(Glyph::Cross, cancel), (Glyph::Circle, lang.back())];
+        let hints: &[(Glyph, &str)] = if cancellable { &with_cancel } else { &[] };
         commands.extend(button_hints(ctx, lang, hints, None));
     } else if install.is_some() {
         let mut hints = vec![(Glyph::Circle, lang.btn_back())];
@@ -180,12 +183,12 @@ pub(crate) fn detail_screen(
                                     .color(pal().text_dim),
                             );
                             ui.add_space(18.0);
-                            ui.horizontal(|ui| {
-                                if prompt_chip(ui, Glyph::Cross, lang.uninstall_btn(), prompt_confirm_focused) {
+                            crate::app::ui::widgets::centered_row(ui, |ui| {
+                                if prompt_chip(ui, Glyph::Cross, lang.uninstall_btn(), true) {
                                     commands.push(AppCommand::ConfirmUninstall);
                                 }
                                 ui.add_space(10.0);
-                                if prompt_chip(ui, Glyph::Circle, lang.cancel_btn(), !prompt_confirm_focused) {
+                                if prompt_chip(ui, Glyph::Circle, lang.cancel_btn(), false) {
                                     commands.push(AppCommand::CancelUninstall);
                                 }
                             });
@@ -273,7 +276,7 @@ pub(crate) fn detail_screen(
         }
     }
 
-    if let Some(job) = install {
+    if let Some(job) = install.filter(|_| install_modal) {
         install_progress_modal_opt(ctx, lang, &entry.name, job, cancellable, cancel_armed, dimmed, &mut commands);
     }
 
@@ -408,7 +411,7 @@ pub(crate) fn detail_screen(
                     info_row(ui, lang.rating(), &format!("{:.1} / 5", entry.rating));
                     info_row(ui, lang.updated(), &entry.updated_at);
                     if !entry.titleid.is_empty() {
-                        info_row(ui, "Title ID", &entry.titleid);
+                        info_row(ui, &lang.tr("detail-title-id"), &entry.titleid);
                     }
                     if let Some(page) = &entry.release_page {
                         info_row(ui, lang.release_page(), page);
@@ -786,8 +789,10 @@ fn report_modal_ui(ctx: &egui::Context, lang: Language, focus: usize, choice: us
                         for column in 0..2 {
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 8.0;
-                                for (i, (_, label)) in categories.iter().enumerate().skip(column * per_column).take(per_column) {
-                                    if report_button(ui, egui::vec2(col_w, REPORT_BTN_H), label, i == choice, i == focus, false) {
+                                for (i, (code, _)) in categories.iter().enumerate().skip(column * per_column).take(per_column) {
+                                    // the English label stays the server copy; the button shows the translation
+                                    let label = lang.tr(&format!("report-cat-{code}"));
+                                    if report_button(ui, egui::vec2(col_w, REPORT_BTN_H), &label, i == choice, i == focus, false) {
                                         commands.push(AppCommand::ReportPick(i));
                                     }
                                 }
@@ -968,11 +973,7 @@ pub(crate) fn install_progress_modal_opt(
                             } else {
                                 pal().text_dim
                             };
-                            let bat_str = if charging {
-                                format!("CHG {pct}%")
-                            } else {
-                                format!("BAT {pct}%")
-                            };
+                            let bat_str = lang.tr_args(if charging { "battery-charging" } else { "battery-level" }, &[("pct", &pct.to_string())]);
                             ui.label(
                                 egui::RichText::new(bat_str)
                                     .size(FONT_MICRO)
@@ -1464,7 +1465,7 @@ fn stats_row(ui: &mut egui::Ui, lang: Language, entry: &crate::data::AppEntry, v
     let (size_cap, size_color) = if let Some((used, total)) = crate::app::sysinfo::storage("ux0:") {
         let available = total.saturating_sub(used);
         let free_gb = available as f64 / (1024.0 * 1024.0 * 1024.0);
-        let is_short = crate::install::space_shortfall(entry).is_some();
+        let is_short = crate::install::space_shortfall_cached(entry).is_some();
         (
             format!("{free_gb:.1} GB ux0:"),
             if is_short { pal().danger } else { pal().text },
@@ -1541,7 +1542,7 @@ fn install_action(
                 action,
                 DetailAction::Install | DetailAction::Update | DetailAction::Reinstall
             )
-            .then(|| crate::install::space_shortfall(entry))
+            .then(|| crate::install::space_shortfall_cached(entry))
             .flatten();
             let (base, hover) = if short.is_some() {
                 let red = pal().danger_bg;
@@ -2167,7 +2168,7 @@ pub(crate) fn clash_modal(
     ctx: &egui::Context,
     lang: Language,
     installed: &str,
-    confirm_focused: bool,
+    _confirm_focused: bool,
     commands: &mut Vec<AppCommand>,
 ) {
     paint_modal_scrim(ctx);
@@ -2187,12 +2188,12 @@ pub(crate) fn clash_modal(
                     let body = lang.tr_args("clash-body", &[("name", installed)]);
                     ui.add(egui::Label::new(egui::RichText::new(body).size(FONT_BODY).color(pal().text_dim)).wrap());
                     ui.add_space(18.0);
-                    ui.horizontal(|ui| {
-                        if prompt_chip(ui, Glyph::Cross, &lang.tr("clash-confirm"), confirm_focused) {
+                    crate::app::ui::widgets::centered_row(ui, |ui| {
+                        if prompt_chip(ui, Glyph::Cross, &lang.tr("clash-confirm"), true) {
                             commands.push(AppCommand::ConfirmClash);
                         }
                         ui.add_space(10.0);
-                        if prompt_chip(ui, Glyph::Circle, lang.cancel_btn(), !confirm_focused) {
+                        if prompt_chip(ui, Glyph::Circle, lang.cancel_btn(), false) {
                             commands.push(AppCommand::CancelClash);
                         }
                     });
@@ -2269,6 +2270,7 @@ mod tests {
                 None,
                 false,
                 false,
+                false,
                 0.0,
                 &[],
                 true,
@@ -2330,7 +2332,7 @@ mod tests {
             };
             let _ = ctx.run(input, |ctx| {
                 for command in super::detail_screen(
-                    ctx, &icons, &installed, super::Language::English, &entry, None, false, false, offset, &[], true, None,
+                    ctx, &icons, &installed, super::Language::English, &entry, None, false, false, false, offset, &[], true, None,
                     false, None, false, 0, crate::input::DataStep::Choice, false, false, None, &[], None,
                     super::DetailFocus::Primary, false, None, 0, None, false,
                 ) {
@@ -2375,6 +2377,7 @@ mod tests {
                     super::Language::English,
                     &entry,
                     None,
+                    false,
                     false,
                     false,
                     0.0,
@@ -2617,7 +2620,18 @@ fn paint_qr(ui: &mut egui::Ui, text: &str, side: f32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, 4.0, egui::Color32::WHITE);
-    let Ok(qr) = qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Medium) else {
+    // Encoding runs Reed-Solomon over the whole text: do it once per URL, not every frame.
+    thread_local! {
+        static MEMO: std::cell::RefCell<Option<(String, Option<qrcodegen::QrCode>)>> = const { std::cell::RefCell::new(None) };
+    }
+    let qr = MEMO.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        if memo.as_ref().is_none_or(|(k, _)| k != text) {
+            *memo = Some((text.to_owned(), qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Medium).ok()));
+        }
+        memo.as_ref().and_then(|(_, qr)| qr.clone())
+    });
+    let Some(qr) = qr else {
         return;
     };
     let n = qr.size();

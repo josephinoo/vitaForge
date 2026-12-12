@@ -2,6 +2,7 @@
  * moves the finished file to the job's dest and reports success.
  * Offsets per SceShell module NID are the ones PSVitaHub ships (3.60-3.73). */
 #include "bgproxy.h"
+#include "jobs.h"
 #include "notify_vita.h"
 #include "plat.h"
 #include "proxy_vita.h"
@@ -21,7 +22,20 @@ static int export_file(uint32_t *data)
 		uint32_t id = *(uint32_t *)data[0];
 		char dir[] = "ux0:bgdl/t/00000000";
 		for (int i = 0; i < 8; i++) dir[sizeof(dir) - 2 - i] = "0123456789abcdef"[(id >> (4 * i)) & 15];
-		if (bg_claim(qdir_, dir)) {
+		char jid[64] = { 0 };
+		int claimed = bg_claim(qdir_, dir, jid, sizeof(jid));
+		if (claimed == BG_MIRROR) {
+			/* progress card done: the worker finished first, so patch the card to open the game now */
+			static char job[4096];
+			char p[600], tid[16] = { 0 };
+			sceClibSnprintf(p, sizeof(p), "%s%s.job", qdir_, jid);
+			int fd = plat_open(p, PLAT_R), n = 0;
+			if (fd >= 0) { n = plat_read(fd, job, sizeof(job) - 1); plat_close(fd); }
+			job[n > 0 ? n : 0] = 0;
+			kv_get(job, "title_id", tid, sizeof(tid));
+			notify_completed(qdir_, jid, tid);
+		}
+		if (claimed) {
 			notify_mark_claimed();
 			plat_log("export claimed", id);
 			return 0;

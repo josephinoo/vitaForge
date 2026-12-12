@@ -73,6 +73,9 @@ static int atomic_write(const char *path, const char *buf, int n)
 	int w = plat_write(fd, buf, (uint32_t)n);
 	plat_close(fd);
 	if (w != n) { plat_remove(tmp); return -1; }
+	/* ux0's rename never replaces: removing first skips the failed rename + stat that
+	 * plat_rename would spend finding that out, on every state save */
+	plat_remove(path);
 	if (plat_rename(tmp, path)) { plat_remove(tmp); return -1; }
 	return 0;
 }
@@ -87,8 +90,9 @@ int job_read(const char *path, job_t *j)
 	kv_get(buf, "extract_to", j->extract_to, sizeof(j->extract_to));
 	kv_get(buf, "name", j->name, sizeof(j->name));
 	kv_get(buf, "md5", j->md5, sizeof(j->md5));
+	kv_get(buf, "title_id", j->title_id, sizeof(j->title_id));
 	if (!kv_get(buf, "kind", j->kind, sizeof(j->kind))) strcpy(j->kind, "data");
-	if (strcmp(j->kind, "data") && strcmp(j->kind, "vpk")) return -2;
+	if (strcmp(j->kind, "data") && strcmp(j->kind, "vpk") && strcmp(j->kind, "vpk_only")) return -2;
 	if (kv_get(buf, "size", t, sizeof(t))) j->size = to_u64(t);
 	if (kv_get(buf, "overwrite", t, sizeof(t))) j->overwrite = t[0] == '1';
 	if (kv_get(buf, "bgdl", t, sizeof(t))) j->bgdl = t[0] == '1';
@@ -106,6 +110,7 @@ int job_write(const char *path, const job_t *j)
 	n = put_s(buf, sizeof(buf), n, "name", j->name);     if (n < 0) return -1;
 	n = put_s(buf, sizeof(buf), n, "md5", j->md5);       if (n < 0) return -1;
 	n = put_s(buf, sizeof(buf), n, "kind", j->kind);     if (n < 0) return -1;
+	n = put_s(buf, sizeof(buf), n, "title_id", j->title_id); if (n < 0) return -1;
 	n = put_u(buf, sizeof(buf), n, "size", j->size);     if (n < 0) return -1;
 	n = put_u(buf, sizeof(buf), n, "overwrite", (uint64_t)j->overwrite); if (n < 0) return -1;
 	n = put_u(buf, sizeof(buf), n, "bgdl", (uint64_t)j->bgdl); if (n < 0) return -1;
@@ -143,4 +148,19 @@ int state_write(const char *path, const state_t *s)
 	n = put_u(buf, sizeof(buf), n, "updated", s->updated);                if (n < 0) return -1;
 	n = put_s(buf, sizeof(buf), n, "error", s->error);                    if (n < 0) return -1;
 	return atomic_write(path, buf, n);
+}
+
+const char *jobs_pick_owner(const char *title_id, int installed)
+{
+	return installed && title_id && strlen(title_id) == 9 ? title_id : "VITAFORGE";
+}
+
+void jobs_fmt_eta(char *out, int cap, uint64_t secs)
+{
+	if (cap <= 0) return;
+	out[0] = 0;
+	if (!secs) return;
+	if (secs < 60) plat_snprintf(out, (size_t)cap, " \xc2\xb7 %u s", (unsigned)secs);
+	else if (secs < 100 * 60) plat_snprintf(out, (size_t)cap, " \xc2\xb7 %u min", (unsigned)((secs + 59) / 60));
+	else plat_snprintf(out, (size_t)cap, " \xc2\xb7 %u h", (unsigned)((secs + 3599) / 3600));
 }

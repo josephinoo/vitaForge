@@ -1033,24 +1033,41 @@ pub fn selection_glow(ui: &egui::Ui, icons: &IconCache, entry: &crate::data::App
     let Some(url) = crate::app::tile_art_url(entry) else {
         return;
     };
-    let Some(texture) = icons.get_sized(ui.ctx(), url, GLOW_SIDE) else {
-        return;
-    };
-    // Each new selection fades in from the plain background.
+    // Crossfade only after scrolling settles (150ms): painting two fullscreen
+    // alpha quads per frame while moving saturates the Vita's fill rate.
     let id = egui::Id::new("selection_glow");
     let now = ui.input(|i| i.time);
-    let key = egui::Id::new(url);
-    let since = ui
-        .ctx()
-        .data(|d| d.get_temp::<(egui::Id, f64)>(id))
-        .filter(|(shown, _)| *shown == key)
-        .map_or(now, |(_, since)| since);
-    ui.ctx().data_mut(|d| d.insert_temp(id, (key, since)));
+    let stored = ui.ctx().data(|d| d.get_temp::<(String, Option<String>, f64)>(id));
+    if icons.is_scrolling() {
+        if let Some((shown, ..)) = stored
+            && let Some(texture) = icons.get_sized(ui.ctx(), &shown, GLOW_SIDE)
+        {
+            paint_glow(ui, texture.id(), 0.50);
+        }
+        return;
+    }
+    let (prev, since) = match stored {
+        Some((shown, prev, since)) if shown == url => (prev, since),
+        Some((shown, ..)) => (Some(shown), now),
+        None => (None, now),
+    };
+    ui.ctx().data_mut(|d| d.insert_temp(id, (url.to_owned(), prev.clone(), since)));
     let fade = ((now - since) / 0.5).min(1.0) as f32;
-    let tint = egui::Color32::WHITE.gamma_multiply(0.50 * fade);
+    if fade < 1.0
+        && let Some(old) = prev.as_deref().and_then(|p| icons.get_sized(ui.ctx(), p, GLOW_SIDE))
+    {
+        paint_glow(ui, old.id(), 0.50 * (1.0 - fade));
+    }
+    if let Some(texture) = icons.get_sized(ui.ctx(), url, GLOW_SIDE) {
+        paint_glow(ui, texture.id(), 0.50 * fade);
+    }
+}
+
+fn paint_glow(ui: &egui::Ui, texture: egui::TextureId, alpha: f32) {
+    let tint = egui::Color32::WHITE.gamma_multiply(alpha);
     let screen = ui.clip_rect();
     let low = screen.top() + screen.height() * 0.85;
-    let mut mesh = egui::Mesh::with_texture(texture.id());
+    let mut mesh = egui::Mesh::with_texture(texture);
     for (pos, uv, color) in [
         (screen.left_top(), egui::pos2(1.0 / 6.0, 1.0 / 6.0), tint),
         (screen.right_top(), egui::pos2(5.0 / 6.0, 1.0 / 6.0), tint),

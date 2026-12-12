@@ -13,6 +13,10 @@ enum {
 };
 
 /* Called after every chunk; return non-zero to cancel. */
+/* overwrite = ZIPX_DIRECT: write each file under its final name, no .vfpart + rename. Only for a
+ * job that re-extracts everything when retried: a cut file is left truncated, not the old one. */
+enum { ZIPX_DIRECT = 2 };
+
 typedef int (*zipx_progress)(uint64_t done, uint64_t total, void *user);
 
 /* Extracts `zip_path` under `dest_dir` (created if missing).
@@ -24,6 +28,14 @@ typedef int (*zipx_progress)(uint64_t done, uint64_t total, void *user);
 int zipx_extract(const char *zip_path, const char *dest_dir, int overwrite,
                  zipx_progress cb, void *user);
 
+/* Calls cb with each distinct first path component ("recvx" for "recvx/a/b.bin"), up to 64. 0 ok. */
+int zipx_top_names(const char *zip_path, void (*cb)(const char *name, void *u), void *u);
+
 /* 1 if the entry name is safe to join under a destination directory. */
+/* perf counters for the worker log: files written, and us in open+close+rename */
+extern uint32_t zipx_files;
+extern uint64_t zipx_meta_us, zipx_inflate_us, zipx_io_us;
+extern uint64_t zipx_meta_max_us, zipx_inflate_max_us, zipx_io_max_us;
+
 int zipx_name_ok(const char *name, uint32_t len);
 #endif

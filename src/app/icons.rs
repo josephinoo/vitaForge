@@ -26,7 +26,11 @@ const MAX_RESIDENT_BYTES: usize = 24 * 1024 * 1024;
 const MAX_RESIDENT_READY: usize = 96;
 const RECENT_USE_TICKS: u64 = 128;
 const MAX_META_ENTRIES: usize = 2048;
-const MAX_GPU_BACKLOG_FOR_SPAWN: usize = 24;
+// The painter caps its pending queue at MAX_PENDING_UPLOADS (16) and drops the oldest past
+// that: a gate above it never fired, so icons were decoded, dropped, and decoded again.
+const MAX_GPU_BACKLOG_FOR_SPAWN: usize = 8;
+/// Hand finished icons to the GPU only while its queue is short (~1 icon fits per frame).
+const MAX_GPU_BACKLOG_FOR_PUBLISH: usize = 3;
 const RETRY_AFTER: Duration = Duration::from_secs(5);
 const EXHAUSTED_RETRY_AFTER: Duration = Duration::from_secs(300);
 const MAX_ATTEMPTS: u32 = 3;
@@ -49,6 +53,7 @@ enum IconState {
 impl IconState {
     fn retriable(&self) -> bool {
         match self {
+            IconState::Failed { attempts: GONE, .. } => false,
             IconState::Failed { at, attempts } => {
                 let cooldown =
                     if *attempts >= MAX_ATTEMPTS { EXHAUSTED_RETRY_AFTER } else { RETRY_AFTER };
@@ -92,11 +97,17 @@ pub struct IconCache {
     completed: Arc<Mutex<VecDeque<CompletedIcon>>>,
     scrolling_until: Arc<Mutex<Instant>>,
     generation: Arc<AtomicUsize>,
+    /// Wall clock of the last frame: a gap means the app was suspended (PS button).
+    last_frame: Arc<Mutex<std::time::SystemTime>>,
 }
 impl IconCache {
     pub fn new() -> Self {
         let far_past = Instant::now() - LIVE_PRIORITY_WINDOW - Duration::from_secs(1);
-        let disk_index = Arc::new(Mutex::new(DiskLru::new(CACHE_DIR, disk_lru::MAX_BYTES)));
+        let mut lru = DiskLru::new(CACHE_DIR, disk_lru::MAX_BYTES);
+        // One small file read, before the first frame: without it every visible icon went to
+        // the network (and overwrote its cached file) until the directory walk below finished.
+        lru.load(disk_lru::read_index(std::path::Path::new(CACHE_DIR))).run();
+        let disk_index = Arc::new(Mutex::new(lru));
         let scan_into = disk_index.clone();
         std::thread::spawn(move || {
             let found = disk_lru::scan(std::path::Path::new(CACHE_DIR));
@@ -121,6 +132,7 @@ impl IconCache {
             completed: Arc::new(Mutex::new(VecDeque::new())),
             scrolling_until: Arc::new(Mutex::new(Instant::now())),
             generation: Arc::new(AtomicUsize::new(0)),
+            last_frame: Arc::new(Mutex::new(std::time::SystemTime::now())),
         }
     }
     fn disk_has(&self, digest: &str) -> bool {
@@ -143,10 +155,17 @@ impl IconCache {
     pub fn note_scrolling(&self) {
         *lock(&self.scrolling_until) = Instant::now() + SCROLL_SETTLE_DELAY;
     }
-    fn is_scrolling(&self) -> bool {
+    pub fn is_scrolling(&self) -> bool {
         *lock(&self.scrolling_until) > Instant::now()
     }
     pub fn publish_completed(&self, ctx: &egui::Context) {
+        self.forgive_after_suspend();
+        if self.is_scrolling() || self.gpu_backlog.load(Ordering::Relaxed) >= MAX_GPU_BACKLOG_FOR_PUBLISH {
+            if !lock(&self.completed).is_empty() {
+                ctx.request_repaint_after(SCROLL_SETTLE_DELAY);
+            }
+            return; // results wait in `completed` until scrolling settles / GPU queue drains
+        }
         let mut ready = Vec::with_capacity(READY_RESULTS_PER_FRAME);
         {
             let mut completed = lock(&self.completed);
@@ -163,7 +182,7 @@ impl IconCache {
             let (url, max_side, state) = match result {
                 CompletedResult::Ready { url, max_side, image } => {
                     let [w, h] = image.size;
-                    let byte_size = w * h * 4;
+                    let byte_size = gpu_slot_bytes(w, h);
                     let texture = ctx.load_texture(texture_name(&url, max_side), image, egui::TextureOptions::LINEAR);
                     (url, max_side, IconState::Ready { texture, last_used: stamp, byte_size })
                 }
@@ -197,6 +216,23 @@ impl IconCache {
         if !lock(&self.completed).is_empty() {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
+    }
+    /// Suspend kills the sockets: fetches in flight then fail at once and three failures parked
+    /// each icon for 5 minutes, so icons stayed blank until the app was restarted. Wall clock,
+    /// not Instant: process time may stop while suspended.
+    fn forgive_after_suspend(&self) {
+        let now = std::time::SystemTime::now();
+        let gap = {
+            let mut last = lock(&self.last_frame);
+            let gap = now.duration_since(*last).unwrap_or_default();
+            *last = now;
+            gap
+        };
+        if gap < SUSPEND_GAP {
+            return;
+        }
+        *lock(&self.rate_limited_until) = None;
+        forgive(&mut lock(&self.entries));
     }
     fn tick(&self) -> u64 {
         let mut clock = lock(&self.clock);
@@ -292,6 +328,12 @@ impl IconCache {
             *clock += 1;
             *clock
         };
+        // The same art is asked for at several sizes (tile, hero, frost, glow): while one size
+        // is loading, the others wait for it to land in the disk cache instead of each
+        // downloading the same file again.
+        let other_size_loading = entries
+            .iter()
+            .any(|(side, b)| *side != max_side && matches!(b.get(url), Some(IconState::Loading)));
         let bucket = entries.entry(max_side).or_default();
         let mut attempts = 0;
         let mut skip_disk = false;
@@ -303,6 +345,9 @@ impl IconCache {
                 }
                 IconState::Loading => return None,
                 IconState::Failed { at, attempts: tries } => {
+                    if *tries == GONE {
+                        return None;
+                    }
                     let exhausted = *tries >= MAX_ATTEMPTS;
                     let cooldown = if exhausted { EXHAUSTED_RETRY_AFTER } else { RETRY_AFTER };
                     if at.elapsed() < cooldown {
@@ -320,6 +365,9 @@ impl IconCache {
             }
         }
         let from_disk = !skip_disk && cache_digest(url).is_some_and(|d| self.disk_has(&d));
+        if !from_disk && other_size_loading {
+            return None;
+        }
         let busy = if from_disk {
             self.disk_in_flight.load(Ordering::Relaxed) >= MAX_CONCURRENT_DECODES * 2
         } else {
@@ -348,7 +396,9 @@ impl IconCache {
                 LoadOutcome::Ready(image) => CompletedResult::Ready { url, max_side, image },
                 LoadOutcome::Deferred { retry_in } => CompletedResult::Deferred { url, max_side, retry_in, attempts: attempts + 1 },
                 LoadOutcome::RateLimited { after } => CompletedResult::RateLimited { url, max_side, after, attempts: attempts + 1 },
-                LoadOutcome::Failed => CompletedResult::Failed { url, max_side, attempts: attempts + 1 },
+                LoadOutcome::Failed { gone } => {
+                    CompletedResult::Failed { url, max_side, attempts: if gone { GONE } else { attempts + 1 } }
+                }
             };
             lock(&cache.completed).push_back(CompletedIcon { generation, result: completed });
             if from_disk {
@@ -361,11 +411,13 @@ impl IconCache {
         None
     }
 
+    /// Whether `prefetch_urls` would do anything now; lets callers skip building the URL list
+    /// (a String per tile, every frame) while scrolling or while the GPU queue is full.
+    pub fn can_prefetch(&self) -> bool {
+        !self.is_scrolling() && self.gpu_backlog.load(Ordering::Relaxed) < MAX_GPU_BACKLOG_FOR_SPAWN
+    }
     pub fn prefetch_urls(&self, ctx: &egui::Context, urls: Vec<String>) {
-        if self.is_scrolling() {
-            return;
-        }
-        if self.gpu_backlog.load(Ordering::Relaxed) >= MAX_GPU_BACKLOG_FOR_SPAWN {
+        if !self.can_prefetch() {
             return;
         }
         let mut net_budget = MAX_CONCURRENT_FETCHES
@@ -543,14 +595,22 @@ enum WarmOutcome {
     Backoff(Duration),
 }
 
+/// Writes aside, then swaps in: a reader (or a second writer of the same art) must never see a
+/// half-written file, which fails to decode, gets deleted, and is downloaded again.
 fn write_cache_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    if std::fs::write(path, bytes).is_ok() {
-        return Ok(());
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let tmp = path.with_extension(format!("tmp{}", SEQ.fetch_add(1, Ordering::Relaxed)));
+    if std::fs::write(&tmp, bytes).is_err() {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        std::fs::write(&tmp, bytes)?;
     }
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    std::fs::write(path, bytes)
+    // ux0 won't rename over an existing file
+    let _ = std::fs::remove_file(path);
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 async fn warm_disk_cache(url: &str, cache: &IconCache) -> WarmOutcome {
@@ -565,7 +625,7 @@ async fn warm_disk_cache(url: &str, cache: &IconCache) -> WarmOutcome {
             cache.back_off(after);
             return WarmOutcome::Backoff(after.min(MAX_BACKOFF));
         }
-        FetchOutcome::Failed => return WarmOutcome::Continue,
+        FetchOutcome::Failed { .. } => return WarmOutcome::Continue,
     };
     let cache = cache.clone();
     let _ = tokio::task::spawn_blocking(move || {
@@ -680,6 +740,54 @@ fn cache_digest(url: &str) -> Option<String> {
     }
     Some(format!("{:x}", md5::Md5::digest(clean_url.as_bytes())))
 }
+/// Disk key for `url` already decoded and shrunk to `max_side`.
+fn scaled_digest(url: &str, max_side: u32) -> Option<String> {
+    use md5::Digest;
+    let digest = md5::Md5::digest(format!("{}@{max_side}", cache_digest(url)?).as_bytes());
+    Some(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+const SCALED_MAGIC: &[u8; 4] = b"VFR1";
+/// `VFR1` + width + height (u32 LE) + premultiplied RGBA.
+fn encode_scaled(image: &egui::ColorImage) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12 + image.pixels.len() * 4);
+    out.extend_from_slice(SCALED_MAGIC);
+    out.extend_from_slice(&(image.size[0] as u32).to_le_bytes());
+    out.extend_from_slice(&(image.size[1] as u32).to_le_bytes());
+    for px in &image.pixels {
+        out.extend_from_slice(&px.to_array());
+    }
+    out
+}
+fn decode_scaled(bytes: &[u8]) -> Option<egui::ColorImage> {
+    if bytes.get(..4)? != SCALED_MAGIC {
+        return None;
+    }
+    let w = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?) as usize;
+    let h = u32::from_le_bytes(bytes.get(8..12)?.try_into().ok()?) as usize;
+    let body = &bytes[12..];
+    if w == 0 || h == 0 || body.len() != w * h * 4 {
+        return None;
+    }
+    let pixels = body.chunks_exact(4).map(|c| egui::Color32::from_rgba_premultiplied(c[0], c[1], c[2], c[3])).collect();
+    Some(egui::ColorImage { size: [w, h], pixels })
+}
+/// Keeps the shrunk copy only when reading it moves fewer bytes than the original
+/// (big PNG covers); small JPEGs stay on the faster hardware decoder.
+fn remember_scaled(cache: &IconCache, url: &str, max_side: u32, original_len: usize, image: &egui::ColorImage) {
+    if image.pixels.len() * 4 + 12 >= original_len {
+        return;
+    }
+    let Some(digest) = scaled_digest(url, max_side) else { return };
+    let Some(path) = cache_path_for_digest(&digest) else { return };
+    let bytes = encode_scaled(image);
+    if write_cache_file(&path, &bytes).is_ok() {
+        cache.disk_remember(digest, bytes.len() as u64);
+    }
+}
+/// The art for `url` if it is already in the disk cache (blocking read).
+pub fn cached_bytes(url: &str) -> Option<Vec<u8>> {
+    std::fs::read(cache_path_for_digest(&cache_digest(url)?)?).ok().filter(|b| !b.is_empty())
+}
 fn cache_path_for_digest(digest: &str) -> Option<PathBuf> {
     disk_lru::file_path(std::path::Path::new(CACHE_DIR), digest)
 }
@@ -687,7 +795,7 @@ enum LoadOutcome {
     Ready(egui::ColorImage),
     RateLimited { after: Duration },
     Deferred { retry_in: Duration },
-    Failed,
+    Failed { gone: bool },
 }
 async fn load_icon(url: &str, max_side: u32, cache: &IconCache, skip_disk: bool) -> LoadOutcome {
     let digest = cache_digest(url);
@@ -696,6 +804,27 @@ async fn load_icon(url: &str, max_side: u32, cache: &IconCache, skip_disk: bool)
         && digest
             .as_ref()
             .is_some_and(|d| cache.disk_has(d));
+    if !skip_disk {
+        if let Some(scaled) = scaled_digest(url, max_side).filter(|d| cache.disk_has(d)) {
+            let reader = cache.clone();
+            let hit = tokio::task::spawn_blocking(move || {
+                let path = cache_path_for_digest(&scaled)?;
+                let image = std::fs::read(&path).ok().as_deref().and_then(decode_scaled);
+                if image.is_some() {
+                    let pending = lock(&reader.disk_index).touch(&scaled);
+                    pending.run();
+                } else {
+                    let _ = std::fs::remove_file(&path);
+                    lock(&reader.disk_index).remove(&scaled);
+                }
+                image
+            })
+            .await;
+            if let Ok(Some(image)) = hit {
+                return LoadOutcome::Ready(image);
+            }
+        }
+    }
     if try_disk {
         if let Some(path) = path.clone() {
             let Ok(_decode_permit) = cache.decode_limit.acquire().await else {
@@ -703,6 +832,7 @@ async fn load_icon(url: &str, max_side: u32, cache: &IconCache, skip_disk: bool)
             };
             let reader = cache.clone();
             let read_digest = digest.clone().unwrap_or_default();
+            let scaled_url = url.to_owned();
             let cached = tokio::task::spawn_blocking(move || {
                 let bytes = std::fs::read(&path).ok()?;
                 if bytes.is_empty() {
@@ -716,6 +846,9 @@ async fn load_icon(url: &str, max_side: u32, cache: &IconCache, skip_disk: bool)
                 } else {
                     let pending = lock(&reader.disk_index).touch(&read_digest);
                     pending.run();
+                    if let Some(image) = decoded.as_ref() {
+                        remember_scaled(&reader, &scaled_url, max_side, bytes.len(), image);
+                    }
                 }
                 decoded
             })
@@ -750,7 +883,7 @@ async fn load_icon(url: &str, max_side: u32, cache: &IconCache, skip_disk: bool)
             cache.back_off(after);
             return LoadOutcome::RateLimited { after };
         }
-        FetchOutcome::Failed if url.contains("drdecki.github.io/VitaDBtoo-db/") => {
+        FetchOutcome::Failed { .. } if url.contains("drdecki.github.io/VitaDBtoo-db/") => {
             let fallback = url.replace(
                 "drdecki.github.io/VitaDBtoo-db/",
                 "raw.githubusercontent.com/DrDecki/VitaDBtoo-db/main/",
@@ -761,10 +894,10 @@ async fn load_icon(url: &str, max_side: u32, cache: &IconCache, skip_disk: bool)
                     cache.back_off(after);
                     return LoadOutcome::RateLimited { after };
                 }
-                FetchOutcome::Failed => return LoadOutcome::Failed,
+                FetchOutcome::Failed { gone } => return LoadOutcome::Failed { gone },
             }
         }
-        FetchOutcome::Failed => {
+        FetchOutcome::Failed { gone } => {
             if let Some(fallback) = hexflow_cover_fallback(url) {
                 match fetch_bytes(&fallback).await {
                     FetchOutcome::Ok(bytes) => bytes,
@@ -772,15 +905,16 @@ async fn load_icon(url: &str, max_side: u32, cache: &IconCache, skip_disk: bool)
                         cache.back_off(after);
                         return LoadOutcome::RateLimited { after };
                     }
-                    FetchOutcome::Failed => return LoadOutcome::Failed,
+                    FetchOutcome::Failed { gone } => return LoadOutcome::Failed { gone },
                 }
             } else {
-                return LoadOutcome::Failed;
+                return LoadOutcome::Failed { gone };
             }
         }
     };
     let digest_for_write = digest.clone();
     let writer = cache.clone();
+    let scaled_url = url.to_owned();
     let Ok(_decode_permit) = cache.decode_limit.acquire().await else {
         return LoadOutcome::Deferred { retry_in: RETRY_DEFERRED };
     };
@@ -796,15 +930,16 @@ async fn load_icon(url: &str, max_side: u32, cache: &IconCache, skip_disk: bool)
                 writer.disk_remember(d, bytes.len() as u64);
             }
         }
+        remember_scaled(&writer, &scaled_url, max_side, bytes.len(), &decoded);
         Some(decoded)
     })
     .await;
     match decoded {
         Ok(Some(image)) => LoadOutcome::Ready(image),
-        Ok(None) => LoadOutcome::Failed,
+        Ok(None) => LoadOutcome::Failed { gone: false },
         Err(err) => {
             eprintln!("image decode worker crashed for {url}: {err}");
-            LoadOutcome::Failed
+            LoadOutcome::Failed { gone: false }
         }
     }
 }
@@ -831,7 +966,23 @@ fn hexflow_cover_fallback(url: &str) -> Option<String> {
 enum FetchOutcome {
     Ok(bytes::Bytes),
     RateLimited { after: Duration },
-    Failed,
+    /// `gone`: 404/410, the art doesn't exist; retrying every 5 minutes only wastes requests.
+    Failed { gone: bool },
+}
+/// Largest image body accepted; a store icon or screenshot is far below this.
+const MAX_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
+/// Marks a URL as permanently missing for this session (see `FetchOutcome::Failed::gone`).
+const GONE: u32 = u32::MAX;
+const SUSPEND_GAP: Duration = Duration::from_secs(3);
+
+/// Drops failed/throttled icons (not 404s) so the next frame that shows them asks again.
+fn forgive(entries: &mut HashMap<u32, Bucket>) {
+    for bucket in entries.values_mut() {
+        bucket.retain(|_, st| {
+            !matches!(st, IconState::Throttled { .. })
+                && !matches!(st, IconState::Failed { attempts, .. } if *attempts != GONE)
+        });
+    }
 }
 fn throttle_delay(headers: &reqwest::header::HeaderMap) -> Duration {
     headers
@@ -852,7 +1003,7 @@ async fn fetch_bytes(url: &str) -> FetchOutcome {
         Ok(res) => res,
         Err(err) => {
             eprintln!("couldn't fetch {url}: {err}");
-            return FetchOutcome::Failed;
+            return FetchOutcome::Failed { gone: false };
         }
     };
     if res.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
@@ -860,13 +1011,18 @@ async fn fetch_bytes(url: &str) -> FetchOutcome {
     }
     if !res.status().is_success() {
         eprintln!("fetching {url} returned {}", res.status());
-        return FetchOutcome::Failed;
+        let gone = matches!(res.status(), reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE);
+        return FetchOutcome::Failed { gone };
+    }
+    if res.content_length().is_some_and(|n| n > MAX_IMAGE_BYTES) {
+        eprintln!("{url} is too large for an image ({:?} bytes)", res.content_length());
+        return FetchOutcome::Failed { gone: true };
     }
     match res.bytes().await {
         Ok(bytes) => FetchOutcome::Ok(bytes),
         Err(err) => {
             eprintln!("the body of {url} never arrived: {err}");
-            FetchOutcome::Failed
+            FetchOutcome::Failed { gone: false }
         }
     }
 }
@@ -1020,6 +1176,30 @@ fn decode_image(bytes: &[u8], max_side: u32) -> Option<egui::ColorImage> {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scaled_copy_round_trips() {
+        use super::*;
+        let image = egui::ColorImage::new([3, 2], egui::Color32::from_rgba_premultiplied(10, 20, 30, 40));
+        let back = decode_scaled(&encode_scaled(&image)).unwrap();
+        assert_eq!((back.size, back.pixels), (image.size, image.pixels));
+        assert!(decode_scaled(b"VFR1\x03\0\0\0\x02\0\0\0short").is_none());
+        assert_ne!(scaled_digest("http://a/b.png", 256), scaled_digest("http://a/b.png", 480));
+    }
+    #[test]
+    fn forgive_keeps_404s_and_ready_but_retries_failures() {
+        use super::*;
+        let mut entries: HashMap<u32, Bucket> = HashMap::new();
+        let b = entries.entry(1).or_default();
+        b.insert("fail".into(), IconState::Failed { at: Instant::now(), attempts: MAX_ATTEMPTS });
+        b.insert("gone".into(), IconState::Failed { at: Instant::now(), attempts: GONE });
+        b.insert("slow".into(), IconState::Throttled { until: Instant::now(), attempts: 1 });
+        b.insert("load".into(), IconState::Loading);
+        forgive(&mut entries);
+        let mut left: Vec<_> = entries[&1].keys().cloned().collect();
+        left.sort();
+        assert_eq!(left, ["gone", "load"]);
+    }
+
     use super::*;
     use reqwest::header::{HeaderMap, HeaderValue};
     #[test]
@@ -1235,4 +1415,12 @@ mod tests {
         let scaled = color_image_from_rgba_slice(&large, 256, 128, 128).unwrap();
         assert_eq!(scaled.size, [128, 64]);
     }
+}
+
+/// VRAM a texture really takes: the GL painter pools icons in 256x256 and heroes in 320x320
+/// slots, so a 24px frost or 3px glow still costs a full 256 KB slot.
+fn gpu_slot_bytes(w: usize, h: usize) -> usize {
+    let (icon, hero) = (MAX_ICON_SIDE as usize, HERO_SIDE as usize);
+    let side = if w <= icon && h <= icon { icon } else if w <= hero && h <= hero { hero } else { return w * h * 4 };
+    side * side * 4
 }

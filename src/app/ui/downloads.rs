@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 pub struct QueueSummary {
     pub active: usize,
     pub failed: usize,
+    /// Jobs seen finished so far (only ever grows); App rescans installed apps when it does.
+    pub finished: usize,
     pub progress: Option<f32>,
 }
 
@@ -38,9 +40,9 @@ impl QueueSummary {
 
 /// Cached background queue summary for the Home tile (refreshed at most every 2s).
 pub fn cached_summary() -> QueueSummary {
-    static CACHE: OnceLock<Mutex<(Instant, QueueSummary)>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<(Instant, QueueSummary, std::collections::HashSet<String>)>> = OnceLock::new();
     let lock = CACHE.get_or_init(|| {
-        Mutex::new((Instant::now() - Duration::from_secs(10), QueueSummary::default()))
+        Mutex::new((Instant::now() - Duration::from_secs(10), QueueSummary::default(), Default::default()))
     });
     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     if guard.0.elapsed() < Duration::from_secs(2) {
@@ -49,6 +51,7 @@ pub fn cached_summary() -> QueueSummary {
     let rows = grouped(); // same corrections as the modal (a retrying download is not "failed")
     let mut active = 0usize;
     let mut failed = 0usize;
+    let mut finished = guard.1.finished;
     let mut sum = 0.0_f32;
     let mut count = 0usize;
     for r in &rows {
@@ -60,11 +63,15 @@ pub fn cached_summary() -> QueueSummary {
             }
         } else if r.tone == Tone::Bad {
             failed += 1;
+        } else if r.tone == Tone::Good && guard.2.insert(r.key.clone()) {
+            // counted once per job: a row flickering in and out of "finished" must not rescan again
+            finished += 1;
         }
     }
     let progress = (count > 0).then(|| (sum / count as f32).clamp(0.0, 1.0));
-    let summary = QueueSummary { active, failed, progress };
-    *guard = (Instant::now(), summary.clone());
+    let summary = QueueSummary { active, failed, finished, progress };
+    guard.0 = Instant::now();
+    guard.1 = summary.clone();
     summary
 }
 
@@ -169,7 +176,10 @@ pub fn snapshot() -> Vec<BgDownloadRow> {
         if let Some(idx) = matched_idx {
             used_native[idx] = true;
             let n = &native[idx];
-            if matches!(status, Status::Downloading | Status::Queued) {
+            // A progress-only card (1 MB stand-in) says nothing about the real job: the plugin
+            // downloads it either way, so neither its bytes nor its failure apply.
+            let mirror = n.total == bg_jobs::MIRROR_SIZE;
+            if !mirror && matches!(status, Status::Downloading | Status::Queued) {
                 (done_bytes, total_bytes) = (n.downloaded, n.total);
                 section = Section::Active;
                 if n.status_code & 0x8000_0000 != 0 {
@@ -204,11 +214,13 @@ pub fn snapshot() -> Vec<BgDownloadRow> {
         .then(|| tid.to_owned());
         rows.push(BgDownloadRow {
             key: id.clone(),
-            ready_vpk: (status == Status::Completed && job.kind == Kind::VpkOnly).then(|| job.dest.clone()),
+            // PSP/PS1 PKGs (and ROMs) are kept files too, but VitaForge installs those itself
+            ready_vpk: (status == Status::Completed && job.kind == Kind::VpkOnly && job.dest.to_ascii_lowercase().ends_with(".vpk"))
+                .then(|| job.dest.clone()),
             launch,
             folder,
             id: Some(id),
-            title: if job.name.is_empty() { "Background job".into() } else { job.name },
+            title: if job.name.is_empty() { "…".into() } else { job.name },
             phase,
             fraction,
             done_bytes,
@@ -261,6 +273,10 @@ pub fn snapshot() -> Vec<BgDownloadRow> {
 
 struct Cache {
     at: Option<Instant>,
+    /// A disk read is running on its own thread.
+    busy: bool,
+    /// refresh() came while a read was running: that read may predate the action.
+    dirty: bool,
     rows: Vec<BgDownloadRow>,
     /// key -> (when, bytes, smoothed speed, last time the bytes grew)
     seen: HashMap<String, (Instant, u64, f64, Option<Instant>)>,
@@ -268,25 +284,69 @@ struct Cache {
 
 fn cache() -> &'static Mutex<Cache> {
     static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(Cache { at: None, rows: Vec::new(), seen: HashMap::new() }))
+    CACHE.get_or_init(|| Mutex::new(Cache { at: None, busy: false, dirty: false, rows: Vec::new(), seen: HashMap::new() }))
 }
 
 /// Rows in display order (active, queued, recent). Cached 1s so the modal doesn't hit the
 /// disk every frame; `refresh` forces a re-read. Speeds come from the byte delta between reads.
+/// The running or queued background download of title `name`, if any (detail button, duplicate guard).
+/// Called every frame on the detail page: finds the row under the lock instead of cloning them all.
+pub fn in_flight(name: &str) -> Option<BgDownloadRow> {
+    rows_locked().rows.iter().find(|r| {
+        r.title == name && matches!(r.section, Section::Active | Section::Queued) && matches!(r.tone, Tone::Busy | Tone::Paused)
+    }).cloned()
+}
+
 pub fn grouped() -> Vec<BgDownloadRow> {
+    rows_locked().rows.clone()
+}
+
+/// The cache, with a background re-read started when it is due.
+fn rows_locked() -> std::sync::MutexGuard<'static, Cache> {
     let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
-    if c.at.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+    // snapshot() lists the queue and every LiveArea card on the card: a stall of several
+    // frames that made Home flicker under the open modal (2026-12-05). Read it off the UI thread.
+    // Nothing moving: the queue only changes through our own actions (which call refresh())
+    // or the plugin finishing, so re-read every 10 s instead of every second.
+    let idle = !c.rows.iter().any(|r| matches!(r.section, Section::Active | Section::Queued));
+    let every = Duration::from_secs(if idle { 10 } else { 1 });
+    if !c.busy && c.at.is_none_or(|t| t.elapsed() >= every) {
+        c.busy = true;
+        // 256 KiB like the tokio workers: std's default reserved 2 MiB for every re-read
+        let spawned = std::thread::Builder::new().name("dl-rows".into()).stack_size(256 * 1024).spawn(|| {
+            let rows = snapshot();
+            let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
+            apply(&mut c, rows);
+            c.busy = false;
+            if std::mem::take(&mut c.dirty) {
+                c.at = None;
+            }
+        });
+        if spawned.is_err() {
+            c.busy = false;
+        }
+    }
+    c
+}
+
+fn apply(c: &mut Cache, mut rows: Vec<BgDownloadRow>) {
+    {
         let now = Instant::now();
-        let mut rows = snapshot();
         let mut seen = HashMap::new();
         for row in &mut rows {
             let mut speed = 0.0;
             let mut grew_at = None;
+            let mut anchor = (now, row.done_bytes);
             if let Some(&(at, bytes, old, grew)) = c.seen.get(&row.key) {
-                let dt = now.duration_since(at).as_secs_f64();
-                let inst = if dt > 0.2 { row.done_bytes.saturating_sub(bytes) as f64 / dt } else { old };
-                speed = if old > 0.0 { old * 0.6 + inst * 0.4 } else { inst };
-                grew_at = if row.done_bytes > bytes { Some(now) } else { grew };
+                if row.done_bytes > bytes {
+                    let inst = (row.done_bytes - bytes) as f64 / now.duration_since(at).as_secs_f64().max(0.2);
+                    speed = if old > 0.0 { old * 0.6 + inst * 0.4 } else { inst };
+                    grew_at = Some(now);
+                } else if row.done_bytes == bytes {
+                    // the plugin saves .state every 2 s and this reads every 1 s: an unchanged read is
+                    // no sample, so keep the speed and measure the next growth from the last one
+                    (speed, grew_at, anchor) = (old, grew, (at, bytes));
+                }
             }
             // SceDownload leaves an error code in d0.pdb while it retries a slow link; bytes still
             // arriving in the last 30 s mean it is downloading, whatever that code says
@@ -297,20 +357,23 @@ pub fn grouped() -> Vec<BgDownloadRow> {
                 row.active = row.id.is_some();
             }
             let moving = row.tone == Tone::Busy && row.section == Section::Active;
-            row.speed = (moving && speed >= 1.0).then_some(speed as u64);
-            seen.insert(row.key.clone(), (now, row.done_bytes, if moving { speed } else { 0.0 }, grew_at));
+            // nothing for 6 s (three missed saves): a stale speed would promise a wrong ETA
+            let fresh = grew_at.is_some_and(|t| now.duration_since(t) < Duration::from_secs(6));
+            row.speed = (moving && fresh && speed >= 1.0).then_some(speed as u64);
+            seen.insert(row.key.clone(), (anchor.0, anchor.1, if moving { speed } else { 0.0 }, grew_at));
         }
         rows.sort_by_key(|r| r.section as u8);
         c.seen = seen;
         c.rows = rows;
         c.at = Some(now);
     }
-    c.rows.clone()
 }
 
 /// Drops the cached rows so the next frame reads fresh state (on open and after an action).
 pub fn refresh() {
-    cache().lock().unwrap_or_else(|e| e.into_inner()).at = None;
+    let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
+    c.at = None;
+    c.dirty = c.busy;
 }
 
 /// What ✕ does on a row.
@@ -615,6 +678,10 @@ pub fn modal(ctx: &egui::Context, lang: Language, cursor: usize, commands: &mut 
                             if speed > 0 {
                                 sub += &format!(" · {}/s", format_bytes(speed));
                             }
+                            if let Some((used, total)) = crate::app::sysinfo::storage("ux0:") {
+                                sub += " · ";
+                                sub += &lang.tr_args("dl-free", &[("size", &format_bytes(total.saturating_sub(used)))]);
+                            }
                             ui.label(egui::RichText::new(sub).size(FONT_SMALL).color(pal().text_dim));
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| plugin_badge(ui, lang));
@@ -648,7 +715,9 @@ pub fn modal(ctx: &egui::Context, lang: Language, cursor: usize, commands: &mut 
                                 commands.push(AppCommand::DownloadsAct(false));
                             }
                             let square = if row.active { "dl-cancel" } else { "dl-remove" };
-                            if prompt_chip(ui, Glyph::Square, &lang.tr(square), false) {
+                            // another app's LiveArea card: nothing of ours to remove unless it failed
+                            let foreign = row.id.is_none() && row.tone != Tone::Bad;
+                            if !foreign && prompt_chip(ui, Glyph::Square, &lang.tr(square), false) {
                                 commands.push(AppCommand::DownloadsAct(true));
                             }
                         }
@@ -705,8 +774,45 @@ mod tests {
 
     #[test]
     fn tile_label_mixes_active_and_failed() {
-        let s = QueueSummary { active: 2, failed: 1, progress: Some(0.4) };
+        let s = QueueSummary { active: 2, failed: 1, finished: 0, progress: Some(0.4) };
         assert_eq!(s.label(Language::English), "2 active · 40% · 1 failed");
         assert_eq!(QueueSummary::default().label(Language::Spanish), "Descargas");
+    }
+
+
+    fn moving_row(done: u64) -> BgDownloadRow {
+        BgDownloadRow {
+            key: "k".into(),
+            id: Some("k".into()),
+            title: "t".into(),
+            phase: "dl-phase-downloading",
+            fraction: None,
+            done_bytes: done,
+            total_bytes: 100 << 20,
+            detail: String::new(),
+            active: true,
+            paused: false,
+            ready_vpk: None,
+            launch: None,
+            folder: None,
+            section: Section::Active,
+            tone: Tone::Busy,
+            speed: None,
+        }
+    }
+
+    #[test]
+    fn speed_survives_unchanged_reads_and_hides_when_stalled() {
+        let mut c = Cache { at: None, busy: false, dirty: false, rows: Vec::new(), seen: HashMap::new() };
+        c.seen.insert("k".into(), (Instant::now() - Duration::from_secs(2), 0, 0.0, None));
+        apply(&mut c, vec![moving_row(2 << 20)]); // 2 MiB in 2 s
+        let first = c.rows[0].speed.expect("speed after growth");
+        assert!((900_000..1_200_000).contains(&first), "{first}");
+        apply(&mut c, vec![moving_row(2 << 20)]); // read between two plugin saves
+        assert_eq!(c.rows[0].speed, Some(first));
+        let (at, bytes, speed, _) = c.seen["k"];
+        c.seen.insert("k".into(), (at, bytes, speed, Some(Instant::now() - Duration::from_secs(7))));
+        apply(&mut c, vec![moving_row(2 << 20)]);
+        assert_eq!(c.rows[0].speed, None);
     }
 }

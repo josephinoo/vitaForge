@@ -253,6 +253,7 @@ pub(crate) struct PluginsView<'a> {
     /// △ in the plugin list or ✕ in the backups waits for a second press.
     pub armed: bool,
     pub notice: Option<&'a str>,
+    pub notice_error: bool,
 }
 
 const RAIL_WIDTH: f32 = 196.0;
@@ -632,7 +633,7 @@ fn content(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCommand
                     if plugins.reboot_armed {
                         pill(ui, &lang.tr("settings-reboot-confirm"), pal().danger, None);
                     } else if let Some(notice) = plugins.notice.filter(|_| focused) {
-                        pill(ui, notice, pal().success, Some(ChromeIcon::Check));
+                        notice_pill(ui, notice, plugins.notice_error);
                     } else if plugins.pending_reboot {
                         pill(ui, &lang.tr("tai-pending-reboot-short"), pal().warning, None);
                     }
@@ -1407,7 +1408,7 @@ fn backup_list(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCom
             if focused && plugins.armed {
                 pill(ui, &lang.tr("tai-restore-confirm"), pal().danger, None);
             } else if let Some(notice) = plugins.notice.filter(|_| focused) {
-                pill(ui, notice, pal().success, Some(ChromeIcon::Check));
+                notice_pill(ui, notice, plugins.notice_error);
             }
         });
         if clicked {
@@ -1426,7 +1427,7 @@ fn profile_list(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCo
     let focused = view.nav.sub_index == 0;
     let clicked = setting_row(ui, ChromeIcon::Check, &lang.tr("tai-profile-save"), &lang.tr("tai-profile-save-hint"), focused, false, |ui| {
         if let Some(notice) = plugins.notice.filter(|_| focused) {
-            pill(ui, notice, pal().success, Some(ChromeIcon::Check));
+            notice_pill(ui, notice, plugins.notice_error);
         }
     });
     if clicked {
@@ -1443,7 +1444,7 @@ fn profile_list(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCo
             if focused && plugins.armed {
                 pill(ui, &lang.tr("tai-profile-confirm"), pal().danger, None);
             } else if let Some(notice) = plugins.notice.filter(|_| focused) {
-                pill(ui, notice, pal().success, Some(ChromeIcon::Check));
+                notice_pill(ui, notice, plugins.notice_error);
             }
         });
         if clicked {
@@ -1455,7 +1456,7 @@ fn profile_list(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCo
         let focused = index == view.nav.sub_index;
         let clicked = setting_row(ui, ChromeIcon::Storage, &profile.name, &lang.tr("tai-profile-import-hint"), focused, false, |ui| {
             if let Some(notice) = plugins.notice.filter(|_| focused) {
-                pill(ui, notice, pal().success, Some(ChromeIcon::Check));
+                notice_pill(ui, notice, plugins.notice_error);
             }
         });
         if clicked {
@@ -1495,6 +1496,14 @@ fn about_card(ui: &mut egui::Ui, lang: Language, catalog_count: usize) {
     ui.add_space(4.0);
     ui.label(egui::RichText::new(lang.settings_credits()).size(FONT_SMALL).strong().color(pal().text_dim));
     ui.label(egui::RichText::new(lang.credits_body()).size(FONT_SMALL).color(pal().text_faint));
+}
+
+fn notice_pill(ui: &mut egui::Ui, notice: &str, error: bool) {
+    if error {
+        pill(ui, notice, pal().danger, None);
+    } else {
+        pill(ui, notice, pal().success, Some(ChromeIcon::Check));
+    }
 }
 
 #[cfg(test)]
@@ -1539,6 +1548,7 @@ mod tests {
                                 reboot_armed: armed,
                                 armed,
                                 notice: Some("ok"),
+                            notice_error: false,
                             },
                             appear: 1.0,
                             auth_form: &crate::app::AuthForm::default(),
@@ -1589,7 +1599,7 @@ mod tests {
                         psp_install_target: crate::data::settings::PspInstallTarget::Adrenaline,
                         psp_storage: crate::data::settings::PspStorage::Ux0, roms_dirs: &[], purge_armed: false,
                         plugins: PluginsView { tai: Some(&snapshot), outdated: &[], pending_reboot: false,
-                            reboot_armed: false, armed: false, notice: None },
+                            reboot_armed: false, armed: false, notice: None, notice_error: false },
                         appear: 1.0,
                         auth_form: &crate::app::AuthForm::default(),
                         auth_busy: false,

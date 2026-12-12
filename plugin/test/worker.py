@@ -42,6 +42,15 @@ good = zipfile_at(os.path.join(root, "good.zip"), [("a.txt", b"hi"), ("d/b.bin",
 good_md5 = hashlib.md5(open(good, "rb").read()).hexdigest()
 good_size = os.path.getsize(good)
 
+# 0. order: the oldest id runs first ("ff" before "100": shorter is older), whatever the listing
+q, w = new_case()
+for jid in ["100", "ff", "1a", "fe"]: job(q, w + jid, jid, "file://" + good, size=good_size)
+run(q, ticks=1)
+done = lambda jid: os.path.exists(f"{q}{jid}.state") and state(q, jid)["status"] == "completed"
+check("order: oldest job runs first", done("1a") and not done("fe") and not done("ff") and not done("100"))
+run(q, ticks=1); check("order: then the next oldest", done("fe") and not done("ff"))
+run(q, ticks=1); run(q, ticks=1); check("order: shorter id before longer", done("ff") and done("100"))
+
 # 1. happy path: download + md5 + extract, zip cleaned up, one tick does it all
 q, w = new_case(); job(q, w, "j1", "file://" + good, md5=good_md5.upper(), size=good_size)
 run(q)
@@ -110,18 +119,47 @@ r = run(q); check("native: waits for the shell", r == (0, 0) and state(q, "j12")
 shutil.copy(good, w + "/j12.zip")
 r = run(q); check("native: extracts the delivered file", state(q, "j12")["status"] == "completed" and r[1] == 0 and os.path.exists(w + "/out/a.txt"))
 
-# 13. game data waits for its app's VPK and is dropped if that VPK failed
-def vpk_job(q, work, jid, status, bgdl):
-    open(f"{q}{jid}.job", "w").write(
-        f"url=file://{good}\ndest={work}/{jid}.vpk\nname=T\nkind=vpk\nsize={good_size}\noverwrite=1\ncreated=1\n" + ("bgdl=1\n" if bgdl else ""))
-    if status:
-        open(f"{q}{jid}.state", "w").write(f"status={status}\ndownloaded=0\ntotal=1\nextract_done=0\nextract_total=0\nupdated=1\nerror=\n")
-q, w = new_case(); job(q, w, "k_data", "file://" + good); vpk_job(q, w, "k", "failed", False)
-run(q); check("data: dropped when its VPK failed", state(q, "k_data")["status"] == "failed" and not os.path.exists(w + "/out"))
-q, w = new_case(); job(q, w, "m_data", "file://" + good, size=good_size); vpk_job(q, w, "m", None, True)
-run(q); check("data: waits while its VPK is pending", state(q, "m_data")["status"] == "queued" and not os.path.exists(w + "/out"))
-shutil.copy(good, w + "/m.vpk")
-run(q); check("data: extracted once its VPK installed", state(q, "m")["status"] == "completed" and state(q, "m_data")["status"] == "completed" and os.path.exists(w + "/out/a.txt"))
+# 13. extraction priority: dropped while extracting, restored on every way out
+def run_full(q):
+    out = subprocess.run([CLI, q, "10", "0"], capture_output=True, text=True, env={**os.environ, "PLAT_FAST": "1"}).stdout.split()
+    return [int(x) for x in out]
+
+q, w = new_case(); job(q, w, "j13", "file://" + good, size=good_size)
+r = run_full(q)
+check("priority: dropped for extraction, restored after success", state(q, "j13")["status"] == "completed" and r[3] >= 1 and r[2] == 0)
+
+bad_crc = os.path.join(root, "crc.zip")
+with zipfile.ZipFile(bad_crc, "w", zipfile.ZIP_STORED) as z: z.writestr("c.bin", big)
+raw = bytearray(open(bad_crc, "rb").read()); raw[100] ^= 0xFF; open(bad_crc, "wb").write(raw)
+q, w = new_case(); job(q, w, "j14", "file://" + bad_crc, size=os.path.getsize(bad_crc))
+r = run_full(q)
+check("priority: restored after a CRC failure", state(q, "j14")["status"] == "failed" and r[3] >= 1 and r[2] == 0)
+
+q, w = new_case(); job(q, w, "j15", "file://" + evil)
+r = run_full(q)
+check("priority: restored after an unsafe zip", state(q, "j15")["status"] == "failed" and r[2] == 0)
+
+# cancel arrives while extracting (zip already on disk, so the first cancel check is in extraction)
+q, w = new_case(); job(q, w, "j16", "file://" + good, size=good_size); os.makedirs(w, exist_ok=True)
+shutil.copy(good, w + "/j16.zip")
+open(q + "j16.ctl", "w").write("cancel")
+r = run_full(q)
+check("priority: restored after a cancel during extraction", state(q, "j16")["status"] == "cancelled" and r[2] == 0)
+
+q, w = new_case(); job(q, w, "j17", "file://" + good, size=good_size); os.makedirs(w, exist_ok=True)
+shutil.copy(good, w + "/j17.zip")
+open(q + "j17.ctl", "w").write("pause")
+r = run_full(q)
+check("priority: restored after a pause during extraction", state(q, "j17")["status"] == "paused" and r[2] == 0)
+
+# 18. the notification's cancel button: the worker pauses (reversible) instead of running on
+q, w = new_case(); job(q, w, "j18", "file://" + good, size=good_size); os.makedirs(w, exist_ok=True)
+shutil.copy(good, w + "/j18.zip")
+out = subprocess.run([CLI, q, "10", "0"], capture_output=True, text=True,
+                     env={**os.environ, "PLAT_FAST": "1", "PLAT_NOTIFY_CANCEL": "1"}).stdout.split()
+s18 = state(q, "j18")
+check("notification cancel: job paused, priority restored", s18["status"] == "paused" and int(out[2]) == 0)
+check("notification cancel: stays paused (ctl written)", open(q + "j18.ctl").read().startswith("pause"))
 
 shutil.rmtree(root)
 print("worker: all passed" if not fails else f"worker: {fails} FAILED")

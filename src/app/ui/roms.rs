@@ -15,6 +15,7 @@ pub struct RomsView<'a> {
     pub loading: bool,
     pub failed: bool,
     pub entries: &'a [RomEntry],
+    pub entries_gen: u64,
     pub tiles: &'a [crate::data::AppEntry],
     pub genre_counts: &'a [(String, usize)],
     pub region_counts: &'a [(String, usize)],
@@ -26,14 +27,36 @@ pub struct RomsView<'a> {
 }
 
 /// Positions of the entries that pass the search and both filters.
+/// Called twice per frame over lists of thousands (lowercasing every title while searching):
+/// memoized until the list, the search or a filter changes.
 fn visible(view: &RomsView<'_>, search_query: &str) -> Vec<usize> {
-    let needle = search_query.trim().to_lowercase();
-    view.entries
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| e.matches(&needle, view.genre_filter, view.region_filter))
-        .map(|(i, _)| i)
-        .collect()
+    type Key = (u64, String, Option<String>, Option<String>);
+    thread_local! {
+        static MEMO: std::cell::RefCell<Option<(Key, Vec<usize>)>> = const { std::cell::RefCell::new(None) };
+    }
+    let key: Key = (
+        view.entries_gen,
+        search_query.to_owned(),
+        view.genre_filter.map(str::to_owned),
+        view.region_filter.map(str::to_owned),
+    );
+    MEMO.with(|memo| {
+        if let Some((k, hits)) = &*memo.borrow()
+            && *k == key
+        {
+            return hits.clone();
+        }
+        let needle = search_query.trim().to_lowercase();
+        let hits: Vec<usize> = view
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.matches(&needle, view.genre_filter, view.region_filter))
+            .map(|(i, _)| i)
+            .collect();
+        *memo.borrow_mut() = Some((key, hits.clone()));
+        hits
+    })
 }
 
 /// The tile under the cursor, for the page's color wash.
@@ -237,7 +260,7 @@ mod tests {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let view = RomsView {
                         rom_type: "3ds", genre_filter: None, region_filter: None, loading: false, failed: false,
-                        entries: &[], tiles: &[], genre_counts: &[], region_counts: &[], totals: &Default::default(), selected: 0,
+                        entries: &[], entries_gen: 1, tiles: &[], genre_counts: &[], region_counts: &[], totals: &Default::default(), selected: 0,
                         scroll_to_selected: false, sidebar_focus: false, sidebar_cursor: 0,
                     };
                     roms_view(ui, crate::app::i18n::Language::English, &icons, &installed, "", view, &mut Vec::new());
@@ -280,7 +303,7 @@ mod tests {
                     ui.add_space(50.0);
                     let view = RomsView {
                         rom_type: "3ds", genre_filter: None, region_filter: None, loading: false, failed: false,
-                        entries: &entries, tiles: &tiles, genre_counts: &genres, region_counts: &genres, totals: &Default::default(),
+                        entries: &entries, entries_gen: 2, tiles: &tiles, genre_counts: &genres, region_counts: &genres, totals: &Default::default(),
                         selected: 42, scroll_to_selected: matches!(frame, 2 | 4 | 6), sidebar_focus: false, sidebar_cursor: 0,
                     };
                     ui.horizontal_top(|ui| roms_view(ui, Language::English, &icons, &installed, "", view, &mut Vec::new()));

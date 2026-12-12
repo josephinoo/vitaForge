@@ -204,7 +204,7 @@ async fn queue_livearea_install(
 ) -> Result<()> {
     let (done, wait) = oneshot::channel();
     {
-        let mut queue = PENDING_BGDL.lock().unwrap();
+        let mut queue = PENDING_BGDL.lock().unwrap_or_else(|e| e.into_inner());
         queue.push_back(PendingBgdl {
             title: title.to_owned(),
             url: url.to_owned(),
@@ -212,7 +212,7 @@ async fn queue_livearea_install(
             bgdl_type,
             done,
         });
-        let mut delay = PENDING_BGDL_DELAY.lock().unwrap();
+        let mut delay = PENDING_BGDL_DELAY.lock().unwrap_or_else(|e| e.into_inner());
         if *delay < 2 {
             *delay = 2;
         }
@@ -230,14 +230,14 @@ pub fn process_pending_bgdl() {
         });
     }
     {
-        let mut delay = PENDING_BGDL_DELAY.lock().unwrap();
+        let mut delay = PENDING_BGDL_DELAY.lock().unwrap_or_else(|e| e.into_inner());
         if *delay > 0 {
             *delay -= 1;
             return;
         }
     }
     loop {
-        let Some(pending) = PENDING_BGDL.lock().unwrap().pop_front() else {
+        let Some(pending) = PENDING_BGDL.lock().unwrap_or_else(|e| e.into_inner()).pop_front() else {
             return;
         };
         // The waiter was cancelled: don't queue what the user backed out of.
@@ -257,14 +257,24 @@ pub fn process_pending_bgdl() {
     }
 }
 pub fn log_file(msg: &str) {
-    let _ = std::fs::create_dir_all("ux0:data/vitaforge");
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("ux0:data/vitaforge/vitaforge.log")
-    {
+    // One handle for the app's life: it is called from the UI thread, and mkdir+open per line costs ms on ux0.
+    static LOG: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+    let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
+    if log.is_none() {
+        let _ = std::fs::create_dir_all("ux0:data/vitaforge");
+        *log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("ux0:data/vitaforge/vitaforge.log")
+            .ok();
+    }
+    if let Some(f) = log.as_mut() {
         use std::io::Write;
-        let _ = writeln!(f, "{} [LOG] {msg}", crate::app::sysinfo::log_stamp());
+        // one write: writeln! on an unbuffered File is a sceIoWrite per piece (4 per line)
+        let line = format!("{} [LOG] {msg}\n", crate::app::sysinfo::log_stamp());
+        if f.write_all(line.as_bytes()).is_err() {
+            *log = None; // reopen next time (card removed, file deleted over FTP)
+        }
     }
 }
 fn check_cancelled(cancel: &AtomicBool) -> Result<()> {
@@ -292,15 +302,22 @@ fn shortfall(size_bytes: u64, data_size_bytes: u64, storage: Option<(u64, u64)>)
 }
 /// `(needed, available)` when the memory card cannot hold this install, so the
 /// page can say so before the download starts.
+/// Reads the live free space: for the checks right before an install.
 pub fn space_shortfall(entry: &AppEntry) -> Option<(u64, u64)> {
+    space_shortfall_with(entry, crate::app::sysinfo::storage_fresh)
+}
+
+/// Same, from the cached free space: for the UI, which asks every frame. `storage_fresh` there
+/// was an uncached `sceAppMgrGetDevInfo` per frame on the detail page.
+pub fn space_shortfall_cached(entry: &AppEntry) -> Option<(u64, u64)> {
+    space_shortfall_with(entry, crate::app::sysinfo::storage)
+}
+
+fn space_shortfall_with(entry: &AppEntry, storage: fn(&str) -> Option<(u64, u64)>) -> Option<(u64, u64)> {
     if entry.platform != crate::data::Platform::Vita {
         return None;
     }
-    shortfall(
-        entry.size_bytes,
-        entry.data_size_bytes,
-        crate::app::sysinfo::storage("ux0:"),
-    )
+    shortfall(entry.size_bytes, entry.data_size_bytes, storage("ux0:"))
 }
 fn check_free_space(
     size_bytes: u64,
@@ -460,7 +477,7 @@ pub fn write_report(entry: &AppEntry, reason: &str) -> Result<String> {
     let dir = "ux0:data/vitaforge/reports";
     std::fs::create_dir_all(dir).context("couldn't create the reports folder")?;
     let path = format!("{dir}/{label}.txt");
-    let free = crate::app::sysinfo::storage("ux0:")
+    let free = crate::app::sysinfo::storage_fresh("ux0:")
         .map(|(used, total)| crate::data::cache_manager::format_bytes(total.saturating_sub(used)))
         .unwrap_or_else(|| "unknown".to_owned());
     let body = format!(
@@ -487,8 +504,10 @@ pub fn start(entry: AppEntry) -> (watch::Receiver<Progress>, Arc<AtomicBool>) {
     ));
     let (tx, rx) = watch::channel(Progress::Resolving);
     let tx_failure = tx.clone();
+    let tx_spawn = tx.clone();
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_worker = cancel.clone();
+    let dedup_key = format!("install:{}", entry.id);
     // Own thread at default (UI-level) priority like VitaDB-Downloader: on the
     // below-UI tokio workers the TLS decrypt starved behind the 60Hz repaint.
     let install = async move {
@@ -538,25 +557,30 @@ pub fn start(entry: AppEntry) -> (watch::Receiver<Progress>, Arc<AtomicBool>) {
         drop(_awake);
         let _ = tx.send(final_state);
     };
-    std::thread::Builder::new()
-        .name("install".into())
-        .stack_size(1024 * 1024)
-        .spawn(move || {
+    let cancel_token = crate::bg_engine::CancelToken::from_flag(cancel.clone());
+    let submitted = crate::bg_engine::global().submit(
+        crate::bg_engine::JobKind::Install,
+        crate::bg_engine::JobPriority::High,
+        Some(dedup_key),
+        cancel_token,
+        move |rt, _token| {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("failed to build the install runtime")
-                    .block_on(install)
+                rt.block_on(install)
             }));
             if result.is_err() && !tx_failure.borrow().is_finished() {
                 log_file("Install thread panicked; see ux0:data/vitaforge/panic.log");
                 let _ = tx_failure.send(Progress::Failed(
                     "installer stopped unexpectedly; see ux0:data/vitaforge/panic.log".to_owned(),
                 ));
+                return Err("install panicked".to_owned());
             }
-        })
-        .expect("failed to spawn the install thread");
+            Ok(())
+        },
+    );
+    if let Err(err) = submitted {
+        log_file(&format!("install submit failed: {err}"));
+        let _ = tx_spawn.send(Progress::Failed(format!("couldn't start the installer: {err}")));
+    }
     (rx, cancel)
 }
 async fn run(
@@ -572,6 +596,8 @@ async fn run(
         | crate::data::Platform::NpsPsx => run_psp(entry, tx, cancel).await,
         crate::data::Platform::Plugin => run_plugin(entry, tx, cancel).await,
         crate::data::Platform::Theme => theme::run(entry, tx, cancel).await,
+        // SceDownload only takes PSN PKGs: a catalog game shipped as a .vpk goes the VPK way
+        crate::data::Platform::NpsVita if is_vpk_url(&entry.download_url) => run_vita(entry, tx, cancel).await,
         crate::data::Platform::NpsVita => download::or_cancelled(cancel, run_nps_vita(entry, tx)).await,
     }
 }
@@ -686,6 +712,9 @@ async fn run_psp(
         bail!("no download link for this app");
     }
     if entry.platform.is_nps() {
+        // As PSVitaAlive: LiveArea = Sony's BGDL with the fake license (the system applies it);
+        // Adrenaline = always in-app (pkg2zip + license here). Never our plugin: its raw PKG
+        // has no license step, so the game wouldn't boot (user, 2026-12-11).
         let settings = crate::data::settings::load();
         if settings.psp_install_target == crate::data::settings::PspInstallTarget::LiveArea {
             return queue_bgdl_psp(entry, tx).await;
@@ -694,6 +723,12 @@ async fn run_psp(
             && !Path::new("uma0:").is_dir()
         {
             bail!("uma0: is not mounted — mount it or switch PSP/PS1 storage to ux0: in Settings");
+        }
+        // the plugin finished it in the background: convert it now
+        let bg_pkg = bg_pkg_path(entry);
+        if bg_pkg.exists() {
+            log_file(&format!("Installing '{}' from its background download", entry.name));
+            return install_pbp_pkg(entry, tx, cancel, &bg_pkg, settings.psp_storage).await;
         }
         std::fs::create_dir_all(WORK_DIR).context("couldn't create the work folder")?;
         let pkg_path = Path::new(TEMP_PKG);
@@ -724,21 +759,81 @@ async fn run_psp(
     );
     Ok(Progress::Done)
 }
-async fn stage_bgdl_icon(entry: &AppEntry) {
-    let Some(url) = entry.icon_url.as_deref().or(entry.cover_url.as_deref()) else {
-        return;
-    };
-    let request = crate::net::client()
-        .get(url)
-        .timeout(std::time::Duration::from_millis(1500))
-        .header("User-Agent", "VitaForge")
-        .send();
-    let Ok(response) = request.await else { return };
-    let Ok(bytes) = response.bytes().await else {
-        return;
-    };
+/// Where the plugin saves a PSP/PS1 PKG; the plugin renames `.part` to it only once complete.
+fn bg_pkg_path(entry: &AppEntry) -> PathBuf {
+    let key: String = entry.id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+    Path::new(bg_jobs::QUEUE_DIR).join(format!("psp_{key}.pkg"))
+}
+
+
+/// A PSP/PS1 PKG the plugin finished: its entry, handed out once (a failed install keeps the
+/// file, and installing it again from the catalog picks it up).
+pub fn next_bg_pkg_ready() -> Option<AppEntry> {
+    let dir = Path::new(bg_jobs::QUEUE_DIR);
+    // Runs every 3 s on the UI thread: one listing, and only jobs that have a `.entry` (PSP
+    // PKGs). Opening `<id>.entry` for every job in the queue mostly failed, one ux0 call each.
+    let mut ids: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.strip_suffix(".entry").map(str::to_string))
+        .collect();
+    ids.sort_by_key(|id| std::cmp::Reverse((id.len(), id.clone()))); // newest first, as bg_jobs::list
+    for id in ids {
+        let record = dir.join(format!("{id}.entry"));
+        let Ok(text) = std::fs::read_to_string(&record) else { continue };
+        if bg_jobs::read_state(dir, &id).map(|s| s.status) != Some(bg_jobs::Status::Completed) {
+            continue;
+        }
+        let _ = std::fs::remove_file(&record);
+        if let Ok(entry) = serde_json::from_str::<AppEntry>(&text) {
+            return Some(entry);
+        }
+    }
+    None
+}
+
+const BGDL_ICON: &str = "ux0:data/vitaforge/bgdl_icon.png";
+
+/// LiveArea notifications show a 128x128 PNG (like `ux0:bgdl/icon0.png`); a 256px or JPEG
+/// icon made the 50% notice fall back to another app's logo on device (2026-12-05).
+fn write_bgdl_icon(bytes: &[u8]) {
     let _ = std::fs::create_dir_all("ux0:data/vitaforge");
-    let _ = std::fs::write("ux0:data/vitaforge/bgdl_icon.png", &bytes);
+    let Ok(img) = image::load_from_memory(bytes) else { return };
+    let img = img.resize_exact(128, 128, image::imageops::FilterType::Triangle).to_rgb8();
+    let _ = img.save_with_format(BGDL_ICON, image::ImageFormat::Png);
+}
+
+/// Stages this app's art as the next background job's notification icon. The previous app's
+/// icon is removed first, so a failed fetch falls back to VitaForge's icon instead of showing
+/// another game's. Uses the icon cache when it has the art; decode/encode run off the async
+/// workers (there are only two).
+async fn stage_icon_url(url: Option<&str>) {
+    let _ = std::fs::remove_file(BGDL_ICON);
+    let Some(url) = url else { return };
+    let owned = url.to_owned();
+    let cached = tokio::task::spawn_blocking(move || crate::app::icons::cached_bytes(&owned)).await.ok().flatten();
+    let bytes = match cached {
+        Some(bytes) => bytes,
+        None => {
+            let request = crate::net::client()
+                .get(url)
+                .timeout(std::time::Duration::from_millis(1500))
+                .header("User-Agent", "VitaForge")
+                .send();
+            let Ok(response) = request.await else { return };
+            if !response.status().is_success() {
+                return;
+            }
+            let Ok(bytes) = response.bytes().await else { return };
+            bytes.to_vec()
+        }
+    };
+    let _ = tokio::task::spawn_blocking(move || write_bgdl_icon(&bytes)).await;
+}
+
+async fn stage_bgdl_icon(entry: &AppEntry) {
+    stage_icon_url(entry.icon_url.as_deref().or(entry.cover_url.as_deref())).await;
 }
 async fn run_plugin(
     entry: &AppEntry,
@@ -1021,7 +1116,7 @@ async fn run_self_update(
     if url.is_empty() {
         bail!("no download link for this update");
     }
-    check_free_space(entry.size_bytes, 0, crate::app::sysinfo::storage("ux0:"))?;
+    check_free_space(entry.size_bytes, 0, crate::app::sysinfo::storage_fresh("ux0:"))?;
     std::fs::create_dir_all(WORK_DIR).context("couldn't create the work folder")?;
     let _ = std::fs::remove_dir_all(SELF_STAGE_DIR);
     download(&url, Path::new(TEMP_VPK), tx, cancel).await?;
@@ -1124,9 +1219,12 @@ fn apply_self_update(stage: &Path, dest: &Path, backup: &Path) -> Result<()> {
     Ok(())
 }
 async fn probe_content_length(url: &str, known_size: u64) -> Option<u64> {
-    if known_size > 0 {
-        return Some(known_size);
-    }
+    // Ask the server first: the plugin's proxy promises this exact size to SceDownload and
+    // bg_claim rejects any other, so a stale catalog size meant a failed download every time.
+    let asked = probe_remote_length(url).await;
+    asked.or((known_size > 0).then_some(known_size))
+}
+async fn probe_remote_length(url: &str) -> Option<u64> {
     let resp = crate::net::client()
         .head(url)
         .timeout(std::time::Duration::from_secs(4))
@@ -1134,22 +1232,23 @@ async fn probe_content_length(url: &str, known_size: u64) -> Option<u64> {
         .send()
         .await
         .ok()?;
-    resp.content_length().filter(|&n| n > 0)
+    // HEAD has an empty body, so read the header itself rather than the body's size hint.
+    resp.status().is_success().then_some(())?;
+    resp.headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
 }
 
 /// Routes a Vita VPK (and optional Game Data ZIP) through Sony's native LiveArea
 /// download bar + `vitaforge_bg.suprx` when the plugin is active. Returns `Ok(false)`
 /// to fall back cleanly to the foreground installer.
-async fn try_queue_native_bg_vita(
-    entry: &AppEntry,
-    vpk_url: &str,
-    vpk_size_hint: u64,
-    data_plan: Option<&(&str, PathBuf)>,
-) -> Result<bool> {
-    let bg_mode = crate::data::settings::bg_download_mode();
-    if bg_mode == crate::data::settings::BackgroundDownloadMode::Off {
-        log_file("bgdl fallback: BackgroundDownloadMode is Off");
-        return Ok(false);
+/// Whether the plugin can take a background job right now (cheap: no network).
+fn bg_queue_ready(what: &str) -> bool {
+    if crate::data::settings::bg_download_mode() == crate::data::settings::BackgroundDownloadMode::Off {
+        log_file(&format!("{what}: BackgroundDownloadMode is Off"));
+        return false;
     }
     let dir = Path::new(bg_jobs::QUEUE_DIR);
     let now = std::time::SystemTime::now()
@@ -1157,104 +1256,84 @@ async fn try_queue_native_bg_vita(
         .map_or(0, |d| d.as_secs());
     if !bg_jobs::native_ready(dir, now) {
         log_file(&format!(
-            "bgdl fallback: native_ready=false (hook={}, ping={}, alive={})",
+            "{what}: native_ready=false (hook={}, ping={}, alive={})",
             dir.join("hook").exists(),
             bg_jobs::proxy_ping(),
             bg_jobs::plugin_alive(dir, now)
         ));
+        return false;
+    }
+    true
+}
+
+/// Hands a port's game data to the plugin once its VPK is installed in-app: the VPK is small
+/// and installs at once, the data (often GBs) downloads and extracts in the background.
+/// `Ok(false)`: the plugin can't take it, so the caller installs the data in-app.
+async fn try_queue_bg_data(entry: &AppEntry, data_url: &str, data_dest: &Path) -> Result<bool> {
+    if !bg_queue_ready("bg data fallback") {
         return Ok(false);
     }
-    let data_probe = async {
-        match data_plan {
-            Some((data_url, _)) => Some(probe_content_length(data_url, entry.data_size_bytes).await),
-            None => None,
-        }
-    };
-    let (vpk_opt, data_opt, ()) = tokio::join!(
-        probe_content_length(vpk_url, vpk_size_hint),
-        data_probe,
-        stage_bgdl_icon(entry),
-    );
-    let Some(vpk_size) = vpk_opt else {
-        log_file(&format!("bgdl fallback for '{}': unknown VPK size", entry.name));
+    let (size, ()) = tokio::join!(probe_content_length(data_url, entry.data_size_bytes), stage_bgdl_icon(entry));
+    let Some(size) = size else {
+        log_file(&format!("bg data fallback for '{}': unknown data ZIP size", entry.name));
         return Ok(false);
-    };
-    let data_job = if let Some((data_url, data_dest)) = data_plan {
-        let Some(data_size) = data_opt.flatten() else {
-            log_file(&format!("bgdl fallback for '{}': unknown data ZIP size", entry.name));
-            return Ok(false);
-        };
-        let key: String = entry
-            .id
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .collect();
-        let safe_key = if key.is_empty() { "data".to_owned() } else { key };
-        Some(bg_jobs::Job {
-            url: (*data_url).to_owned(),
-            dest: format!("{}/{safe_key}_data.zip", bg_jobs::QUEUE_DIR),
-            extract_to: data_dest.to_string_lossy().into_owned(),
-            name: format!("{} (Data)", entry.name),
-            md5: String::new(),
-            kind: bg_jobs::Kind::Data,
-            size: data_size,
-            overwrite: true,
-            title_id: entry.titleid.trim().to_owned(),
-        })
-    } else {
-        None
     };
     let key: String = entry
         .id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .collect();
-    let safe_key = if key.is_empty() { "app".to_owned() } else { key };
-    let vpk_job = bg_jobs::Job {
-        url: vpk_url.to_owned(),
-        dest: format!("{}/{safe_key}.vpk", bg_jobs::QUEUE_DIR),
-        extract_to: String::new(),
-        name: entry.name.clone(),
+    let safe_key = if key.is_empty() { "data".to_owned() } else { key };
+    let job = bg_jobs::Job {
+        url: data_url.to_owned(),
+        dest: format!("{}/{safe_key}_data.zip", bg_jobs::QUEUE_DIR),
+        extract_to: data_dest.to_string_lossy().into_owned(),
+        name: format!("{} (Data)", entry.name),
         md5: String::new(),
-        kind: if bg_mode == crate::data::settings::BackgroundDownloadMode::DownloadOnly {
-            bg_jobs::Kind::VpkOnly
-        } else {
-            bg_jobs::Kind::Vpk
-        },
-        size: vpk_size,
+        kind: bg_jobs::Kind::Data,
+        size,
         overwrite: true,
         title_id: entry.titleid.trim().to_owned(),
     };
-
-    let _ = std::fs::remove_file(&vpk_job.dest);
-    let (id, local) = bg_jobs::enqueue_native(dir, &vpk_job)?;
-    if let Err(err) = queue_livearea_install(&vpk_job.name, &local, None, bgdl::BGDL_TYPE_PHOTO).await {
-        bg_jobs::discard(dir, &id);
-        return Err(err).context("Failed to queue background VPK download");
-    }
-    if let Some(djob) = data_job {
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-        let _ = std::fs::remove_file(&djob.dest);
-        let (did, dlocal) = bg_jobs::enqueue_native(dir, &djob)?;
-        if let Err(err) = queue_livearea_install(&djob.name, &dlocal, None, bgdl::BGDL_TYPE_PHOTO).await {
-            bg_jobs::discard(dir, &did);
-            return Err(err).context("Failed to queue background data download");
-        }
-    }
-    log_file(&format!("Queued '{}' for native background download", entry.name));
+    let _ = std::fs::remove_file(&job.dest);
+    queue_with_card(Path::new(bg_jobs::QUEUE_DIR), &job).await.context("Failed to queue background data download")?;
+    log_file(&format!("Queued the game data of '{}' for background download", entry.name));
     Ok(true)
+}
+
+/// Queues a background job: the plugin downloads it (fast path), or LiveArea's bar does (native).
+async fn queue_with_card(dir: &Path, job: &bg_jobs::Job) -> Result<String> {
+    // Routing: NPS Vita PKGs go to LiveArea's BGDL (run_nps_vita); homebrew/port VPKs install
+    // in-app and only their game data comes here; PSP/PS1 PKGs and ROMs come here whole.
+    // The plugin downloads and shows its own progress notification with the real size.
+    bg_jobs::enqueue(dir, job)
 }
 
 /// Re-queues a failed native-bar job with the same download, then drops the old one.
 pub async fn retry_native_job(id: String) -> Result<()> {
+    // ✕ pressed twice before the old job is forgotten (after an await) queued it twice
+    static RETRYING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    {
+        let mut busy = RETRYING.lock().unwrap_or_else(|e| e.into_inner());
+        if busy.contains(&id) {
+            return Ok(());
+        }
+        busy.push(id.clone());
+    }
+    let result = retry_native_job_once(&id).await;
+    RETRYING.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| *x != id);
+    result
+}
+
+async fn retry_native_job_once(id: &str) -> Result<()> {
+    let id = id.to_owned();
     let dir = Path::new(bg_jobs::QUEUE_DIR);
     let job = bg_jobs::read_job(dir, &id).context("the download is no longer in the queue")?;
     let _ = std::fs::remove_file(&job.dest);
-    let (new_id, local) = bg_jobs::enqueue_native(dir, &job)?;
-    if let Err(err) = queue_livearea_install(&job.name, &local, None, bgdl::BGDL_TYPE_PHOTO).await {
-        bg_jobs::discard(dir, &new_id);
-        return Err(err).context("Failed to re-queue the background download");
-    }
+    let new_id = queue_with_card(dir, &job).await.context("Failed to re-queue the background download")?;
+    // keep this game's icon, not whichever game was staged last
+    let _ = std::fs::copy(dir.join(format!("{id}.png")), dir.join(format!("{new_id}.png")));
+    let _ = std::fs::copy(dir.join(format!("{id}.png")), format!("ux0:bgdl/vitaforge_{new_id}.png"));
     bg_jobs::forget(dir, &id);
     log_file(&format!("Retried background download '{}'", job.name));
     Ok(())
@@ -1288,21 +1367,7 @@ pub async fn try_queue_native_bg_rom(
         ));
         return Ok(false);
     }
-    let icon_fut = async {
-        if let Some(iurl) = icon_url {
-            if let Ok(resp) = crate::net::client()
-                .get(iurl)
-                .timeout(std::time::Duration::from_millis(1500))
-                .header("User-Agent", "VitaForge")
-                .send()
-                .await
-                && let Ok(bytes) = resp.bytes().await
-            {
-                let _ = std::fs::create_dir_all("ux0:data/vitaforge");
-                let _ = std::fs::write("ux0:data/vitaforge/bgdl_icon.png", &bytes);
-            }
-        }
-    };
+    let icon_fut = stage_icon_url(icon_url);
     let (size_opt, ()) = tokio::join!(probe_content_length(url, size_hint), icon_fut);
     let Some(size) = size_opt else {
         return Ok(false);
@@ -1331,11 +1396,7 @@ pub async fn try_queue_native_bg_rom(
         title_id: String::new(),
     };
     let _ = std::fs::remove_file(&job.dest);
-    let (id, local) = bg_jobs::enqueue_native(dir, &job)?;
-    if let Err(err) = queue_livearea_install(&job.name, &local, None, bgdl::BGDL_TYPE_PHOTO).await {
-        bg_jobs::discard(dir, &id);
-        return Err(err).context("Failed to queue background ROM download");
-    }
+    queue_with_card(dir, &job).await.context("Failed to queue background ROM download")?;
     log_file(&format!("Queued ROM '{}' for native background download", title));
     Ok(true)
 }
@@ -1347,16 +1408,15 @@ async fn run_vita(
 ) -> Result<Progress> {
     let _ = tx.send(Progress::Resolving);
     let resolving = std::time::Instant::now();
-    let (url, resolved_vpk_size) = match entry.source.as_deref() {
+    let url = match entry.source.as_deref() {
         Some(repo) => match download::or_cancelled(cancel, async { Ok(github::latest_release(repo).await) }).await? {
             Some(release) => {
                 println!("using github release {} for {}", release.tag, entry.name);
-                let sz = if release.vpk_size > 0 { release.vpk_size } else { entry.size_bytes };
-                (release.vpk_url, sz)
+                release.vpk_url
             }
-            None => (entry.download_url.clone(), entry.size_bytes),
+            None => entry.download_url.clone(),
         },
-        None => (entry.download_url.clone(), entry.size_bytes),
+        None => entry.download_url.clone(),
     };
     log_file(&format!("resolved the download link in {:.1}s", resolving.elapsed().as_secs_f32()));
     if url.is_empty() {
@@ -1365,7 +1425,7 @@ async fn run_vita(
     check_free_space(
         entry.size_bytes,
         entry.data_size_bytes,
-        crate::app::sysinfo::storage("ux0:"),
+        crate::app::sysinfo::storage_fresh("ux0:"),
     )?;
     std::fs::create_dir_all(WORK_DIR).context("couldn't create the work folder")?;
     let _ = std::fs::remove_dir_all(EXTRACT_DIR);
@@ -1386,9 +1446,8 @@ async fn run_vita(
         None => None,
     };
     let defer = data_plan.as_ref().is_some_and(|(_, d)| data_in_app_dir(d, &titleid));
-    if !defer && try_queue_native_bg_vita(entry, &url, resolved_vpk_size, data_plan.as_ref()).await? {
-        return Ok(Progress::Queued);
-    }
+    // The VPK always installs here; with the plugin ready, its data goes to the background after.
+    let bg_data = data_plan.is_some() && bg_queue_ready("bg data fallback");
     // Data kept inside the app dir (saves, ports' assets) must survive an update.
     for path in app_dirs_to_clear(&titleid, defer) {
         if installed::vita_fs::exists(&path) || Path::new(&path).exists() {
@@ -1401,7 +1460,9 @@ async fn run_vita(
         }
     }
     let mut deferred_md5 = None;
-    if let Some((data_url, _)) = &data_plan {
+    if bg_data {
+        download(&url, Path::new(TEMP_VPK), tx, cancel).await?;
+    } else if let Some((data_url, _)) = &data_plan {
         deferred_md5 = stage_data_and_vpk(data_url, &temp_data_path(entry), &url, defer, tx, cancel).await?;
         log_file(if defer { "game data downloaded, extracting after promote" } else { "game data staged, extracting the vpk" });
     } else {
@@ -1453,6 +1514,21 @@ async fn run_vita(
     if Path::new(EXTRACT_DIR).exists() {
         let _ = std::fs::remove_dir_all(EXTRACT_DIR);
         bail!("the system didn't accept the package");
+    }
+    if let (true, Some((data_url, data_dest))) = (bg_data, &data_plan) {
+        if defer {
+            installed::stamp_aux_hash(&Path::new("ux0:app").join(&titleid), &entry.hash2);
+        }
+        // Promoted first, so a failed VPK never leaves new data beside the old app.
+        if try_queue_bg_data(entry, data_url, data_dest).await? {
+            return Ok(Progress::Done);
+        }
+        let md5 = fetch_data(data_url, &temp_data_path(entry), tx, cancel).await?;
+        extract_after_promote(&temp_data_path(entry), data_dest, md5, tx, cancel).await?;
+        if defer {
+            installed::stamp_aux_hash(&Path::new("ux0:app").join(&titleid), &entry.hash2);
+        }
+        return Ok(Progress::Done);
     }
     if let (false, Some((_, data_dest))) = (defer, &data_plan) {
         let stage = PathBuf::from(DATA_STAGE_DIR);
@@ -1523,14 +1599,13 @@ async fn check_digest(entry: &AppEntry, dir: &Path) -> Result<()> {
         }
     }
 }
-async fn stage_data_and_vpk(
+/// Downloads a game's data ZIP to `dest` (resuming a partial one); returns its streamed md5.
+async fn fetch_data(
     data_url: &str,
     dest: &Path,
-    vpk_url: &str,
-    defer: bool,
     tx: &watch::Sender<Progress>,
     cancel: &Arc<AtomicBool>,
-) -> Result<Option<Option<String>>> {
+) -> Result<Option<String>> {
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("couldn't create {}", dir.display()))?;
     }
@@ -1554,7 +1629,18 @@ async fn stage_data_and_vpk(
         bytes as f64 / 1024.0 / secs,
         if fetched.is_ok() { "ok" } else { "failed" },
     ));
-    let md5 = fetched.context("couldn't download the required game data")?;
+    fetched.context("couldn't download the required game data")
+}
+
+async fn stage_data_and_vpk(
+    data_url: &str,
+    dest: &Path,
+    vpk_url: &str,
+    defer: bool,
+    tx: &watch::Sender<Progress>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<Option<Option<String>>> {
+    let md5 = fetch_data(data_url, dest, tx, cancel).await?;
     if defer {
         // Data lands inside the app dir: the promoter must run first, so only the VPK overlaps.
         let vpk_res = download(vpk_url, Path::new(TEMP_VPK), tx, cancel).await;
@@ -1630,6 +1716,7 @@ fn spawn_data_extract(
             }
         }
         if verdict.is_ok() {
+            record_data_dirs(&dest_owned, &data_dest_owned, &written);
             let _ = tx_worker.send(Progress::VerificationComplete);
             discard_data_download(&dest_owned);
         }
@@ -1674,6 +1761,90 @@ async fn extract_after_promote(
     Ok(())
 }
 /// True when `dest` is the app dir of `titleid` (or inside it) on any volume.
+fn is_vpk_url(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or("");
+    path.to_ascii_lowercase().ends_with(".vpk")
+}
+
+fn app_installed(titleid: &str) -> bool {
+    let eboot = format!("ux0:app/{titleid}/eboot.bin");
+    !titleid.is_empty() && (installed::vita_fs::exists(&eboot) || Path::new(&eboot).exists())
+}
+
+/// For "Update all", which asks nothing: an update only needs the new VPK while the game's data
+/// is still on the card outside the app folder. Data inside ux0:app/<id> is replaced along with
+/// the app by the promoter, so it comes again. A user's own "with data" choice is never overridden.
+pub fn update_skips_data(entry: &AppEntry) -> bool {
+    let titleid = entry.titleid.trim().to_uppercase();
+    let dest = entry.data_extract_path.as_deref().map(str::trim).filter(|p| !p.is_empty()).unwrap_or(DATA_ROOT);
+    entry.data_url.is_some() && skip_data_on_update(app_installed(&titleid), data_present(entry), Path::new(dest), &titleid)
+}
+
+fn skip_data_on_update(installed: bool, data_present: bool, dest: &Path, titleid: &str) -> bool {
+    installed && data_present && !data_in_app_dir(dest, titleid)
+}
+
+/// Whether this game's data is still on the card: every folder its install recorded, else
+/// the catalog's own game folder. Unknown (no record, generic path) counts as missing.
+fn data_present(entry: &AppEntry) -> bool {
+    let non_empty = |dir: &str| std::fs::read_dir(dir.trim()).is_ok_and(|mut d| d.next().is_some());
+    let record = Path::new(DATA_DIRS).join(format!("{}.txt", data_key(entry)));
+    match std::fs::read_to_string(&record) {
+        Ok(text) => {
+            let dirs: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+            !dirs.is_empty() && dirs.iter().all(|d| non_empty(d))
+        }
+        Err(_) => entry.data_extract_path.as_deref().is_some_and(|d| removable_data_dir(d) && non_empty(d)),
+    }
+}
+
+/// Per game, the top-level folders its data zip created (the plugin writes the same file).
+const DATA_DIRS: &str = "ux0:data/vitaforge/datadirs";
+
+fn data_key(entry: &AppEntry) -> String {
+    entry.id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect()
+}
+
+/// `zip` is temp_data_path(entry): its parent folder is the entry key.
+fn record_data_dirs(zip: &Path, root: &Path, written: &[PathBuf]) {
+    let Some(key) = zip.parent().and_then(|p| p.file_name()).and_then(|k| k.to_str()) else { return };
+    let mut tops: Vec<PathBuf> = written
+        .iter()
+        .filter_map(|p| p.strip_prefix(root).ok()?.components().next())
+        .map(|c| root.join(c))
+        .collect();
+    tops.sort();
+    tops.dedup();
+    let body: String = tops.iter().map(|p| format!("{}\n", p.to_string_lossy())).collect();
+    let _ = std::fs::create_dir_all(DATA_DIRS);
+    let _ = std::fs::write(Path::new(DATA_DIRS).join(format!("{key}.txt")), body);
+}
+
+/// Only a game's own folder: one level under ux0:data/uma0:data, never VitaForge's or a root.
+fn removable_data_dir(path: &str) -> bool {
+    let p = path.trim().trim_end_matches('/').to_ascii_lowercase();
+    ["ux0:data/", "uma0:data/", "ur0:data/"].iter().any(|root| {
+        p.strip_prefix(root)
+            .is_some_and(|rest| !rest.is_empty() && !rest.contains('/') && !rest.contains("..") && rest != "vitaforge")
+    })
+}
+
+/// Deletes the game data an install left outside the app folder. Installs before this was
+/// recorded fall back to the catalog's own data path when it names a game folder.
+pub fn remove_game_data(entry: &AppEntry) {
+    let record = Path::new(DATA_DIRS).join(format!("{}.txt", data_key(entry)));
+    let listed: Vec<String> = match std::fs::read_to_string(&record) {
+        Ok(text) => text.lines().map(str::to_owned).collect(),
+        Err(_) => entry.data_extract_path.iter().cloned().collect(),
+    };
+    for dir in listed.iter().filter(|d| removable_data_dir(d)) {
+        let p = Path::new(dir.trim());
+        let gone = if p.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
+        log_file(&format!("uninstall: removed game data {dir} ({})", if gone.is_ok() { "ok" } else { "failed" }));
+    }
+    let _ = std::fs::remove_file(record);
+}
+
 fn data_in_app_dir(dest: &Path, titleid: &str) -> bool {
     if titleid.is_empty() {
         return false;
@@ -1901,7 +2072,9 @@ fn extract_streaming(
     let mut file = 0u32;
     enum Chunk {
         Open(PathBuf),
-        Data(Vec<u8>),
+        /// A pool buffer and how many of its bytes are data. The buffer keeps its full length,
+        /// so recycling it never has to zero it again (that was ~250 KB of memset per small file).
+        Data(Vec<u8>, usize),
     }
     const CHUNK_BUF_CAP: usize = 256 * 1024;
     const POOL_SLOTS: usize = 4;
@@ -1920,14 +2093,11 @@ fn extract_streaming(
                         out = Some(std::fs::File::create(&path)
                             .with_context(|| format!("couldn't write {}", path.display()))?);
                     }
-                    Chunk::Data(mut data) => {
+                    Chunk::Data(data, n) => {
                         if let Some(out) = out.as_mut() {
-                            out.write_all(&data)?;
+                            out.write_all(&data[..n])?;
                         }
-                        if data.capacity() >= CHUNK_BUF_CAP {
-                            data.resize(CHUNK_BUF_CAP, 0);
-                            let _ = tx_recycle.try_send(data);
-                        }
+                        let _ = tx_recycle.try_send(data);
                     }
                 }
             }
@@ -1952,9 +2122,9 @@ fn extract_streaming(
                     bail!("the zip has an unsafe path: {}", entry.name);
                 }
                 let out_path = dest.join(relative);
-                let raw = (&mut reader).take(entry.compressed);
+                let mut raw = (&mut reader).take(entry.compressed);
                 if entry.name.ends_with('/') {
-                    std::io::copy(&mut { raw }, &mut std::io::sink())?;
+                    std::io::copy(&mut raw, &mut std::io::sink())?;
                     if created_dirs.insert(out_path.clone()) {
                         std::fs::create_dir_all(&out_path)?;
                     }
@@ -1971,10 +2141,12 @@ fn extract_streaming(
                 if tx.send(Chunk::Open(out_path)).is_err() {
                     return Ok(());
                 }
+                // `raw` is already buffered (a Take over the 256 KB BufReader): no second
+                // BufReader per entry, which was an allocation and an extra copy per file.
                 let mut data: Box<dyn Read + '_> = if entry.method == 8 {
-                    Box::new(flate2::bufread::DeflateDecoder::new(std::io::BufReader::with_capacity(64 * 1024, raw)))
+                    Box::new(flate2::bufread::DeflateDecoder::new(&mut raw))
                 } else {
-                    Box::new(raw)
+                    Box::new(&mut raw)
                 };
                 let mut crc = crc32fast::Hasher::new();
                 let mut size = 0u64;
@@ -1982,18 +2154,14 @@ fn extract_streaming(
                     let mut buf = rx_free
                         .try_recv()
                         .unwrap_or_else(|_| vec![0u8; CHUNK_BUF_CAP]);
-                    if buf.len() < CHUNK_BUF_CAP {
-                        buf.resize(CHUNK_BUF_CAP, 0);
-                    }
                     let n = data.read(&mut buf)?;
                     if n == 0 {
                         let _ = tx_free.try_send(buf);
                         break;
                     }
-                    buf.truncate(n);
-                    crc.update(&buf);
+                    crc.update(&buf[..n]);
                     size += n as u64;
-                    if tx.send(Chunk::Data(buf)).is_err() {
+                    if tx.send(Chunk::Data(buf, n)).is_err() {
                         return Ok(());
                     }
                     if last_reported.elapsed() >= std::time::Duration::from_millis(250) {
@@ -2003,6 +2171,10 @@ fn extract_streaming(
                     }
                 }
                 std::io::copy(&mut data, &mut std::io::sink())?;
+                drop(data);
+                // the decoder reads only what the deflate stream needs: skip any trailing
+                // bytes of the entry so the next local header is where `pos` says
+                std::io::copy(&mut raw, &mut std::io::sink())?;
                 if size != entry.size || crc.finalize() != entry.crc {
                     bail!("the game data was corrupted ({} failed its crc check), please try again", entry.name);
                 }
@@ -2271,6 +2443,23 @@ mod progress_tests {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vpk_links_are_told_from_pkgs() {
+        assert!(crate::install::is_vpk_url("https://cdn.x/a/PCSF00092.vpk"));
+        assert!(crate::install::is_vpk_url("https://cdn.x/a/B.VPK?sig=1"));
+        assert!(!crate::install::is_vpk_url("http://zeus.dl.playstation.net/cdn/x/y.pkg"));
+    }
+
+    #[test]
+    fn an_update_skips_data_unless_it_lives_in_the_app_folder() {
+        let tid = "PCSE00001";
+        assert!(crate::install::skip_data_on_update(true, true, std::path::Path::new("ux0:data/game"), tid));
+        assert!(!crate::install::skip_data_on_update(true, true, std::path::Path::new("ux0:app/PCSE00001/data"), tid));
+        assert!(!crate::install::skip_data_on_update(false, true, std::path::Path::new("ux0:data/game"), tid));
+        // data deleted by hand (or never finished): the install brings it back
+        assert!(!crate::install::skip_data_on_update(true, false, std::path::Path::new("ux0:data/game"), tid));
+    }
+
     use super::{
         check_free_space, parse_plugin_plan, required_bytes, separate_downloads, sanitize_data_dest, transfer_detail,
         validated_tai_path,

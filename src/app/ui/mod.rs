@@ -80,18 +80,35 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
             verified_tab,
             previous,
         } => {
+            let foreground = app.install.as_ref().is_some_and(|job| job.app_id == entry.id);
             let progress = app
                 .install
                 .as_ref()
                 .filter(|job| job.app_id == entry.id)
-                .map(shown_progress);
+                .map(|job| shown_progress(job).clone())
+                // a background job for this title shows on the same button, so it no longer reads "Install"
+                .or_else(|| {
+                    downloads::in_flight(&entry.name).map(|row| {
+                        // paused in the queue: say so ("queued"), not a frozen "downloading"
+                        if row.paused {
+                            crate::install::Progress::Queued
+                        } else {
+                            crate::install::Progress::Downloading {
+                                received: row.done_bytes,
+                                total: (row.total_bytes > 0).then_some(row.total_bytes),
+                                elapsed_secs: 0,
+                            }
+                        }
+                    })
+                });
             let mut commands = detail_screen(
                 ctx,
                 &app.icons,
                 &app.installed,
                 app.lang,
                 entry,
-                progress,
+                progress.as_ref(),
+                foreground,
                 app.navigation_locked(),
                 app.cancel_armed(),
                 *scroll_delta,
@@ -104,7 +121,7 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
                 *data_language,
                 *data_step,
                 *uninstall_prompt,
-                *prompt_confirm_focused,
+                clash_prompt.is_some() || app.downloads_modal,
                 app.report_notice.as_deref(),
                 &previous.apps,
                 app.install
@@ -147,6 +164,7 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
                         reboot_armed: app.reboot_armed,
                         armed: app.tai_armed,
                         notice: app.tai_notice.as_deref(),
+                        notice_error: app.tai_notice_error,
                     },
                     auth_form: &app.auth_form,
                     auth_busy: app.auth_busy,
@@ -167,7 +185,7 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
     if app.bg_plugin_prompt.is_some() {
         let is_update = crate::install::bg_plugin::status()
             == crate::install::bg_plugin::PluginStatus::UpdateAvailable;
-        bg_plugin_modal(ctx, is_update, &mut commands);
+        bg_plugin_modal(ctx, app.lang, is_update, &mut commands);
     }
     app.icons.maintain(ctx);
     if app.icons.rate_limited_for().is_some() {
@@ -199,7 +217,7 @@ fn shown_progress(job: &crate::app::InstallJob) -> &crate::install::Progress {
     }
 }
 
-fn bg_plugin_modal(ctx: &egui::Context, is_update: bool, commands: &mut Vec<AppCommand>) {
+fn bg_plugin_modal(ctx: &egui::Context, lang: Language, is_update: bool, commands: &mut Vec<AppCommand>) {
     use crate::input::InputCommand;
     egui::Area::new(egui::Id::new("bg_plugin_modal_scrim"))
         .fixed_pos(egui::Pos2::ZERO)
@@ -225,11 +243,7 @@ fn bg_plugin_modal(ctx: &egui::Context, is_update: bool, commands: &mut Vec<AppC
                 .show(ui, |ui| {
                     ui.set_width(400.0);
                     ui.vertical_centered(|ui| {
-                        let title = if is_update {
-                            "Update Background Plugin"
-                        } else {
-                            "Install Background Plugin"
-                        };
+                        let title = lang.tr(if is_update { "bgp-title-update" } else { "bgp-title-install" });
                         ui.label(
                             egui::RichText::new(title)
                                 .size(theme::FONT_LARGE)
@@ -238,47 +252,19 @@ fn bg_plugin_modal(ctx: &egui::Context, is_update: bool, commands: &mut Vec<AppC
                         );
                         ui.add_space(10.0);
                         ui.label(
-                            egui::RichText::new(
-                                "Installs vitaforge_bg.suprx into ur0:tai/ with an automatic backup of config.txt so downloads continue after closing VitaForge. A console reboot is required.",
-                            )
+                            egui::RichText::new(lang.tr("bgp-body"))
                             .size(theme::FONT_BODY)
                             .color(theme::pal().text_dim),
                         );
                         ui.add_space(18.0);
-                        ui.horizontal(|ui| {
-                            let confirm = if is_update {
-                                "✕ Update & Reboot"
-                            } else {
-                                "✕ Install & Reboot"
-                            };
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new(confirm)
-                                            .size(theme::FONT_BODY)
-                                            .strong()
-                                            .color(theme::pal().text),
-                                    )
-                                    .fill(theme::pal().accent)
-                                    .corner_radius(theme::RADIUS_SM),
-                                )
-                                .clicked()
-                            {
+                        crate::app::ui::widgets::centered_row(ui, |ui| {
+                            // drawn button icons: the UI font has no ✕ ○ glyphs (showed as a box and an "O")
+                            let confirm = lang.tr(if is_update { "bgp-confirm-update" } else { "bgp-confirm-install" });
+                            if self::detail::prompt_chip(ui, self::widgets::Glyph::Cross, &confirm, true) {
                                 commands.push(AppCommand::Input(InputCommand::Confirm));
                             }
                             ui.add_space(12.0);
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new("○ Cancel")
-                                            .size(theme::FONT_BODY)
-                                            .color(theme::pal().text_dim),
-                                    )
-                                    .fill(theme::pal().bg_card_hover)
-                                    .corner_radius(theme::RADIUS_SM),
-                                )
-                                .clicked()
-                            {
+                            if self::detail::prompt_chip(ui, self::widgets::Glyph::Circle, lang.cancel_btn(), false) {
                                 commands.push(AppCommand::Input(InputCommand::Back));
                             }
                         });
@@ -338,7 +324,7 @@ fn self_update_modal(
                         );
                         ui.add_space(20.0);
                         ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
-                            ui.horizontal(|ui| {
+                            crate::app::ui::widgets::centered_row(ui, |ui| {
                                 if crate::app::ui::detail::prompt_chip(ui, Glyph::Cross, lang.update(), true) {
                                     commands.push(AppCommand::SelfUpdate);
                                 }
@@ -680,6 +666,12 @@ fn catalog_screen(
                                 .color(pal().text_dim),
                         );
                         ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+                    } else if apps.is_empty() && !crate::net::is_online() {
+                        // No catalog and no network: say so, instead of "try changing filters".
+                        ui.add_space(18.0);
+                        ui.label(egui::RichText::new(lang.tr("catalog-offline")).size(FONT_LARGE).color(pal().text_dim));
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new(lang.tr("catalog-offline-sub")).size(FONT_BODY).color(pal().text_faint));
                     } else if filtered_indices.is_empty() {
                         ui.add_space(18.0);
                         let empty = match tab {
@@ -697,6 +689,9 @@ fn catalog_screen(
                             );
                         }
                     } else {
+                        if tab == StoreTab::Updates {
+                            update_all_bar(ui, lang, update_all, filtered_indices.len(), &mut commands);
+                        }
                         let banner_label = if favorites_filter {
                             lang.sidebar_favorites()
                         } else if let Some(category) = category_filter {
@@ -772,4 +767,35 @@ fn platform_pill(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
         if active { pal().text } else { pal().text_dim },
     );
     response.clicked()
+}
+
+/// Top of the Updates tab: the "Update all" button (△ does the same), or its progress, and how
+/// many updates it leaves out (games with data, plugins: one by one, they ask something first).
+fn update_all_bar(ui: &mut egui::Ui, lang: Language, update_all: &UpdateAllUi, listed: usize, commands: &mut Vec<AppCommand>) {
+    let vpks = match update_all {
+        UpdateAllUi::Available(n) => *n,
+        UpdateAllUi::Running(label) => {
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(format!("{} {label}", lang.tr("update-all-running"))).size(FONT_BODY).color(pal().text_dim));
+            ui.add_space(6.0);
+            return;
+        }
+        UpdateAllUi::Hidden => 0,
+    };
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        if vpks > 0 && self::detail::prompt_chip(ui, Glyph::Triangle, &lang.update_all(vpks), true) {
+            commands.push(AppCommand::UpdateAll);
+        }
+        let left_out = listed.saturating_sub(vpks);
+        if left_out > 0 {
+            ui.add_space(10.0);
+            ui.label(
+                egui::RichText::new(lang.tr_args("update-all-left-out", &[("count", &left_out.to_string())]))
+                    .size(FONT_SMALL)
+                    .color(pal().text_faint),
+            );
+        }
+    });
+    ui.add_space(8.0);
 }

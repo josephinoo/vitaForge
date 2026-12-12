@@ -2,6 +2,7 @@
 use vita_newlib_shims as _;
 mod app;
 mod audio;
+pub mod bg_engine;
 mod data;
 mod input;
 mod install;
@@ -98,18 +99,24 @@ fn run() -> anyhow::Result<()> {
     ));
     #[cfg(target_os = "vita")]
     install::log_file("runtime: native wakeups (no loopback sockets)");
+    #[cfg(target_os = "vita")]
+    net::init();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
-        .max_blocking_threads(2)
+        // 2 decode permits used both; cache writes, cache clears and other blocking work
+        // queued behind icon decodes
+        .max_blocking_threads(4)
         .thread_stack_size(256 * 1024)
         .on_thread_start(lower_background_priority)
         .build()?;
     let _guard = runtime.enter();
-    // Emulators expect their ROM folder to exist before the first launch.
-    for console in &roms::ROM_CONSOLES {
-        let _ = std::fs::create_dir_all(roms::storage_dir_for(console.code));
-    }
+    // Emulators expect their ROM folder to exist before the first launch, not before our first frame.
+    runtime.spawn_blocking(|| {
+        for console in &roms::ROM_CONSOLES {
+            let _ = std::fs::create_dir_all(roms::storage_dir_for(console.code));
+        }
+    });
     install::log_file("boot: creating app");
     let app = App::new()?;
     install::log_file("boot: entering shell");
