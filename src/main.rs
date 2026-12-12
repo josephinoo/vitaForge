@@ -99,6 +99,8 @@ fn run() -> anyhow::Result<()> {
     ));
     #[cfg(target_os = "vita")]
     install::log_file("runtime: native wakeups (no loopback sockets)");
+    #[cfg(target_os = "vita")]
+    net::init();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

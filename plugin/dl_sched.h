@@ -60,10 +60,11 @@ typedef struct {
 
 void dl_sched_init(dl_sched_t *s, uint64_t start_off, uint64_t total_len, uint32_t chunk_sz);
 
-/* Assigns the next chunk or a work-conserving hedge of next_write.
+/* Assigns the next chunk or (allow_hedge) a work-conserving hedge of next_write. A pipelined
+ * take passes allow_hedge = 0: a hedge queued behind another body would not cut the stall.
  * Returns 1 if a task was assigned, 0 if the worker should wait (or is above active_workers),
  * -1 if all chunks are written or the transfer failed. */
-int dl_sched_take(dl_sched_t *s, int worker_id, uint64_t now_us, dl_task_t *out);
+int dl_sched_take(dl_sched_t *s, int worker_id, uint64_t now_us, int allow_hedge, dl_task_t *out);
 
 /* Marks a worker's task completed.
  * *winner is 1 if this worker's buffer became the authoritative slot data.

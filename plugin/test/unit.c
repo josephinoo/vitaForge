@@ -100,9 +100,9 @@ static void dl_sched_tests(void)
 	dl_sched_init(&s, 1000, 1000 + 4 * 1024 + 100, 1024);
 	CHECK(s.total_chunks == 5 && s.active_workers == 2);
 	/* Worker 2 sleeps while active_workers == 2 */
-	CHECK(dl_sched_take(&s, 2, 100, &t2) == 0);
-	CHECK(dl_sched_take(&s, 0, 100, &t0) == 1 && t0.chunk_idx == 0 && t0.off == 1000 && t0.len == 1024 && !t0.is_hedge);
-	CHECK(dl_sched_take(&s, 1, 200, &t1) == 1 && t1.chunk_idx == 1 && t1.off == 2024 && t1.len == 1024 && !t1.is_hedge);
+	CHECK(dl_sched_take(&s, 2, 100, 1, &t2) == 0);
+	CHECK(dl_sched_take(&s, 0, 100, 1, &t0) == 1 && t0.chunk_idx == 0 && t0.off == 1000 && t0.len == 1024 && !t0.is_hedge);
+	CHECK(dl_sched_take(&s, 1, 200, 1, &t1) == 1 && t1.chunk_idx == 1 && t1.off == 2024 && t1.len == 1024 && !t1.is_hedge);
 
 	/* Out-of-order completion: chunk 1 finishes before chunk 0 -> writer still blocked on 0 */
 	dl_sched_done(&s, 1, 1, 0, &win, &ab);
@@ -110,15 +110,17 @@ static void dl_sched_tests(void)
 	CHECK(!dl_sched_peek_ready(&s, &bidx, &off, &len));
 
 	/* Fast worker 1 pulls chunks 2 and 3 while worker 0 is stalled on chunk 0 */
-	CHECK(dl_sched_take(&s, 1, 300, &t1) == 1 && t1.chunk_idx == 2);
+	CHECK(dl_sched_take(&s, 1, 300, 1, &t1) == 1 && t1.chunk_idx == 2);
 	dl_sched_done(&s, 1, 2, 0, &win, &ab);
-	CHECK(dl_sched_take(&s, 1, 400, &t1) == 1 && t1.chunk_idx == 3);
+	CHECK(dl_sched_take(&s, 1, 400, 1, &t1) == 1 && t1.chunk_idx == 3);
 	dl_sched_done(&s, 1, 3, 0, &win, &ab);
 
 	/* Window is now full (slots 1..3 ready, slot 0 inflight): no hedge before DL_HEDGE_US */
-	CHECK(dl_sched_take(&s, 1, 100 + DL_HEDGE_US - 1, &th) == 0);
+	CHECK(dl_sched_take(&s, 1, 100 + DL_HEDGE_US - 1, 1, &th) == 0);
+	/* A pipelined take never hedges */
+	CHECK(dl_sched_take(&s, 1, 100 + DL_HEDGE_US, 0, &th) == 0 && s.hedges == 0);
 	/* After DL_HEDGE_US, idle worker 1 hedges head chunk 0 into dedicated hedge buffer */
-	CHECK(dl_sched_take(&s, 1, 100 + DL_HEDGE_US, &th) == 1 && th.chunk_idx == 0 && th.is_hedge && th.buf_idx == DL_WIN_SLOTS);
+	CHECK(dl_sched_take(&s, 1, 100 + DL_HEDGE_US, 1, &th) == 1 && th.chunk_idx == 0 && th.is_hedge && th.buf_idx == DL_WIN_SLOTS);
 	CHECK(s.hedges == 1);
 	/* Hedger wins -> tells caller to abort stalled worker 0 */
 	dl_sched_done(&s, 1, 0, 1, &win, &ab);
@@ -133,10 +135,10 @@ static void dl_sched_tests(void)
 		dl_sched_release_written(&s);
 	}
 	/* Tail chunk 4 has exact remaining length (100 bytes); fail once -> re-queued and succeeds */
-	CHECK(dl_sched_take(&s, 0, 900, &t0) == 1 && t0.chunk_idx == 4 && t0.len == 100);
+	CHECK(dl_sched_take(&s, 0, 900, 1, &t0) == 1 && t0.chunk_idx == 4 && t0.len == 100);
 	dl_sched_fail(&s, 0, 4, 0);
 	CHECK(!s.failed);
-	CHECK(dl_sched_take(&s, 1, 950, &t1) == 1 && t1.chunk_idx == 4 && t1.len == 100);
+	CHECK(dl_sched_take(&s, 1, 950, 1, &t1) == 1 && t1.chunk_idx == 4 && t1.len == 100);
 	dl_sched_done(&s, 1, 4, 0, &win, &ab);
 	CHECK(dl_sched_peek_ready(&s, &bidx, &off, &len) && len == 100);
 	dl_sched_release_written(&s);
