@@ -138,7 +138,8 @@ static void wd_watch(int sock)
 }
 
 /* ==== Adaptive parallel keep-alive Range downloader ====
- * 1..3 persistent-TLS workers (Falcon, IEEE TPDS '23) -> 4x256 KiB ordered sliding window ->
+ * 1..3 persistent-TLS workers (Falcon, IEEE TPDS '23), each with 2 pipelined Range requests
+ * (Rodriguez & Biersack, IEEE/ACM ToN '02) -> 4x128 KiB ordered sliding window ->
  * 1 sequential writer to .part (Swargo et al., SC '25) with work-conserving straggler hedging
  * (LÆDGE, USENIX NSDI '21). Preserves zero extra disk space, ux0-safe writes, and live MD5. */
 #define PAR_MIN_TOTAL (4ULL * 1024 * 1024)
@@ -154,12 +155,26 @@ typedef struct {
 	int socks[DL_MAX_WORKERS];
 	volatile int abort;
 	int logged_fail;
+	int pipe_fails;         /* under lock: pipelined responses lost in a row; PIPE_MAX_FAILS turns it off */
 } par_ctx_t;
 
 typedef struct {
 	par_ctx_t *ctx;
 	int id;
 } par_arg_t;
+
+static void task_range(char *rh, const dl_task_t *t)
+{
+	strcpy(rh, "bytes=");
+	u64s(rh + 6, t->off);
+	strcpy(rh + strlen(rh), "-");
+	u64s(rh + strlen(rh), t->off + (uint64_t)t->len - 1);
+}
+
+/* Pipeline depth 2 (Rodriguez & Biersack, IEEE/ACM ToN '02): while chunk `cur` streams in, the
+ * request for `nxt` is already on the wire, so the socket never idles a round trip between
+ * chunks (measured: 67% of a 128 KiB keep-alive request to archive.org was waiting). */
+#define PIPE_MAX_FAILS 3
 
 static int par_worker(SceSize args, void *argp)
 {
@@ -171,54 +186,86 @@ static int par_worker(SceSize args, void *argp)
 	par_ctx_t *ctx = pa->ctx;
 	int id = pa->id;
 	DaemonHttpStream *st = NULL;
+	dl_task_t cur, nxt;
+	int have_cur = 0, piped = 0; /* piped: cur's request already went out behind the last body */
 
-	for (;;) {
-		dl_task_t task;
-		sceKernelLockMutex(ctx->lock, 1, NULL);
-		int aborted = ctx->abort;
-		int r = aborted ? -1 : dl_sched_take(&ctx->sched, id, plat_us(), &task);
-		sceKernelUnlockMutex(ctx->lock, 1);
-		if (r < 0) break;
-		if (r == 0) {
-			SceUInt to = 500000u;
-			sceKernelWaitEventFlag(ctx->work_evf, 1u << id, SCE_EVENT_WAITOR | SCE_EVENT_WAITCLEAR, NULL, &to);
-			continue;
+	while (!ctx->abort) {
+		if (!have_cur) {
+			sceKernelLockMutex(ctx->lock, 1, NULL);
+			int r = ctx->abort ? -1 : dl_sched_take(&ctx->sched, id, plat_us(), 1, &cur);
+			sceKernelUnlockMutex(ctx->lock, 1);
+			if (r < 0) break;
+			if (r == 0) {
+				SceUInt to = 500000u;
+				sceKernelWaitEventFlag(ctx->work_evf, 1u << id, SCE_EVENT_WAITOR | SCE_EVENT_WAITCLEAR, NULL, &to);
+				continue;
+			}
+			have_cur = 1;
+			piped = 0;
 		}
 
 		char rh[64];
-		strcpy(rh, "bytes=");
-		u64s(rh + 6, task.off);
-		strcpy(rh + strlen(rh), "-");
-		u64s(rh + strlen(rh), task.off + (uint64_t)task.len - 1);
-
+		task_range(rh, &cur);
 		int err = 0, code = 0;
 		uint64_t clen = 0;
-		int ok = daemon_http_range_reuse(&st, ctx->final_url, rh, &err, &code, &clen);
+		int ok;
+		if (piped) {
+			ok = daemon_http_pipe_next(st, rh, &code, &clen);
+			sceKernelLockMutex(ctx->lock, 1, NULL);
+			if (ok) ctx->pipe_fails = 0;
+			else if (++ctx->pipe_fails == PIPE_MAX_FAILS) plat_log("par pipe off, status", code);
+			sceKernelUnlockMutex(ctx->lock, 1);
+			if (!ok) {
+				/* not the chunk's fault: ask again on a fresh request, no retry spent */
+				daemon_http_close(st);
+				st = NULL;
+				piped = 0;
+				continue;
+			}
+		} else {
+			ok = daemon_http_range_reuse(&st, ctx->final_url, rh, &err, &code, &clen);
+		}
+
+		int have_nxt = 0;
 		uint32_t got = 0;
-		if (ok && st && clen == task.len) {
+		if (ok && st && clen == cur.len) {
 			sceKernelLockMutex(ctx->lock, 1, NULL);
 			ctx->socks[id] = daemon_http_sock(st);
 			int stop_now = ctx->abort;
+			/* a Connection: close answer has no next request to queue behind it */
+			if (!stop_now && ctx->pipe_fails < PIPE_MAX_FAILS && daemon_http_keep_alive(st))
+				have_nxt = dl_sched_take(&ctx->sched, id, plat_us(), 0, &nxt) == 1;
 			sceKernelUnlockMutex(ctx->lock, 1);
+			if (have_nxt) {
+				char nrh[64];
+				task_range(nrh, &nxt);
+				if (!daemon_http_pipe_send(st, ctx->final_url, nrh)) {
+					sceKernelLockMutex(ctx->lock, 1, NULL);
+					dl_sched_fail(&ctx->sched, id, nxt.chunk_idx, 0);
+					sceKernelSetEventFlag(ctx->work_evf, (1u << DL_MAX_WORKERS) - 1u);
+					sceKernelUnlockMutex(ctx->lock, 1);
+					have_nxt = 0;
+				}
+			}
 			if (!stop_now) {
-				unsigned char *dst = ctx->bufs + (size_t)task.buf_idx * DL_CHUNK_SZ;
-				while (got < task.len && !ctx->abort) {
-					int n = daemon_http_read(st, dst + got, (size_t)(task.len - got));
+				unsigned char *dst = ctx->bufs + (size_t)cur.buf_idx * DL_CHUNK_SZ;
+				while (got < cur.len && !ctx->abort) {
+					int n = daemon_http_read(st, dst + got, (size_t)(cur.len - got));
 					if (n <= 0) break;
 					got += (uint32_t)n;
 				}
 			}
 		}
-		if (got != task.len && st) {
+		if (got != cur.len && st) {
 			daemon_http_close(st);
 			st = NULL;
 		}
 
 		sceKernelLockMutex(ctx->lock, 1, NULL);
 		ctx->socks[id] = -1;
-		if (got == task.len && !ctx->abort) {
+		if (got == cur.len && !ctx->abort) {
 			int winner = 0, abort_w = -1;
-			dl_sched_done(&ctx->sched, id, task.chunk_idx, task.is_hedge, &winner, &abort_w);
+			dl_sched_done(&ctx->sched, id, cur.chunk_idx, cur.is_hedge, &winner, &abort_w);
 			if (abort_w >= 0 && ctx->socks[abort_w] >= 0) sceNetSocketAbort(ctx->socks[abort_w], 0);
 			if (winner) sceKernelSetEventFlag(ctx->write_evf, 1);
 		} else {
@@ -228,11 +275,18 @@ static int par_worker(SceSize args, void *argp)
 				plat_log("par fail code", code);
 				plat_log("par fail got", (int64_t)got);
 			}
-			dl_sched_fail(&ctx->sched, id, task.chunk_idx, task.is_hedge);
+			dl_sched_fail(&ctx->sched, id, cur.chunk_idx, cur.is_hedge);
+			/* the queued request died with the socket */
+			if (have_nxt) dl_sched_fail(&ctx->sched, id, nxt.chunk_idx, 0);
 			if (ctx->sched.failed) sceKernelSetEventFlag(ctx->write_evf, 1);
 			sceKernelSetEventFlag(ctx->work_evf, (1u << DL_MAX_WORKERS) - 1u);
+			have_nxt = 0;
 		}
 		sceKernelUnlockMutex(ctx->lock, 1);
+
+		have_cur = have_nxt;
+		piped = have_nxt;
+		if (have_nxt) cur = nxt;
 	}
 
 	if (st) daemon_http_close(st);

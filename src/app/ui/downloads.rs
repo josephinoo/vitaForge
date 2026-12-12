@@ -336,11 +336,17 @@ fn apply(c: &mut Cache, mut rows: Vec<BgDownloadRow>) {
         for row in &mut rows {
             let mut speed = 0.0;
             let mut grew_at = None;
+            let mut anchor = (now, row.done_bytes);
             if let Some(&(at, bytes, old, grew)) = c.seen.get(&row.key) {
-                let dt = now.duration_since(at).as_secs_f64();
-                let inst = if dt > 0.2 { row.done_bytes.saturating_sub(bytes) as f64 / dt } else { old };
-                speed = if old > 0.0 { old * 0.6 + inst * 0.4 } else { inst };
-                grew_at = if row.done_bytes > bytes { Some(now) } else { grew };
+                if row.done_bytes > bytes {
+                    let inst = (row.done_bytes - bytes) as f64 / now.duration_since(at).as_secs_f64().max(0.2);
+                    speed = if old > 0.0 { old * 0.6 + inst * 0.4 } else { inst };
+                    grew_at = Some(now);
+                } else if row.done_bytes == bytes {
+                    // the plugin saves .state every 2 s and this reads every 1 s: an unchanged read is
+                    // no sample, so keep the speed and measure the next growth from the last one
+                    (speed, grew_at, anchor) = (old, grew, (at, bytes));
+                }
             }
             // SceDownload leaves an error code in d0.pdb while it retries a slow link; bytes still
             // arriving in the last 30 s mean it is downloading, whatever that code says
@@ -351,8 +357,10 @@ fn apply(c: &mut Cache, mut rows: Vec<BgDownloadRow>) {
                 row.active = row.id.is_some();
             }
             let moving = row.tone == Tone::Busy && row.section == Section::Active;
-            row.speed = (moving && speed >= 1.0).then_some(speed as u64);
-            seen.insert(row.key.clone(), (now, row.done_bytes, if moving { speed } else { 0.0 }, grew_at));
+            // nothing for 6 s (three missed saves): a stale speed would promise a wrong ETA
+            let fresh = grew_at.is_some_and(|t| now.duration_since(t) < Duration::from_secs(6));
+            row.speed = (moving && fresh && speed >= 1.0).then_some(speed as u64);
+            seen.insert(row.key.clone(), (anchor.0, anchor.1, if moving { speed } else { 0.0 }, grew_at));
         }
         rows.sort_by_key(|r| r.section as u8);
         c.seen = seen;
@@ -769,5 +777,42 @@ mod tests {
         let s = QueueSummary { active: 2, failed: 1, finished: 0, progress: Some(0.4) };
         assert_eq!(s.label(Language::English), "2 active · 40% · 1 failed");
         assert_eq!(QueueSummary::default().label(Language::Spanish), "Descargas");
+    }
+
+
+    fn moving_row(done: u64) -> BgDownloadRow {
+        BgDownloadRow {
+            key: "k".into(),
+            id: Some("k".into()),
+            title: "t".into(),
+            phase: "dl-phase-downloading",
+            fraction: None,
+            done_bytes: done,
+            total_bytes: 100 << 20,
+            detail: String::new(),
+            active: true,
+            paused: false,
+            ready_vpk: None,
+            launch: None,
+            folder: None,
+            section: Section::Active,
+            tone: Tone::Busy,
+            speed: None,
+        }
+    }
+
+    #[test]
+    fn speed_survives_unchanged_reads_and_hides_when_stalled() {
+        let mut c = Cache { at: None, busy: false, dirty: false, rows: Vec::new(), seen: HashMap::new() };
+        c.seen.insert("k".into(), (Instant::now() - Duration::from_secs(2), 0, 0.0, None));
+        apply(&mut c, vec![moving_row(2 << 20)]); // 2 MiB in 2 s
+        let first = c.rows[0].speed.expect("speed after growth");
+        assert!((900_000..1_200_000).contains(&first), "{first}");
+        apply(&mut c, vec![moving_row(2 << 20)]); // read between two plugin saves
+        assert_eq!(c.rows[0].speed, Some(first));
+        let (at, bytes, speed, _) = c.seen["k"];
+        c.seen.insert("k".into(), (at, bytes, speed, Some(Instant::now() - Duration::from_secs(7))));
+        apply(&mut c, vec![moving_row(2 << 20)]);
+        assert_eq!(c.rows[0].speed, None);
     }
 }

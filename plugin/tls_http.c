@@ -375,29 +375,15 @@ typedef struct {
     char nextUrl[2048];
 } OpenScratch;
 
-/* Sends one HTTP/1.1 request on an open stream and parses its response headers.
- * Returns: 1 = final response ready, 2 = 3xx redirect (outNextUrl filled), 0 = error. */
-static int http_roundtrip(DaemonHttpStream* s,
-                          const char* host,
-                          const char* path,
-                          const char* method,
-                          const char* rangeHdr,
-                          int keepAliveReq,
-                          int* outErr,
-                          int* outStatus,
-                          uint64_t* outContentLen,
-                          uint64_t* outTotalLen,
-                          char* outNextUrl,
-                          size_t outNextUrlCap) {
-    s->prePos = 0;
-    s->preLen = 0;
-    s->chunked = 0;
-    s->chunkRem = 0;
-    s->chunkEof = 0;
-    s->keepAlive = 0;
-    s->bodyRem = 0;
-    if (outNextUrl && outNextUrlCap > 0) outNextUrl[0] = '\0';
-
+/* Sends one HTTP/1.1 request on an open stream. Safe while an earlier body is still unread
+ * (pipelining): the TLS buffer is bidirectional. Returns 1 on success. */
+static int http_send_req(DaemonHttpStream* s,
+                         const char* host,
+                         const char* path,
+                         const char* method,
+                         const char* rangeHdr,
+                         int keepAliveReq,
+                         int* outErr) {
     int isIaHost = (find_ci(host, "archive.org") != NULL);
     const char* uaStr = isIaHost ? "internetarchive/4.1.0 (VitaForge)" : "VitaForge";
     const char* connStr = keepAliveReq ? "keep-alive" : "close";
@@ -452,12 +438,41 @@ static int http_roundtrip(DaemonHttpStream* s,
         if (outErr) *outErr = s->isTls ? -(1000 + br_ssl_engine_last_error(&s->sc.eng)) : -14;
         return 0;
     }
+    return 1;
+}
 
+/* Parses the next response's headers on the stream.
+ * Returns: 1 = final response ready, 2 = 3xx redirect (outNextUrl filled), 0 = error. */
+static int http_read_resp(DaemonHttpStream* s,
+                          const char* rangeHdr,
+                          int keepAliveReq,
+                          int* outErr,
+                          int* outStatus,
+                          uint64_t* outContentLen,
+                          uint64_t* outTotalLen,
+                          char* outNextUrl,
+                          size_t outNextUrlCap) {
     char hdrBuf[4096];
-    size_t hdrLen = 0;
-    const char* hdrEnd = NULL;
+    /* bytes read past the previous body are the start of this response (pipelined short body) */
+    size_t hdrLen = s->preLen - s->prePos;
+    if (hdrLen >= sizeof(hdrBuf)) {
+        if (outErr) *outErr = -19;
+        return 0;
+    }
+    sceClibMemcpy(hdrBuf, s->preBuf + s->prePos, hdrLen);
+    hdrBuf[hdrLen] = '\0';
+    s->prePos = 0;
+    s->preLen = 0;
+    s->chunked = 0;
+    s->chunkRem = 0;
+    s->chunkEof = 0;
+    s->keepAlive = 0;
+    s->bodyRem = 0;
+    if (outNextUrl && outNextUrlCap > 0) outNextUrl[0] = '\0';
+
+    const char* hdrEnd = hdrLen ? strstr(hdrBuf, "\r\n\r\n") : NULL;
     int skipping = 0;
-    for (;;) {
+    while (!hdrEnd) {
         if (hdrLen + 1 >= sizeof(hdrBuf)) {
             size_t kept = keep_needed_headers(hdrBuf, hdrLen);
             if (kept == hdrLen) {
@@ -484,7 +499,6 @@ static int http_roundtrip(DaemonHttpStream* s,
         }
         hdrBuf[hdrLen] = '\0';
         hdrEnd = strstr(hdrBuf, "\r\n\r\n");
-        if (hdrEnd) break;
     }
     if (!hdrEnd) {
         if (outErr) *outErr = s->isTls ? -(2000 + br_ssl_engine_last_error(&s->sc.eng)) : -15;
@@ -556,6 +570,26 @@ static int http_roundtrip(DaemonHttpStream* s,
     return 1;
 }
 
+/* One request + its response headers. A fresh request drops any stale read-ahead. */
+static int http_roundtrip(DaemonHttpStream* s,
+                          const char* host,
+                          const char* path,
+                          const char* method,
+                          const char* rangeHdr,
+                          int keepAliveReq,
+                          int* outErr,
+                          int* outStatus,
+                          uint64_t* outContentLen,
+                          uint64_t* outTotalLen,
+                          char* outNextUrl,
+                          size_t outNextUrlCap) {
+    s->prePos = 0;
+    s->preLen = 0;
+    if (!http_send_req(s, host, path, method, rangeHdr, keepAliveReq, outErr)) return 0;
+    return http_read_resp(s, rangeHdr, keepAliveReq, outErr, outStatus, outContentLen, outTotalLen,
+                          outNextUrl, outNextUrlCap);
+}
+
 static DaemonHttpStream* open_ex_internal(const char* url,
                                           const char* method,
                                           const char* rangeHdr,
@@ -603,8 +637,9 @@ static DaemonHttpStream* open_ex_internal(const char* url,
 
         int sndTo = 15 * 1000 * 1000;
         int rcvTo = 30 * 1000 * 1000;
-        /* Keep-alive parallel workers share SceShell's SceNet pool: 3 x 64K stays below 1 x 256K */
-        int rcvBuf = keepAliveReq ? (64 * 1024) : (256 * 1024);
+        /* Keep-alive parallel workers share SceShell's SceNet pool: 3 x 128K stays below the old 3 x 256K,
+         * and two pipelined 128K chunks need ~rate x RTT (~150 KB at 150 ms) of window per socket */
+        int rcvBuf = keepAliveReq ? (128 * 1024) : (256 * 1024);
         int sndBuf = keepAliveReq ? (16 * 1024) : (64 * 1024);
         int noDelay = 1;
         sceNetSetsockopt(sock, SCE_NET_SOL_SOCKET, SCE_NET_SO_SNDTIMEO, &sndTo, sizeof(sndTo));
@@ -667,6 +702,10 @@ static DaemonHttpStream* open_ex_internal(const char* url,
                 BR_TLS_RSA_WITH_AES_128_CBC_SHA
             };
             br_ssl_engine_set_suites(&s->sc.eng, kFastSuites, sizeof(kFastSuites) / sizeof(kFastSuites[0]));
+            /* Table AES (~2x aes_ct on Cortex-A9) for servers that impose AES-GCM (archive.org front):
+             * constant time buys nothing here, the files are public and the chain is not verified */
+            br_ssl_engine_set_aes_ctr(&s->sc.eng, &br_aes_big_ctr_vtable);
+            br_ssl_engine_set_aes_cbc(&s->sc.eng, &br_aes_big_cbcenc_vtable, &br_aes_big_cbcdec_vtable);
             br_ssl_engine_set_x509(&s->sc.eng, &s->x509.vtable);
             br_ssl_engine_set_buffer(&s->sc.eng, s->iobuf, sizeof(s->iobuf), 1);
 
@@ -738,6 +777,28 @@ DaemonHttpStream* daemon_http_open_ex(const char* url,
                             outContentLen, outTotalLen, outFinalUrl, outFinalUrlCap);
 }
 
+/* url's path when it is on the stream's scheme, host and port; NULL otherwise. No allocation. */
+static const char* same_origin_path(const DaemonHttpStream* s, const char* url) {
+    const char* p = NULL;
+    int isTls = 0;
+    uint16_t port = 80;
+    if (strncmp(url, "https://", 8) == 0) { isTls = 1; port = 443; p = url + 8; }
+    else if (strncmp(url, "http://", 7) == 0) { p = url + 7; }
+    if (!p) return NULL;
+    const char* slash = strchr(p, '/');
+    const char* hostEnd = slash ? slash : (p + strlen(p));
+    const char* colon = NULL;
+    for (const char* q = p; q < hostEnd; ++q) if (*q == ':') colon = q;
+    size_t hlen = colon ? (size_t)(colon - p) : (size_t)(hostEnd - p);
+    if (colon && colon + 1 < hostEnd) {
+        uint64_t pt = parse_u64(colon + 1);
+        if (pt > 0 && pt <= 65535) port = (uint16_t)pt;
+    }
+    if (isTls != s->isTls || port != s->port || hlen != strlen(s->host) || memcmp(p, s->host, hlen) != 0)
+        return NULL;
+    return slash ? slash : "/";
+}
+
 int daemon_http_range_reuse(DaemonHttpStream** sp,
                             const char* url,
                             const char* rangeHdr,
@@ -751,33 +812,16 @@ int daemon_http_range_reuse(DaemonHttpStream** sp,
 
     if (*sp && (*sp)->keepAlive && (*sp)->bodyRem == 0) {
         /* Zero heap allocations on the hot keep-alive reuse path (avoids SceSysmem memblock thrashing) */
-        const char* p = NULL;
-        int isTls = 0;
-        uint16_t port = 80;
-        if (strncmp(url, "https://", 8) == 0) { isTls = 1; port = 443; p = url + 8; }
-        else if (strncmp(url, "http://", 7) == 0) { isTls = 0; port = 80; p = url + 7; }
-        if (p) {
-            const char* slash = strchr(p, '/');
-            const char* hostEnd = slash ? slash : (p + strlen(p));
-            const char* colon = NULL;
-            for (const char* q = p; q < hostEnd; ++q) if (*q == ':') colon = q;
-            size_t hlen = colon ? (size_t)(colon - p) : (size_t)(hostEnd - p);
-            if (colon && colon + 1 < hostEnd) {
-                uint64_t pt = parse_u64(colon + 1);
-                if (pt > 0 && pt <= 65535) port = (uint16_t)pt;
-            }
-            const char* path = slash ? slash : "/";
-            if (isTls == (*sp)->isTls && port == (*sp)->port &&
-                hlen == strlen((*sp)->host) && memcmp(p, (*sp)->host, hlen) == 0) {
-                int st = 0, err = 0;
-                uint64_t cl = 0, tot = 0;
-                int rt = http_roundtrip(*sp, (*sp)->host, path, "GET", rangeHdr, 1,
-                                        &err, &st, &cl, &tot, NULL, 0);
-                if (rt == 1 && st == 206) {
-                    if (outStatus) *outStatus = st;
-                    if (outContentLen) *outContentLen = cl;
-                    return 1;
-                }
+        const char* path = same_origin_path(*sp, url);
+        if (path) {
+            int st = 0, err = 0;
+            uint64_t cl = 0, tot = 0;
+            int rt = http_roundtrip(*sp, (*sp)->host, path, "GET", rangeHdr, 1,
+                                    &err, &st, &cl, &tot, NULL, 0);
+            if (rt == 1 && st == 206) {
+                if (outStatus) *outStatus = st;
+                if (outContentLen) *outContentLen = cl;
+                return 1;
             }
         }
         daemon_http_close(*sp);
@@ -797,6 +841,25 @@ int daemon_http_range_reuse(DaemonHttpStream** sp,
         *sp = NULL;
     }
     return 0;
+}
+
+int daemon_http_pipe_send(DaemonHttpStream* s, const char* url, const char* rangeHdr) {
+    if (!s || !s->keepAlive || !url || !rangeHdr || !rangeHdr[0]) return 0;
+    const char* path = same_origin_path(s, url);
+    int err = 0;
+    return path && http_send_req(s, s->host, path, "GET", rangeHdr, 1, &err);
+}
+
+int daemon_http_pipe_next(DaemonHttpStream* s, const char* rangeHdr, int* outStatus, uint64_t* outContentLen) {
+    if (outStatus) *outStatus = 0;
+    if (outContentLen) *outContentLen = 0;
+    if (!s || !s->keepAlive || s->bodyRem != 0) return 0;
+    int err = 0, st = 0;
+    uint64_t cl = 0, tot = 0;
+    int rt = http_read_resp(s, rangeHdr, 1, &err, &st, &cl, &tot, NULL, 0);
+    if (outStatus) *outStatus = st;
+    if (outContentLen) *outContentLen = cl;
+    return rt == 1 && st == 206;
 }
 
 DaemonHttpStream* daemon_http_open(const char* url,
@@ -850,6 +913,8 @@ int daemon_http_read(DaemonHttpStream* s, void* buf, size_t len) {
 }
 
 int daemon_http_sock(const DaemonHttpStream* s) { return s ? s->sock : -1; }
+
+int daemon_http_keep_alive(const DaemonHttpStream* s) { return s && s->keepAlive; }
 
 void daemon_http_close(DaemonHttpStream* s) {
     if (!s) return;

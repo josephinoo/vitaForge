@@ -29,7 +29,7 @@ static uint32_t chunk_len(const dl_sched_t *s, uint64_t idx)
 	return rem > s->chunk_sz ? s->chunk_sz : (uint32_t)rem;
 }
 
-int dl_sched_take(dl_sched_t *s, int worker_id, uint64_t now_us, dl_task_t *out)
+int dl_sched_take(dl_sched_t *s, int worker_id, uint64_t now_us, int allow_hedge, dl_task_t *out)
 {
 	if (s->failed || s->next_write >= s->total_chunks) return -1;
 	if (worker_id < 0 || worker_id >= DL_MAX_WORKERS) return 0;
@@ -79,7 +79,7 @@ int dl_sched_take(dl_sched_t *s, int worker_id, uint64_t now_us, dl_task_t *out)
 
 	/* 3. Work-conserving hedge (LÆDGE, NSDI '21): only when no forward chunk is available
 	 * and next_write has been head-of-line blocking for >= DL_HEDGE_US. */
-	if (s->next_write < s->next_assign && s->hedge_buf_worker < 0) {
+	if (allow_hedge && s->next_write < s->next_assign && s->hedge_buf_worker < 0) {
 		dl_slot_t *head = &s->slots[s->next_write % DL_WIN_SLOTS];
 		if (head->chunk_idx == s->next_write &&
 		    head->state == DL_SLOT_INFLIGHT &&
