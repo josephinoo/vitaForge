@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 pub const MAX_BYTES: u64 = 100 * 1024 * 1024;
 /// Evict down to this share of the cap, so a full cache doesn't delete on every insert.
 const LOW_WATER_PERCENT: u64 = 90;
-const SAVE_EVERY: u32 = 25;
+/// Rewrite `lru.txt` at most this often: every disk read is a change, and saving every
+/// 25 of them kept rewriting it (under the index lock) while scrolling.
+const SAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 const INDEX_FILE: &str = "lru.txt";
 
 #[derive(Clone, Copy, Default)]
@@ -22,6 +24,7 @@ pub struct DiskLru {
     total: u64,
     clock: u64,
     unsaved: u32,
+    last_save: Option<std::time::Instant>,
 }
 
 /// Disk work left over after a change; run it once the index lock is released.
@@ -38,7 +41,13 @@ impl Pending {
             let _ = std::fs::remove_file(path);
         }
         if let Some((path, text)) = self.save {
-            let _ = std::fs::write(path, text);
+            // a crash mid-write must not leave a torn index: write aside, then swap in
+            // (ux0 won't rename over an existing file, so remove it first)
+            let tmp = path.with_extension("tmp");
+            if std::fs::write(&tmp, text).is_ok() {
+                let _ = std::fs::remove_file(&path);
+                let _ = std::fs::rename(&tmp, &path);
+            }
         }
     }
 }
@@ -48,16 +57,28 @@ pub fn file_path(dir: &Path, digest: &str) -> Option<PathBuf> {
     (digest.len() == 32).then(|| dir.join(&digest[..2]).join(&digest[2..]))
 }
 
+/// `lru.txt` lines: `<digest> <used> <size>` (older files have no size).
+fn parse_index(text: &str) -> impl Iterator<Item = (String, u64, Option<u64>)> + '_ {
+    text.lines().filter_map(|line| {
+        let mut parts = line.split(' ');
+        let digest = parts.next()?;
+        let used = parts.next()?.parse().ok()?;
+        let size = parts.next().and_then(|s| s.parse().ok());
+        (digest.len() == 32).then(|| (digest.to_owned(), used, size))
+    })
+}
+
+/// The saved index alone (one file read, no directory walk), for entries that carry their
+/// size. Loaded before the first frame so cached icons aren't fetched again while `scan` runs.
+pub fn read_index(dir: &Path) -> Vec<(String, u64, u64)> {
+    let text = std::fs::read_to_string(dir.join(INDEX_FILE)).unwrap_or_default();
+    parse_index(&text).filter_map(|(digest, used, size)| Some((digest, size?, used))).collect()
+}
+
 /// Every cached file with its size, plus the saved recency of each.
 pub fn scan(dir: &Path) -> Vec<(String, u64, u64)> {
-    let saved: HashMap<String, u64> = std::fs::read_to_string(dir.join(INDEX_FILE))
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| {
-            let (digest, used) = line.split_once(' ')?;
-            Some((digest.to_owned(), used.parse().ok()?))
-        })
-        .collect();
+    let text = std::fs::read_to_string(dir.join(INDEX_FILE)).unwrap_or_default();
+    let saved: HashMap<String, u64> = parse_index(&text).map(|(digest, used, _)| (digest, used)).collect();
     let mut found = Vec::new();
     for folder in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let prefix = folder.file_name().to_string_lossy().into_owned();
@@ -79,7 +100,7 @@ pub fn scan(dir: &Path) -> Vec<(String, u64, u64)> {
 
 impl DiskLru {
     pub fn new(dir: impl Into<PathBuf>, max: u64) -> Self {
-        Self { dir: dir.into(), max, entries: HashMap::new(), total: 0, clock: 0, unsaved: 0 }
+        Self { dir: dir.into(), max, entries: HashMap::new(), total: 0, clock: 0, unsaved: 0, last_save: None }
     }
 
     /// Adds what `scan` found; entries touched while it ran keep their newer state.
@@ -142,9 +163,11 @@ impl DiskLru {
             }
         }
         self.unsaved += changes;
-        if self.unsaved >= SAVE_EVERY || !pending.delete.is_empty() {
+        let due = self.last_save.is_none_or(|t| t.elapsed() >= SAVE_INTERVAL);
+        if (self.unsaved > 0 && due) || !pending.delete.is_empty() {
             self.unsaved = 0;
-            let text = self.entries.iter().map(|(d, e)| format!("{d} {}\n", e.used)).collect();
+            self.last_save = Some(std::time::Instant::now());
+            let text = self.entries.iter().map(|(d, e)| format!("{d} {} {}\n", e.used, e.size)).collect();
             pending.save = Some((self.dir.join(INDEX_FILE), text));
         }
         pending
@@ -184,6 +207,10 @@ mod tests {
         let mut reloaded = DiskLru::new(&dir, 150);
         reloaded.load(scan(&dir)).run();
         assert!(reloaded.contains(&digest('d')) && !reloaded.contains(&digest('a')));
+
+        // The index alone (no directory walk) knows the files and their sizes.
+        let index = read_index(&dir);
+        assert!(index.iter().any(|(d, size, _)| *d == digest('d') && *size == 100));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

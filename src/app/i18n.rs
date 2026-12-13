@@ -1215,6 +1215,38 @@ mod tests {
             .collect()
     }
     #[test]
+    /// A literal `tr("id")` / `tr_args("id", ..)` whose id the English ftl lacks panics at runtime
+    /// (the detail page crashed on `detail-title-id` after a merge took master's ftl files).
+    fn every_literal_id_in_the_code_exists() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let english = ids(EN_US_FTL);
+        let mut files = Vec::new();
+        walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        let mut missing = Vec::new();
+        for f in files {
+            let text = std::fs::read_to_string(&f).unwrap();
+            for pat in [".tr(\"", ".tr_args(\""] {
+                for (at, _) in text.match_indices(pat) {
+                    let rest = &text[at + pat.len()..];
+                    let id = &rest[..rest.find('"').unwrap_or(0)];
+                    if !id.is_empty() && !english.contains(&id) {
+                        missing.push(format!("{}: {id}", f.display()));
+                    }
+                }
+            }
+        }
+        assert!(missing.is_empty(), "ids missing from en-US.ftl: {missing:#?}");
+    }
+    #[test]
     fn every_language_translates_every_message() {
         let english = ids(EN_US_FTL);
         for (locale, ftl) in [("es-ES", ES_ES_FTL), ("fr-FR", FR_FR_FTL), ("it-IT", IT_IT_FTL), ("pt-PT", PT_PT_FTL)] {

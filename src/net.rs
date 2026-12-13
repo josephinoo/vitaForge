@@ -1,5 +1,6 @@
 use std::sync::OnceLock;
 use std::time::Duration;
+mod dns;
 #[cfg(test)]
 mod runtime_tests;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -16,11 +17,26 @@ pub fn client() -> reqwest::Client {
                 .read_timeout(READ_TIMEOUT)
                 .pool_max_idle_per_host(8)
                 .tcp_keepalive(Duration::from_secs(60))
+                .dns_resolver(std::sync::Arc::new(dns::Dns))
                 .use_preconfigured_tls(tls_config())
                 .build()
                 .expect("failed to build the shared http client")
         })
         .clone()
+}
+
+/// Brings SceNet up once, on the main thread, before any worker can race it: newlib's lazy
+/// _vita_net_init marks itself done before sceNetInit returns, so a second thread opening a
+/// socket meanwhile ran on an uninitialised stack.
+#[cfg(target_os = "vita")]
+pub fn init() {
+    unsafe extern "C" {
+        fn _vita_net_init() -> i32;
+    }
+    let r = unsafe { _vita_net_init() };
+    if r < 0 {
+        crate::install::log_file(&format!("net init failed: 0x{:08x}", r as u32));
+    }
 }
 
 /// False only when the console says the link is down; any query failure counts as online.

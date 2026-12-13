@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const BUNDLED_PATH: &str = "app0:plugins/vitaforge_bg.suprx";
 pub const INSTALLED_PATH: &str = "ur0:tai/vitaforge_bg.suprx";
+/// Loaded by vitaforge_bg itself (not listed in config.txt): the game's icon on the progress bar.
+const ICON_INSTALLED: &str = "ur0:tai/vitaforge_icon.suprx";
 const SECTION: &str = "*main";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,11 +38,16 @@ pub fn status() -> PluginStatus {
     let stale = c.0.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)) || INVALIDATED.swap(false, Ordering::Relaxed);
     if stale && !c.2 {
         c.2 = true;
-        std::thread::spawn(move || {
+        let refresh = move || {
             let fresh = compute();
             let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
             *c = (Some(Instant::now()), fresh, false);
-        });
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(refresh);
+        } else {
+            std::thread::spawn(refresh);
+        }
     }
     c.1
 }
@@ -58,7 +65,7 @@ fn compute() -> PluginStatus {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let installed = Path::new(INSTALLED_PATH).exists();
-    if installed && bundled_differs() {
+    if installed && (differs(BUNDLED_PATH, INSTALLED_PATH)) {
         return PluginStatus::UpdateAvailable;
     }
     if bg_jobs::native_ready(queue_dir, now) {
@@ -70,14 +77,35 @@ fn compute() -> PluginStatus {
     PluginStatus::NotInstalled
 }
 
-fn bundled_differs() -> bool {
-    let Ok(bundled) = std::fs::read(BUNDLED_PATH) else {
+fn differs(bundled: &str, installed: &str) -> bool {
+    use std::io::Read;
+    let Ok(mut bundled) = std::fs::File::open(bundled) else {
         return false;
     };
-    let Ok(installed) = std::fs::read(INSTALLED_PATH) else {
+    let Ok(mut installed) = std::fs::File::open(installed) else {
         return true;
     };
-    bundled != installed
+    if let (Ok(bm), Ok(im)) = (bundled.metadata(), installed.metadata()) {
+        if bm.len() != im.len() {
+            return true;
+        }
+    }
+    let mut buf_a = [0u8; 4096];
+    let mut buf_b = [0u8; 4096];
+    loop {
+        let Ok(na) = bundled.read(&mut buf_a) else {
+            return false;
+        };
+        let Ok(nb) = installed.read(&mut buf_b) else {
+            return true;
+        };
+        if na != nb || buf_a[..na] != buf_b[..nb] {
+            return true;
+        }
+        if na == 0 {
+            return false;
+        }
+    }
 }
 
 /// Copies `app0:assets/plugins/vitaforge_bg.suprx` to `ur0:tai/vitaforge_bg.suprx`
@@ -110,6 +138,9 @@ pub fn install_or_update() -> Result<()> {
         return Err(err).context("couldn't update taiHEN config.txt");
     }
     tai::verify::commit_all(vec![swap]);
+    // vitaforge_icon.suprx (icon swap inside SceShell) crashed the shell (C2-12828-1,
+    // 2026-12-07): removed for good, so delete any copy an earlier build left
+    let _ = std::fs::remove_file(ICON_INSTALLED);
     super::log_file("Installed/updated vitaforge_bg.suprx under *main");
     Ok(())
 }
@@ -131,6 +162,7 @@ pub fn uninstall() -> Result<()> {
         Ok(())
     });
     let _ = std::fs::remove_file(INSTALLED_PATH);
+    let _ = std::fs::remove_file(ICON_INSTALLED);
     super::log_file("Uninstalled vitaforge_bg.suprx");
     Ok(())
 }

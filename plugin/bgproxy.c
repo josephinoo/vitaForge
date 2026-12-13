@@ -98,10 +98,30 @@ int bg_peek(const char *qdir, const char *id, char *buf, int cap,
 	plat_close(fd);
 	if (n <= 0) return -1;
 	buf[n] = 0;
-	if (!kv_get(buf, "bgdl", t, sizeof(t)) || t[0] != '1') return -1;
+	if (!kv_get(buf, "bgdl", t, sizeof(t)) || (t[0] != '1' && t[0] != '2')) return -1;
+	int mode = t[0] == '2' ? BG_MIRROR : 0;
 	if (!kv_get(buf, "url", url, url_cap) || !kv_get(buf, "dest", dest, dest_cap)) return -1;
 	*size = 0;
 	if (kv_get(buf, "size", t, sizeof(t))) num(t, size);
+	if (mode) *size = MIRROR_SIZE;
+	return mode;
+}
+
+int bg_mirror_target(const char *state, uint64_t *target)
+{
+	char t[32];
+	uint64_t dl = 0, tot = 0, xd = 0, xt = 0;
+	if (!kv_get(state, "status", t, sizeof(t))) return 0; /* not started yet */
+	if (!strcmp(t, "completed")) { *target = MIRROR_SIZE; return 1; }
+	if (!strcmp(t, "failed") || !strcmp(t, "cancelled")) return -1;
+	if (kv_get(state, "downloaded", t, sizeof(t))) num(t, &dl);
+	if (kv_get(state, "total", t, sizeof(t))) num(t, &tot);
+	if (kv_get(state, "extract_done", t, sizeof(t))) num(t, &xd);
+	if (kv_get(state, "extract_total", t, sizeof(t))) num(t, &xt);
+	/* per-mille: download is 0-900, install/extract 900-1000 */
+	uint64_t pm = tot ? (dl >= tot ? 900 : dl * 900 / tot) : 0;
+	if (xt) pm = 900 + (xd >= xt ? 100 : xd * 100 / xt);
+	*target = (MIRROR_SIZE - MIRROR_RESERVE) * pm / 1000;
 	return 0;
 }
 
@@ -118,15 +138,26 @@ static void claim_cb(const char *name, void *u)
 	c->found = 1;
 }
 
-int bg_claim(const char *qdir, const char *dir)
+int bg_claim(const char *qdir, const char *dir, char *id_out, int id_cap)
 {
 	static char buf[4096], url[1024], dest[512];
 	claim_t c = { { 0 }, { 0 }, 0 };
 	char from[600];
 	uint64_t size;
 	if (plat_list(dir, claim_cb, &c) || !c.found) return 0;
-	if (bg_peek(qdir, c.id, buf, sizeof(buf), url, sizeof(url), dest, sizeof(dest), &size)) return 0;
+	int mode = bg_peek(qdir, c.id, buf, sizeof(buf), url, sizeof(url), dest, sizeof(dest), &size);
+	if (mode < 0) return 0;
 	if (cat3(from, sizeof(from), dir, "/", c.name)) return 0;
+	if (id_out && strlen(c.id) < (size_t)id_cap) memcpy(id_out, c.id, strlen(c.id) + 1);
+	if (mode == BG_MIRROR) {
+		/* progress-only card: the worker already installed the real file */
+		plat_remove(from);
+		if (!cat3(from, sizeof(from), qdir, c.id, ".folder")) {
+			int fd = plat_open(from, PLAT_W);
+			if (fd >= 0) { plat_write(fd, dir, (uint32_t)strlen(dir)); plat_close(fd); }
+		}
+		return BG_MIRROR;
+	}
 	/* a short file is a broken download: leave the shell's error in place */
 	if (size && (uint64_t)plat_file_size(from) != size) {
 		plat_log("claim short file kb", plat_file_size(from) >> 10);

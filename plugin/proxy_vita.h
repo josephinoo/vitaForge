@@ -4,4 +4,6 @@
 int proxy_start(const char *qdir);  /* >= 0 ok */
 int hook_start(const char *qdir);   /* 1 hooked, 0 unsupported firmware or failed */
 void hook_stop(void);
+/* plugin.c: wake the idle worker now (VitaForge sends GET /kick after queueing or controlling a job) */
+void bg_kick(void);
 #endif

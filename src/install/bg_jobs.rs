@@ -12,7 +12,7 @@ pub const QUEUE_DIR: &str = "ux0:data/vitaforge/bg";
 /// Loopback port the plugin serves native-bar downloads on (`proxy_vita.h`).
 pub const PROXY_PORT: u16 = 19851;
 /// The plugin is considered running if its heartbeat is newer than this.
-const ALIVE_SECS: u64 = 30;
+const ALIVE_SECS: u64 = 330; // idle plugin heartbeats every 5 min (plugin.c); the proxy ping is checked first
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -103,6 +103,25 @@ fn one_line(value: &str) -> Result<&str> {
     Ok(value)
 }
 
+/// Words the plugin puts in its notifications, in the app's language (plugin worker.c load_strings).
+pub fn write_strings(lang: crate::app::i18n::Language) {
+    let keys = [
+        ("downloading", "dl-phase-downloading"),
+        ("installing", "dl-phase-installing"),
+        ("installed", "dl-phase-installed"),
+        ("ready", "bg-open-to-install"),
+        ("paused", "dl-phase-paused"),
+        ("cancelled", "dl-phase-cancelled"),
+        ("failed", "dl-phase-failed"),
+        ("pause_q", "bg-pause-question"),
+    ];
+    let body: String = keys.iter().map(|(key, id)| format!("{key}={}\n", lang.tr(id).replace('\n', " "))).collect();
+    let target = Path::new(QUEUE_DIR).join("strings.txt");
+    let _ = std::fs::create_dir_all(QUEUE_DIR);
+    let _ = std::fs::remove_file(&target); // ux0 won't rename over an existing file
+    let _ = write_atomic(&target, &body);
+}
+
 fn path(dir: &Path, id: &str, ext: &str) -> PathBuf {
     dir.join(format!("{id}.{ext}"))
 }
@@ -115,34 +134,68 @@ fn write_atomic(target: &Path, body: &str) -> Result<()> {
 }
 
 /// Queues a job; returns its id. The plugin picks it up within ~2 s.
-#[allow(dead_code)]
-pub fn enqueue(dir: &Path, job: &Job) -> Result<String> {
-    enqueue_with(dir, job, false)
+/// SceShell draws notification icons from ux0:bgdl/ (PSVitaHub's path); one under
+/// ux0:data showed another app's logo on device (2026-12-05). Mirrors plugin worker.c job_icon().
+fn notice_icon(id: &str) -> String {
+    format!("ux0:bgdl/vitaforge_{id}.png")
 }
+
+fn stage_icon(dir: &Path, id: &str) {
+    let _ = std::fs::copy("ux0:data/vitaforge/bgdl_icon.png", path(dir, id, "png"));
+    let _ = std::fs::copy("ux0:data/vitaforge/bgdl_icon.png", notice_icon(id));
+}
+
 
 /// Queues a job whose bytes the native download bar fetches; returns the id and the
 /// loopback URL to hand to SceDownload. The size is required: the proxy announces it.
 pub fn enqueue_native(dir: &Path, job: &Job) -> Result<(String, String)> {
     anyhow::ensure!(job.size > 0, "a native-bar download needs its size");
-    let id = enqueue_with(dir, job, true)?;
+    let id = enqueue_with(dir, job, 1)?;
+    // Per-job notification icon: the shared staged icon is overwritten by the next enqueue.
+    stage_icon(dir, &id);
     let url = format!("http://127.0.0.1:{PROXY_PORT}/dl/{id}.jpg");
     Ok((id, url))
 }
 
+/// Size of the stand-in file old progress-only LiveArea cards downloaded (plugin bgproxy.h MIRROR_SIZE).
+pub const MIRROR_SIZE: u64 = 1024 * 1024;
+
+/// Queues a job the plugin downloads itself; it shows its own progress notification
+/// (real size, no LiveArea card). Returns the id.
+pub fn enqueue(dir: &Path, job: &Job) -> Result<String> {
+    let id = enqueue_with(dir, job, 0)?;
+    stage_icon(dir, &id);
+    Ok(id)
+}
+
 /// Removes every file of job `id` (job, plugin state, native-bar folder record).
 pub fn forget(dir: &Path, id: &str) {
-    for ext in ["job", "state", "folder", "ctl"] {
+    for ext in ["job", "state", "folder", "ctl", "png", "entry"] {
         let _ = std::fs::remove_file(path(dir, id, ext));
     }
+    let _ = std::fs::remove_file(notice_icon(id));
 }
 
 /// Forgets a job that SceDownload refused.
 pub fn discard(dir: &Path, id: &str) {
     let _ = std::fs::remove_file(path(dir, id, "job"));
+    let _ = std::fs::remove_file(path(dir, id, "png"));
+    let _ = std::fs::remove_file(notice_icon(id));
 }
 
 /// Clock-independent loopback handshake to verify `vitaforge_bg.suprx` is listening.
 pub fn proxy_ping() -> bool {
+    proxy_get("/ping")
+}
+
+/// Wakes the plugin's idle worker so a new job or command is seen at once; the plugin
+/// sleeps until kicked (5 min safety timeout) instead of polling the queue.
+pub fn kick() {
+    #[cfg(target_os = "vita")]
+    let _ = proxy_get("/kick");
+}
+
+fn proxy_get(what: &str) -> bool {
     use std::io::{Read, Write};
     use std::net::{Ipv4Addr, SocketAddr, TcpStream};
     use std::time::Duration;
@@ -153,7 +206,7 @@ pub fn proxy_ping() -> bool {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
     if stream
-        .write_all(b"GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .write_all(format!("GET {what} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").as_bytes())
         .is_err()
     {
         return false;
@@ -178,9 +231,23 @@ pub fn native_ready(dir: &Path, now_unix: u64) -> bool {
     }
 }
 
-fn enqueue_with(dir: &Path, job: &Job, native: bool) -> Result<String> {
+/// Millisecond stamp, never repeated: "Update all" queues several jobs in the same millisecond,
+/// and two jobs sharing an id would overwrite each other's files.
+fn unique_id(now_ms: u64) -> u64 {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut last = LAST.load(std::sync::atomic::Ordering::Acquire);
+    loop {
+        let id = now_ms.max(last + 1);
+        match LAST.compare_exchange(last, id, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire) {
+            Ok(_) => return id,
+            Err(seen) => last = seen,
+        }
+    }
+}
+
+fn enqueue_with(dir: &Path, job: &Job, bgdl: u8) -> Result<String> {
     std::fs::create_dir_all(dir).with_context(|| format!("couldn't create {}", dir.display()))?;
-    let id = format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis());
+    let id = format!("{:x}", unique_id(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64));
     let body = format!(
         "url={}\ndest={}\nextract_to={}\nname={}\nmd5={}\nkind={}\nsize={}\noverwrite={}\ncreated={}\nbgdl={}\ntitle_id={}\n",
         one_line(&job.url)?,
@@ -196,10 +263,11 @@ fn enqueue_with(dir: &Path, job: &Job, native: bool) -> Result<String> {
         job.size,
         u8::from(job.overwrite),
         id,
-        u8::from(native),
+        bgdl,
         one_line(&job.title_id)?,
     );
     write_atomic(&path(dir, &id, "job"), &body)?;
+    kick();
     Ok(id)
 }
 
@@ -255,7 +323,9 @@ pub fn control(dir: &Path, id: &str, action: Control) -> Result<()> {
         Control::Cancel => "cancel",
     };
     // plain write: replacing an existing .ctl via rename isn't reliable on ux0, and it is 5 bytes
-    std::fs::write(path(dir, id, "ctl"), word).context("couldn't send the command to the background worker")
+    std::fs::write(path(dir, id, "ctl"), word).context("couldn't send the command to the background worker")?;
+    kick();
+    Ok(())
 }
 
 /// True if the plugin refreshed its heartbeat recently.
@@ -394,6 +464,14 @@ pub fn cleanup_orphaned_parts(queue_dir: &Path) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn job_ids_never_repeat_within_a_millisecond() {
+        let a = super::unique_id(1_000);
+        let b = super::unique_id(1_000);
+        let c = super::unique_id(999);
+        assert!(b > a && c > b, "same or earlier clock still moves forward: {a} {b} {c}");
+        assert!(super::unique_id(u64::MAX / 2) == u64::MAX / 2, "a later clock is used as is");
+    }
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
@@ -476,7 +554,7 @@ mod tests {
         assert!(!plugin_alive(&dir, 1000), "no heartbeat file");
         std::fs::write(dir.join("heartbeat"), "990").unwrap();
         assert!(plugin_alive(&dir, 1000));
-        assert!(!plugin_alive(&dir, 1100), "stale for 110 s");
+        assert!(!plugin_alive(&dir, 990 + ALIVE_SECS + 1), "stale past ALIVE_SECS");
         std::fs::write(dir.join("heartbeat"), "garbage").unwrap();
         assert!(!plugin_alive(&dir, 1000));
         let _ = std::fs::remove_dir_all(&dir);

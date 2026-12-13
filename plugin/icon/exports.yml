@@ -1,0 +1,16 @@
+VitaForgeIcon:
+  attributes: 0
+  process_image: false
+  imagemodule: false
+  version:
+    major: 1
+    minor: 0
+  main:
+    start: module_start
+    stop: module_stop
+  libraries:
+    VitaForgeIcon:
+      nid: 0x56464900
+      syscall: false
+      functions:
+        - vfi_set

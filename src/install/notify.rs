@@ -27,6 +27,9 @@ pub fn install_started(lang: crate::app::i18n::Language, title: &str) {
 pub fn install_finished(lang: crate::app::i18n::Language, title: &str) {
     send(&lang.tr_args("notify-installed", &[("title", title)]));
 }
+pub fn install_data_queued(lang: crate::app::i18n::Language, title: &str) {
+    send(&lang.tr_args("notify-data-queued", &[("title", title)]));
+}
 pub fn install_failed(lang: crate::app::i18n::Language, title: &str, reason: &str) {
     send(&lang.tr_args("notify-install-failed", &[("title", title), ("reason", reason)]));
 }

@@ -569,9 +569,9 @@ impl GlEguiPainter {
             }
             serviced_this_frame += 1;
             let outcome = if Self::is_hero_class_size(upload.size) {
-                self.try_upload_hero(texture_id, upload.size, &upload.pixels, &mut budget)
+                self.try_upload_hero(texture_id, upload.size, &upload.pixels, &mut budget, upload.attempts)
             } else if Self::is_icon_class_size(upload.size) {
-                self.try_upload_icon(texture_id, upload.size, &upload.pixels, &mut budget)
+                self.try_upload_icon(texture_id, upload.size, &upload.pixels, &mut budget, upload.attempts)
             } else {
                 self.upload(texture_id, upload.size, upload.pos, &upload.pixels, upload.attempts);
                 UploadOutcome::Done { created: true }
@@ -611,7 +611,7 @@ impl GlEguiPainter {
                     continue;
                 }
                 serviced_this_frame += 1;
-                match self.try_upload_hero(*texture_id, delta.image.size(), &scratch, &mut budget)
+                match self.try_upload_hero(*texture_id, delta.image.size(), &scratch, &mut budget, 0)
                 {
                     UploadOutcome::Done { created } => {
                         if created {
@@ -631,7 +631,7 @@ impl GlEguiPainter {
                     continue;
                 }
                 serviced_this_frame += 1;
-                match self.try_upload_icon(*texture_id, delta.image.size(), &scratch, &mut budget) {
+                match self.try_upload_icon(*texture_id, delta.image.size(), &scratch, &mut budget, 0) {
                     UploadOutcome::Done { created } => {
                         if created {
                             budget.record_create();
@@ -673,13 +673,15 @@ impl GlEguiPainter {
         size: [usize; 2],
         pixels: &[u8],
         budget: &mut FrameUploadBudget,
+        // carried from the pending queue: a texture that never fits must eventually give up
+        attempts: u32,
     ) -> UploadOutcome {
         if let Some(texture) = self.hero_free_pool.pop_front() {
             self.finish_hero_upload(texture, texture_id, size, pixels);
             return UploadOutcome::Done { created: false };
         }
         if !budget.can_create() {
-            self.defer_or_give_up(texture_id, size, None, pixels, 0);
+            self.defer_or_give_up(texture_id, size, None, pixels, attempts);
             return UploadOutcome::Deferred;
         }
         match create_empty_texture(HERO_SIDE, HERO_SIDE) {
@@ -698,7 +700,7 @@ impl GlEguiPainter {
                     }
                 }
                 eprintln!("no room for a {HERO_SIDE}x{HERO_SIDE} hero texture, will retry: {err}");
-                self.defer_or_give_up(texture_id, size, None, pixels, 0);
+                self.defer_or_give_up(texture_id, size, None, pixels, attempts);
                 UploadOutcome::Deferred
             }
         }
@@ -744,13 +746,15 @@ impl GlEguiPainter {
         size: [usize; 2],
         pixels: &[u8],
         budget: &mut FrameUploadBudget,
+        // carried from the pending queue: a texture that never fits must eventually give up
+        attempts: u32,
     ) -> UploadOutcome {
         if let Some(texture) = self.icon_free_pool.pop_front() {
             self.finish_icon_upload(texture, texture_id, size, pixels);
             return UploadOutcome::Done { created: false };
         }
         if !budget.can_create() {
-            self.defer_or_give_up(texture_id, size, None, pixels, 0);
+            self.defer_or_give_up(texture_id, size, None, pixels, attempts);
             return UploadOutcome::Deferred;
         }
         match create_empty_texture(MAX_ICON_SIDE, MAX_ICON_SIDE) {
@@ -771,7 +775,7 @@ impl GlEguiPainter {
                 eprintln!(
                     "no room for a {MAX_ICON_SIDE}x{MAX_ICON_SIDE} icon texture, will retry: {err}"
                 );
-                self.defer_or_give_up(texture_id, size, None, pixels, 0);
+                self.defer_or_give_up(texture_id, size, None, pixels, attempts);
                 UploadOutcome::Deferred
             }
         }

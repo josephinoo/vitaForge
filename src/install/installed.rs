@@ -121,12 +121,16 @@ pub(crate) fn format_ymd(unix_secs: u64) -> String {
 }
 #[derive(Clone)]
 pub struct InstalledIndex {
+    generation: Arc<std::sync::atomic::AtomicU64>,
     states: Arc<Mutex<HashMap<String, InstallState>>>,
     scanned_at: Arc<Mutex<Option<Instant>>>,
     scanning: Arc<AtomicBool>,
     summary: Arc<Mutex<String>>,
-    version_cache: Arc<Mutex<HashMap<String, Option<String>>>>,
+    version_cache: Arc<Mutex<HashMap<String, InstalledVersionInfo>>>,
     counts: Arc<Mutex<(usize, usize)>>,
+    /// A forced rescan asked for while one was running (the live catalog arriving during the
+    /// first scan of the cached one): run it after, or its updates are never found.
+    pending: Arc<Mutex<Option<Vec<AppEntry>>>>,
 }
 fn count_states(states: &HashMap<String, InstallState>) -> (usize, usize) {
     let mut installed = 0;
@@ -172,7 +176,14 @@ fn save_installed_cache(states: &HashMap<String, InstallState>) {
         };
         lines.push(format!("{k}={val_str}"));
     }
-    let _ = std::fs::write(INSTALLED_CACHE_FILE, lines.join("\n"));
+    // written off the caller's (often the UI) thread: a ux0 write stalled frames (poll_tai 130-200 ms)
+    // shortcut: two quick saves may land out of order; the next scan rewrites it anyway
+    let body = lines.join("\n");
+    if std::thread::Builder::new().name("installed-cache".into()).spawn(move || {
+        let _ = std::fs::write(INSTALLED_CACHE_FILE, body);
+    }).is_err() {
+        // no thread: skip; the cache is only a startup hint
+    }
 }
 impl InstalledIndex {
     pub fn new() -> Self {
@@ -190,10 +201,25 @@ impl InstalledIndex {
             summary: Arc::new(Mutex::new(summary_text)),
             version_cache: Arc::new(Mutex::new(HashMap::new())),
             counts: Arc::new(Mutex::new(counts)),
+            pending: Arc::new(Mutex::new(None)),
+            generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
+    /// Bumps on every publish, even when the totals stay equal: which games are outdated can
+    /// change with the same counts, and `updatable_count` kept a stale 0 (2026-12-08).
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+    /// A full scan has finished since the last forced refresh (the loading screen waits on it).
+    pub fn scanned(&self) -> bool {
+        !self.scanning.load(Ordering::Acquire) && self.scanned_at.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+    fn set_counts(&self, states: &HashMap<String, InstallState>) {
+        *self.counts.lock().unwrap_or_else(|e| e.into_inner()) = count_states(states);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
     pub fn counts(&self) -> (usize, usize) {
-        *self.counts.lock().unwrap()
+        *self.counts.lock().unwrap_or_else(|e| e.into_inner())
     }
     pub fn state(&self, entry: &AppEntry) -> InstallState {
         self.state_by_key(&index_key(entry))
@@ -204,7 +230,7 @@ impl InstalledIndex {
         }
         self.states
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(key)
             .copied()
             .unwrap_or(InstallState::Absent)
@@ -218,13 +244,12 @@ impl InstalledIndex {
         if key.is_empty() || self.state_by_key(&key) == InstallState::Absent {
             return None;
         }
-        if let Some(app_ver) = self.version_cache.lock().unwrap().get(&key) {
-            return Some(InstalledVersionInfo {
-                app_ver: app_ver.clone(),
-                installed_at: installed_at(&key),
-            });
+        // Cached with its date: this runs every frame on the detail page, and the date used to
+        // be a metadata() call on ux0 from the UI thread each time.
+        if let Some(info) = self.version_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return Some(info.clone());
         }
-        self.version_cache.lock().unwrap().insert(key.clone(), None); // placeholder: lookup in flight
+        self.version_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), InstalledVersionInfo::default()); // placeholder: lookup in flight
         let psp = matches!(
             entry.platform,
             Platform::Psp | Platform::NpsPsp | Platform::NpsPsx
@@ -245,19 +270,21 @@ impl InstalledIndex {
                 )))
             });
             let app_ver = resolve_version(read_version_file(&stamped_key), sfo_ver);
-            index.version_cache.lock().unwrap().insert(key, app_ver);
+            let info = InstalledVersionInfo { app_ver, installed_at: installed_at(&stamped_key) };
+            index.version_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, info);
             ctx.request_repaint();
         });
-        Some(InstalledVersionInfo {
-            app_ver: None,
-            installed_at: installed_at(&index_key(entry)),
-        })
+        Some(InstalledVersionInfo::default())
     }
     pub fn is_scanning(&self) -> bool {
         self.scanning.load(Ordering::Acquire)
     }
     pub fn force_refresh(&self, ctx: &egui::Context, entries: &[AppEntry]) -> bool {
-        *self.scanned_at.lock().unwrap() = None;
+        if self.scanning.load(Ordering::Acquire) && !entries.is_empty() {
+            *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(entries.to_vec());
+            return true;
+        }
+        *self.scanned_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.refresh(ctx, entries)
     }
     pub fn refresh(&self, ctx: &egui::Context, entries: &[AppEntry]) -> bool {
@@ -268,7 +295,7 @@ impl InstalledIndex {
             return true;
         }
         {
-            let scanned_at = self.scanned_at.lock().unwrap();
+            let scanned_at = self.scanned_at.lock().unwrap_or_else(|e| e.into_inner());
             if scanned_at.is_some_and(|at| at.elapsed() < RESCAN_INTERVAL) {
                 return true;
             }
@@ -276,7 +303,7 @@ impl InstalledIndex {
         self.scanning.store(true, Ordering::Release);
         let wanted: Vec<Wanted> = entries.iter().filter_map(Wanted::from_entry).collect();
         let themes: Vec<AppEntry> = entries.iter().filter(|e| e.platform == Platform::Theme).cloned().collect();
-        let hash_gap = if self.states.lock().unwrap().is_empty() {
+        let hash_gap = if self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
             FIRST_SCAN_HASH_GAP
         } else {
             HASH_GAP
@@ -295,14 +322,20 @@ impl InstalledIndex {
                         ctx.request_repaint();
                     },
                     |summary| {
-                        *index.summary.lock().unwrap() = summary;
+                        *index.summary.lock().unwrap_or_else(|e| e.into_inner()) = summary;
                         ctx.request_repaint();
                     },
                 );
                 index.publish_themes(&themes);
                 ctx.request_repaint();
-                *index.scanned_at.lock().unwrap() = Some(Instant::now());
+                *index.scanned_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                // Free space read here, off the UI thread: Home shows it without querying on a tab switch.
+                crate::app::sysinfo::storage_fresh("ux0:");
                 index.scanning.store(false, Ordering::Release);
+                let pending = index.pending.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(entries) = pending {
+                    index.force_refresh(&ctx, &entries);
+                }
                 ctx.request_repaint();
             });
         if let Err(err) = spawned {
@@ -318,11 +351,11 @@ impl InstalledIndex {
             .map(|t| (index_key(t), super::theme::state(t)))
             .filter(|(_, s)| *s != InstallState::Absent)
             .collect();
-        let mut states = self.states.lock().unwrap();
+        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let before = states.clone();
         states.retain(|key, _| !key.starts_with(THEME_KEY_PREFIX));
         states.extend(found);
-        *self.counts.lock().unwrap() = count_states(&states);
+        self.set_counts(&states);
         // Rescans run often and nothing usually changed: skip the disk write then.
         if *states != before {
             save_installed_cache(&states);
@@ -338,14 +371,14 @@ impl InstalledIndex {
         if found.is_empty() {
             return;
         }
-        let mut states = self.states.lock().unwrap();
+        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         states.extend(found);
-        *self.counts.lock().unwrap() = count_states(&states);
+        self.set_counts(&states);
         save_installed_cache(&states);
     }
     fn publish(&self, found: HashMap<String, InstallState>, authoritative: bool) {
         let snapshot = {
-            let mut states = self.states.lock().unwrap();
+            let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
             if authoritative {
                 // The folder scan knows nothing about plugins: keep what the registry said.
                 states.retain(|key, _| key.starts_with(PLUGIN_KEY_PREFIX) || key.starts_with(THEME_KEY_PREFIX));
@@ -353,7 +386,7 @@ impl InstalledIndex {
             } else {
                 states.extend(found);
             }
-            *self.counts.lock().unwrap() = count_states(&states);
+            self.set_counts(&states);
             states.clone()
         };
         save_installed_cache(&snapshot);
@@ -362,19 +395,19 @@ impl InstalledIndex {
         if key.is_empty() {
             return;
         }
-        let mut states = self.states.lock().unwrap();
+        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         states.remove(key);
-        *self.counts.lock().unwrap() = count_states(&states);
+        self.set_counts(&states);
         save_installed_cache(&states);
-        self.version_cache.lock().unwrap().remove(key);
+        self.version_cache.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
         clear_pending_install(key);
     }
     /// Replaces every plugin's state with the registry's view of it.
     pub fn set_plugin_states(&self, plugins: impl IntoIterator<Item = (String, InstallState)>) {
-        let mut states = self.states.lock().unwrap();
+        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         states.retain(|key, _| !key.starts_with(PLUGIN_KEY_PREFIX));
         states.extend(plugins.into_iter().map(|(id, state)| (format!("{PLUGIN_KEY_PREFIX}{id}"), state)));
-        *self.counts.lock().unwrap() = count_states(&states);
+        self.set_counts(&states);
         save_installed_cache(&states);
     }
     /// For apps modded or built outside the catalog: record the catalog's digests and version
@@ -389,7 +422,7 @@ impl InstalledIndex {
                 std::fs::write(dir.join(name), hash.to_lowercase())?;
             }
         }
-        self.version_cache.lock().unwrap().remove(&wanted.key);
+        self.version_cache.lock().unwrap_or_else(|e| e.into_inner()).remove(&wanted.key);
         self.mark_installed(&wanted.key);
         Ok(())
     }
@@ -407,9 +440,9 @@ impl InstalledIndex {
         if key.is_empty() {
             return;
         }
-        let mut states = self.states.lock().unwrap();
+        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         states.insert(key.to_owned(), InstallState::Installed);
-        *self.counts.lock().unwrap() = count_states(&states);
+        self.set_counts(&states);
         save_installed_cache(&states);
     }
 }
@@ -1051,6 +1084,27 @@ mod tests {
         assert!(!version_is_current("01.00", "0.5"));
     }
     use std::collections::HashMap;
+    #[test]
+    fn generation_moves_even_when_the_totals_do_not() {
+        let index = super::InstalledIndex::new();
+        let g0 = index.generation();
+        index.publish(HashMap::from([("a".to_owned(), InstallState::Outdated)]), true);
+        let (g1, c1) = (index.generation(), index.counts());
+        assert!(g1 > g0);
+        // a different game outdated, same totals: the count must not be trusted from before
+        index.publish(HashMap::from([("b".to_owned(), InstallState::Outdated)]), true);
+        assert_eq!(index.counts(), c1, "same totals");
+        assert!(index.generation() > g1, "but a new generation");
+    }
+    #[test]
+    fn scanned_is_false_until_a_scan_finishes() {
+        let index = super::InstalledIndex::new();
+        assert!(!index.scanned());
+        *index.scanned_at.lock().unwrap() = Some(std::time::Instant::now());
+        assert!(index.scanned());
+        index.scanning.store(true, std::sync::atomic::Ordering::Release);
+        assert!(!index.scanned(), "a rescan in flight");
+    }
     #[test]
     fn resolve_version_prefers_newer_sfo_in_same_format() {
         let pick = |stamp: &str, sfo: &str| resolve_version(Some(stamp.into()), Some(sfo.into()));

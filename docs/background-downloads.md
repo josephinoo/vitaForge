@@ -1,5 +1,9 @@
 # Background downloads (shell plugin)
 
+> Current routing, resume validation, notification ETA and adaptive extraction pacing:
+> see [install-and-background.md](install-and-background.md). This page keeps the original
+> design notes; its "Known limits" section is partly out of date.
+
 Goal: download and extract a Game Data ZIP while VitaForge is closed and another game runs.
 
 ## What was tried on real hardware

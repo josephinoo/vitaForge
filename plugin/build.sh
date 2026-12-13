@@ -28,11 +28,11 @@ arm-vita-eabi-gcc $QM_DEF -std=gnu17 -Os -fno-builtin -ffunction-sections -fdata
   -Ithird_party/bearssl/inc \
   -Wl,-q -Wl,--gc-sections -Wl,--undefined=module_start -Wl,--undefined=module_stop -nostdlib -nostartfiles \
   -o $OUT/plugin.elf \
-  plugin.c worker.c jobs.c zipx.c md5.c plat_vita.c dl_vita.c tls_http.c vpk_vita.c notify_vita.c compat.c bgproxy.c proxy_vita.c hook_vita.c \
+  plugin.c worker.c pace.c dl_sched.c jobs.c zipx.c md5.c plat_vita.c dl_vita.c tls_http.c vpk_vita.c notify_vita.c compat.c bgproxy.c proxy_vita.c hook_vita.c \
   "$BSSL_OUT/libbearssl.a" $QM_LIBS \
   -lz -lSceLibKernel_stub_weak -lSceSysmem_stub_weak -lSceIofilemgr_stub_weak -lSceKernelThreadMgr_stub_weak \
   -lSceRtc_stub_weak -lSceNet_stub_weak -lSceSysmodule_stub_weak \
-  -lSceAppMgr_stub_weak -lScePromoterUtil_stub_weak -ltaihen_stub -lSceKernelModulemgr_stub_weak -lgcc
+  -lSceAppMgr_stub_weak -lSceCtrl_stub_weak -lSceProcessmgr_stub_weak -lScePromoterUtil_stub_weak -ltaihen_stub -lSceKernelModulemgr_stub_weak -lgcc
 
 arm-vita-eabi-strip -g $OUT/plugin.elf
 vita-elf-create -e exports.yml $OUT/plugin.elf $OUT/plugin.velf

@@ -176,17 +176,26 @@ static int promote_dir(const char *stage)
 	}
 
 	int ok = 0;
+	uint64_t ti = plat_us();
 	int r_init = scePromoterUtilityInit();
+	plat_log("promoter init ms", (int64_t)((plat_us() - ti) / 1000));
 	plat_log("promoter init", r_init);
 	if (r_init >= 0) {
+		uint64_t t0 = plat_us();
 		int res = scePromoterUtilityPromotePkgWithRif(stage, 1);
-		if (res < 0) res = scePromoterUtilityPromotePkg(stage, 0);
+		plat_log("promoter withrif rc", res);
+		plat_log("promoter withrif ms", (int64_t)((plat_us() - t0) / 1000));
+		if (res < 0) {
+			t0 = plat_us();
+			res = scePromoterUtilityPromotePkg(stage, 0);
+			plat_log("promoter fallback ms", (int64_t)((plat_us() - t0) / 1000));
+		}
 		plat_log("promoter start", res);
 		if (res >= 0) {
 			for (int polls = 0; polls < 6000; polls++) {
 				int state = 0;
 				if (scePromoterUtilityGetState(&state) < 0 || state == 0) break;
-				sceKernelDelayThread(15 * 1000);
+				sceKernelDelayThread(250 * 1000); /* 15 ms polls woke SceShell's core 66x a second through the whole install */
 			}
 			int op_res = 0;
 			scePromoterUtilityGetResult(&op_res);
@@ -209,7 +218,9 @@ int vpk_install(const char *vpk_path, zipx_progress cb, void *user, char tid[16]
 {
 	rm_tree(VPK_STAGE, 0);
 	sceIoMkdir(VPK_STAGE, 0777);
-	int rc = zipx_extract(vpk_path, VPK_STAGE, 1, cb, user);
+	plat_log("vpk extract start", 0);
+	int rc = zipx_extract(vpk_path, VPK_STAGE, ZIPX_DIRECT, cb, user); /* a fresh stage folder */
+	plat_log("vpk extract done", rc);
 	if (rc) {
 		rm_tree(VPK_STAGE, 0);
 		return rc;

@@ -156,7 +156,6 @@ pub(crate) fn button_hints(
 ) -> Vec<AppCommand> {
     let mut commands = Vec::new();
     const PAD_Y: f32 = 8.0;
-    const GLYPH: f32 = 14.0;
     egui::TopBottomPanel::bottom("hints")
         .exact_height(HINT_BAR_HEIGHT)
         .frame(
@@ -182,78 +181,100 @@ pub(crate) fn button_hints(
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.set_min_height(row.height());
-                        ui.spacing_mut().item_spacing.x = 3.0;
-                        // PS5 keeps the hints in a dark box in the corner, not a full-width bar.
-                        let width = hints_width(ui, hints);
-                        if width > 0.0 {
-                            let right = ui.max_rect().right();
-                            let box_rect = egui::Rect::from_min_max(
-                                egui::pos2(right - width - 8.0, row.top() - 2.0),
-                                egui::pos2(right + 6.0, row.bottom() + 2.0),
-                            );
-                            paint_frosted(ui.painter(), box_rect, RADIUS_XS, 0x90);
-                        }
-                        for (i, (glyph, label)) in hints.iter().enumerate().rev() {
-                            let visual_i = i;
-                            if visual_i == 2 || visual_i == 4 {
-                                ui.add_space(5.0);
-                            }
-                            let galley = ui.fonts(|f| {
-                                f.layout_no_wrap((*label).to_owned(), font(FONT_MICRO), pal().text_dim)
-                            });
-                            let (text_rect, _) = ui.allocate_exact_size(
-                                egui::vec2(galley.size().x, GLYPH),
-                                egui::Sense::hover(),
-                            );
-                            ui.painter().galley(
-                                egui::pos2(
-                                    text_rect.left(),
-                                    text_rect.center().y - galley.size().y * 0.5,
-                                ),
-                                galley,
-                                pal().text_dim,
-                            );
-                            match glyph {
-                                Glyph::Shoulders | Glyph::Start => {
-                                    let text = if *glyph == Glyph::Start { "START" } else { "L / R" };
-                                    let (rect, _) = ui.allocate_exact_size(
-                                        egui::vec2(if *glyph == Glyph::Start { 36.0 } else { 28.0 }, GLYPH),
-                                        egui::Sense::hover(),
-                                    );
-                                    ui.painter().rect_filled(rect, RADIUS_XS, pal().bg_card);
-                                    ui.painter().text(
-                                        rect.center(),
-                                        egui::Align2::CENTER_CENTER,
-                                        text,
-                                        font(FONT_MICRO),
-                                        pal().text_dim,
-                                    );
-                                }
-                                _ => {
-                                    let (rect, _) = ui.allocate_exact_size(
-                                        egui::vec2(GLYPH, GLYPH),
-                                        egui::Sense::hover(),
-                                    );
-                                    if let Some(texture) = button_texture(ui.ctx(), *glyph) {
-                                        ui.painter().image(
-                                            texture.id(),
-                                            rect,
-                                            egui::Rect::from_min_max(
-                                                egui::pos2(0.0, 0.0),
-                                                egui::pos2(1.0, 1.0),
-                                            ),
-                                            egui::Color32::WHITE,
-                                        );
-                                    }
-                                }
-                            }
-                            ui.add_space(5.0);
-                        }
+                        paint_hints_row(ui, hints, row.top(), row.bottom());
                     });
                 });
             });
         });
     commands
+}
+
+pub(crate) fn floating_button_hints(ctx: &egui::Context, hints: &[(Glyph, &str)]) {
+    if hints.is_empty() {
+        return;
+    }
+    egui::Area::new(egui::Id::new("floating_hints"))
+        .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-SCREEN_MARGIN, -8.0))
+        .order(egui::Order::Foreground)
+        .interactable(false)
+        .show(ctx, |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.set_min_height(14.0);
+                let rect = ui.max_rect();
+                paint_hints_row(ui, hints, rect.top(), rect.bottom());
+            });
+        });
+}
+
+fn paint_hints_row(ui: &mut egui::Ui, hints: &[(Glyph, &str)], top: f32, bottom: f32) {
+    const GLYPH: f32 = 14.0;
+    ui.spacing_mut().item_spacing.x = 3.0;
+    // PS5 keeps the hints in a dark box in the corner, not a full-width bar.
+    let width = hints_width(ui, hints);
+    if width > 0.0 {
+        let right = ui.max_rect().right();
+        let box_rect = egui::Rect::from_min_max(
+            egui::pos2(right - width - 8.0, top - 2.0),
+            egui::pos2(right + 6.0, bottom + 2.0),
+        );
+        paint_frosted(ui.painter(), box_rect, RADIUS_XS, 0x90);
+    }
+    for (i, (glyph, label)) in hints.iter().enumerate().rev() {
+        let visual_i = i;
+        if visual_i == 2 || visual_i == 4 {
+            ui.add_space(5.0);
+        }
+        let galley = ui.fonts(|f| {
+            f.layout_no_wrap((*label).to_owned(), font(FONT_MICRO), pal().text_dim)
+        });
+        let (text_rect, _) = ui.allocate_exact_size(
+            egui::vec2(galley.size().x, GLYPH),
+            egui::Sense::hover(),
+        );
+        ui.painter().galley(
+            egui::pos2(
+                text_rect.left(),
+                text_rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            pal().text_dim,
+        );
+        match glyph {
+            Glyph::Shoulders | Glyph::Start => {
+                let text = if *glyph == Glyph::Start { "START" } else { "L / R" };
+                let (rect, _) = ui.allocate_exact_size(
+                    egui::vec2(if *glyph == Glyph::Start { 36.0 } else { 28.0 }, GLYPH),
+                    egui::Sense::hover(),
+                );
+                ui.painter().rect_filled(rect, RADIUS_XS, pal().bg_card);
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    text,
+                    font(FONT_MICRO),
+                    pal().text_dim,
+                );
+            }
+            _ => {
+                let (rect, _) = ui.allocate_exact_size(
+                    egui::vec2(GLYPH, GLYPH),
+                    egui::Sense::hover(),
+                );
+                if let Some(texture) = button_texture(ui.ctx(), *glyph) {
+                    ui.painter().image(
+                        texture.id(),
+                        rect,
+                        egui::Rect::from_min_max(
+                            egui::pos2(0.0, 0.0),
+                            egui::pos2(1.0, 1.0),
+                        ),
+                        egui::Color32::WHITE,
+                    );
+                }
+            }
+        }
+        ui.add_space(5.0);
+    }
 }
 
 /// Width the right-hand hints take; mirrors the layout in `button_hints`.
