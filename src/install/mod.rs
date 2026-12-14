@@ -1298,12 +1298,21 @@ async fn try_queue_bg_data(entry: &AppEntry, data_url: &str, data_dest: &Path) -
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .collect();
     let safe_key = if key.is_empty() { "data".to_owned() } else { key };
+    // the plugin can't pick an archive.org node itself and gets stuck on slow ones: hand it the fastest
+    // (plain http only comes back with an md5, which the plugin verifies)
+    let (url, md5) = match download::fastest_archive_node(data_url).await {
+        Some((node, md5)) => {
+            log_file(&format!("bg data for '{}' from {node}", entry.name));
+            (node, md5.unwrap_or_default())
+        }
+        None => (data_url.to_owned(), String::new()),
+    };
     let job = bg_jobs::Job {
-        url: data_url.to_owned(),
+        url,
         dest: format!("{}/{safe_key}_data.zip", bg_jobs::QUEUE_DIR),
         extract_to: data_dest.to_string_lossy().into_owned(),
         name: format!("{} (Data)", entry.name),
-        md5: String::new(),
+        md5,
         kind: bg_jobs::Kind::Data,
         size,
         overwrite: true,

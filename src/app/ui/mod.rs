@@ -200,9 +200,7 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
         downloads::modal(ctx, app.lang, app.downloads_cursor, &mut commands);
     }
     if app.bg_plugin_prompt.is_some() {
-        let is_update = crate::install::bg_plugin::status()
-            == crate::install::bg_plugin::PluginStatus::UpdateAvailable;
-        bg_plugin_modal(ctx, app.lang, is_update, &mut commands);
+        bg_plugin_modal(ctx, app.lang, crate::install::bg_plugin::status(), &mut commands);
     }
     app.icons.maintain(ctx);
     if app.icons.rate_limited_for().is_some() {
@@ -234,8 +232,14 @@ fn shown_progress(job: &crate::app::InstallJob) -> &crate::install::Progress {
     }
 }
 
-fn bg_plugin_modal(ctx: &egui::Context, lang: Language, is_update: bool, commands: &mut Vec<AppCommand>) {
+fn bg_plugin_modal(ctx: &egui::Context, lang: Language, status: crate::install::bg_plugin::PluginStatus, commands: &mut Vec<AppCommand>) {
     use crate::input::InputCommand;
+    use crate::install::bg_plugin::PluginStatus;
+    let (title_key, confirm_key) = match status {
+        PluginStatus::UpdateAvailable => ("bgp-title-update", "bgp-confirm-update"),
+        PluginStatus::NotInstalled => ("bgp-title-offer", "bgp-confirm-install"),
+        PluginStatus::Active | PluginStatus::NeedsReboot => ("bgp-title-offer", "bgp-confirm-enable"),
+    };
     egui::Area::new(egui::Id::new("bg_plugin_modal_scrim"))
         .fixed_pos(egui::Pos2::ZERO)
         .order(egui::Order::Middle)
@@ -260,28 +264,41 @@ fn bg_plugin_modal(ctx: &egui::Context, lang: Language, is_update: bool, command
                 .show(ui, |ui| {
                     ui.set_width(400.0);
                     ui.vertical_centered(|ui| {
-                        let title = lang.tr(if is_update { "bgp-title-update" } else { "bgp-title-install" });
+                        let title = lang.tr(title_key);
                         ui.label(
                             egui::RichText::new(title)
                                 .size(theme::FONT_LARGE)
                                 .strong()
                                 .color(theme::pal().text),
                         );
-                        ui.add_space(10.0);
+                        ui.add_space(4.0);
                         ui.label(
-                            egui::RichText::new(lang.tr("bgp-body"))
-                            .size(theme::FONT_BODY)
-                            .color(theme::pal().text_dim),
+                            egui::RichText::new(lang.tr("bgp-beta"))
+                                .size(theme::FONT_SMALL)
+                                .strong()
+                                .color(theme::pal().warning),
                         );
+                        ui.add_space(12.0);
+                        // what changes, what doesn't, and the cost: one line each so the reboot isn't a surprise
+                        let mut points = vec![("bgp-point-data", theme::pal().text), ("bgp-point-vita", theme::pal().text_dim)];
+                        if !matches!(status, PluginStatus::Active | PluginStatus::NeedsReboot) {
+                            points.push(("bgp-point-reboot", theme::pal().warning));
+                        }
+                        for (key, color) in points {
+                            ui.label(egui::RichText::new(format!("- {}", lang.tr(key))).size(theme::FONT_BODY).color(color));
+                            ui.add_space(4.0);
+                        }
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(lang.tr("bgp-later")).size(theme::FONT_SMALL).color(theme::pal().text_dim));
                         ui.add_space(18.0);
                         crate::app::ui::widgets::centered_row(ui, |ui| {
                             // drawn button icons: the UI font has no ✕ ○ glyphs (showed as a box and an "O")
-                            let confirm = lang.tr(if is_update { "bgp-confirm-update" } else { "bgp-confirm-install" });
+                            let confirm = lang.tr(confirm_key);
                             if self::detail::prompt_chip(ui, self::widgets::Glyph::Cross, &confirm, true) {
                                 commands.push(AppCommand::Input(InputCommand::Confirm));
                             }
                             ui.add_space(12.0);
-                            if self::detail::prompt_chip(ui, self::widgets::Glyph::Circle, lang.cancel_btn(), false) {
+                            if self::detail::prompt_chip(ui, self::widgets::Glyph::Circle, &lang.tr("bgp-not-now"), false) {
                                 commands.push(AppCommand::Input(InputCommand::Back));
                             }
                         });

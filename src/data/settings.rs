@@ -106,6 +106,17 @@ pub struct Settings {
     /// Old "transfer mode" choice, no longer read: kept so older settings files still load.
     #[serde(default)]
     pub bg_native_bar: bool,
+    /// Times the Home offer of the background plugin was declined; it stops asking at BG_OFFER_MAX_DECLINES.
+    #[serde(default)]
+    pub bg_offer_declines: u8,
+}
+
+pub const BG_OFFER_MAX_DECLINES: u8 = 2;
+
+pub fn note_bg_offer_declined() {
+    let mut settings = load();
+    settings.bg_offer_declines = settings.bg_offer_declines.saturating_add(1);
+    save(&settings);
 }
 
 const fn default_install_notifications() -> bool { true }
@@ -127,6 +138,7 @@ impl Default for Settings {
             psp_storage: PspStorage::default(),
             bg_download_mode: BackgroundDownloadMode::default(),
             bg_native_bar: false,
+            bg_offer_declines: 0,
         }
     }
 }

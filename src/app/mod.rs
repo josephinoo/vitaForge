@@ -898,6 +898,8 @@ pub struct App {
     pub report_modal: Option<usize>,
     pub downloads_modal: bool,
     pub bg_plugin_prompt: Option<crate::data::settings::BackgroundDownloadMode>,
+    /// When to offer the beta background plugin on Home: set once per launch, cleared when shown.
+    bg_plugin_offer_at: Option<std::time::Instant>,
     pub downloads_cursor: usize,
     pub filter_picker: Option<FilterPicker>,
     /// The checked category.
@@ -1201,6 +1203,7 @@ impl App {
             report_modal: None,
             downloads_modal: false,
             bg_plugin_prompt: None,
+            bg_plugin_offer_at: None,
             downloads_cursor: 0,
             filter_picker: None,
             report_choice: 0,
@@ -1425,8 +1428,11 @@ impl App {
         {
             let (catalog, _) = self.pending_catalog.take().expect("checked above");
             self.state = AppState::Catalog(catalog);
+            // wait so bg_plugin::status() replaces its first no-I/O guess with the real state
+            self.bg_plugin_offer_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
             ctx.request_repaint();
         }
+        self.maybe_offer_bg_plugin(ctx);
         if self.needs_installed_rescan {
             let entries: &[AppEntry] = match &self.state {
                 AppState::Catalog(catalog) => &catalog.apps,
@@ -1719,6 +1725,36 @@ impl App {
         Ok(())
     }
     /// Starts the installed scan and keeps the splash up until it ends (see `pending_catalog`).
+    fn maybe_offer_bg_plugin(&mut self, ctx: &egui::Context) {
+        use crate::data::settings::BackgroundDownloadMode;
+        use crate::install::bg_plugin::{self, PluginStatus};
+        let Some(at) = self.bg_plugin_offer_at else { return };
+        let on_home = matches!(&self.state, AppState::Catalog(c) if c.tab == StoreTab::Categories);
+        let busy = self.self_update_prompt
+            || self.verify_modal.is_some()
+            || self.downloads_modal
+            || self.filter_picker.is_some()
+            || self.bg_plugin_prompt.is_some()
+            || self.install_busy();
+        if std::time::Instant::now() < at || !on_home || busy {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+            return;
+        }
+        self.bg_plugin_offer_at = None;
+        let settings = crate::data::settings::load();
+        let status = bg_plugin::status();
+        // mode on but plugin missing/outdated is broken, so always ask; a plain offer stops after the user declined it twice
+        let broken = settings.bg_download_mode != BackgroundDownloadMode::Off
+            && matches!(status, PluginStatus::NotInstalled | PluginStatus::UpdateAvailable);
+        let offer = settings.bg_download_mode == BackgroundDownloadMode::Off
+            && settings.bg_offer_declines < crate::data::settings::BG_OFFER_MAX_DECLINES;
+        let wanted = crate::data::settings::BG_DOWNLOADS_AVAILABLE && (broken || offer);
+        if wanted {
+            self.bg_plugin_prompt = Some(BackgroundDownloadMode::DownloadAndInstall);
+            self.audio.play(crate::audio::Sfx::ShowModal);
+            ctx.request_repaint();
+        }
+    }
     fn hold_for_scan(&mut self, ctx: &egui::Context, catalog: CatalogState) {
         self.installed.force_refresh(ctx, &catalog.apps);
         // This scan is the boot scan: don't run a second one once Home shows.
@@ -2498,6 +2534,13 @@ impl App {
                 AppCommand::Input(InputCommand::Confirm) => {
                     self.bg_plugin_prompt = None;
                     self.audio.play(crate::audio::Sfx::HideModal);
+                    use crate::install::bg_plugin::PluginStatus;
+                    if matches!(crate::install::bg_plugin::status(), PluginStatus::Active | PluginStatus::NeedsReboot) {
+                        // already the bundled build: only switch the mode, no reinstall or reboot
+                        crate::data::settings::set_bg_download_mode(target_mode);
+                        self.tai_ok(self.lang.tr("bgp-enabled"));
+                        return Ok(());
+                    }
                     let result = crate::install::bg_plugin::install_or_update();
                     crate::install::bg_plugin::invalidate();
                     if result.is_ok() {
@@ -2514,6 +2557,7 @@ impl App {
                 AppCommand::Input(InputCommand::Back) => {
                     self.bg_plugin_prompt = None;
                     self.audio.play(crate::audio::Sfx::HideModal);
+                    crate::data::settings::note_bg_offer_declined();
                 }
                 _ => {}
             }

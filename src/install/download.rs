@@ -386,7 +386,7 @@ fn archive_parts(url: &str) -> Option<(String, String)> {
 /// from each, and download from the fastest. None keeps the original url.
 /// Nodes are fetched over plain http (TLS decrypt was the Vita's CPU ceiling);
 /// the md5 from the https metadata is returned so the file can be verified.
-async fn fastest_archive_node(url: &str) -> Option<(String, Option<String>)> {
+pub(crate) async fn fastest_archive_node(url: &str) -> Option<(String, Option<String>)> {
     use futures_util::StreamExt;
     const PROBE_BYTES: usize = 256 * 1024;
     let (id, file) = archive_parts(url)?;
