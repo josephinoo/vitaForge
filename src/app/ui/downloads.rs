@@ -604,8 +604,6 @@ fn empty_state(ui: &mut egui::Ui, lang: Language) {
 fn plugin_badge(ui: &mut egui::Ui, lang: Language) {
     let (key, color) = match bg_plugin::status() {
         PluginStatus::Active => ("dl-plugin-active", pal().success),
-        PluginStatus::NeedsReboot => ("dl-plugin-reboot", pal().warning),
-        PluginStatus::UpdateAvailable => ("dl-plugin-update", pal().accent),
         PluginStatus::NotInstalled => ("dl-plugin-missing", pal().danger),
     };
     let galley = ui.painter().layout_no_wrap(lang.tr(key), font(FONT_MICRO), color);

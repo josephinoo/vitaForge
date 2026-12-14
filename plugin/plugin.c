@@ -1,4 +1,5 @@
-/* VitaForge background worker, loaded into SceShell (*main in ur0:tai/config.txt).
+/* VitaForge background worker, loaded into SceShell on demand by VitaForge
+ * (src/install/bg_plugin.rs, taiLoadStartModuleForPid; no config.txt line).
  * The shell never exits, so downloads/extraction keep running over any game.
  * Queue protocol: see jobs.h. */
 #include <psp2/kernel/threadmgr.h>
@@ -8,6 +9,7 @@
 #include <psp2/io/stat.h>
 #include <psp2/rtc.h>
 #include "worker.h"
+#include <string.h>
 #include "plat.h"
 #include "notify_vita.h"
 #include "proxy_vita.h"
@@ -125,8 +127,26 @@ static void register_row(void)
 /* same entry alias FTP-for-Vita uses, so the linker finds an entry symbol */
 int _start(SceSize args, const void *argp) __attribute__((weak, alias("module_start")));
 
+/* VitaForge loads us into SceShell on demand; a copy still listed in an old config.txt may
+ * already be running. Two workers would run the same queue: the second one never starts. */
+static int already_loaded(void)
+{
+	static SceUID ids[256];
+	SceSize n = 256;
+	if (sceKernelGetModuleList(0xFF, ids, &n) < 0) return 0;
+	int copies = 0;
+	for (SceSize i = 0; i < n; i++) {
+		SceKernelModuleInfo info;
+		memset(&info, 0, sizeof(info));
+		info.size = sizeof(info);
+		if (sceKernelGetModuleInfo(ids[i], &info) >= 0 && !strcmp(info.module_name, "vitaforge_bg")) copies++;
+	}
+	return copies > 1; /* this one is in the list too */
+}
+
 int module_start(SceSize args, const void *argp)
 {
+	if (already_loaded()) { log_line("ALREADY_LOADED", 0); return SCE_KERNEL_START_FAILED; }
 #ifdef WITH_QM
 	register_row();
 #endif
@@ -138,13 +158,8 @@ int module_start(SceSize args, const void *argp)
 
 int module_stop(SceSize args, const void *argp)
 {
-	hook_stop();
-	notify_stop();
-#ifdef WITH_QM
-	QuickMenuRebornUnregisterWidget(STATUS_ID);
-	QuickMenuRebornUnregisterWidget(LABEL_ID);
-	QuickMenuRebornUnregisterWidget(PLANE_ID);
-	QuickMenuRebornRemoveSeparator(SEP_ID);
-#endif
-	return SCE_KERNEL_STOP_SUCCESS;
+	(void)args; (void)argp;
+	/* never unloaded while SceShell lives: the worker thread, the notification callback, the
+	 * ExportFile hook and the proxy sockets would all point into freed code */
+	return SCE_KERNEL_STOP_CANCEL;
 }

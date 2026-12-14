@@ -598,9 +598,7 @@ fn content(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCommand
                 use crate::install::bg_plugin::{self, PluginStatus};
                 let (label, color) = match bg_plugin::status() {
                     PluginStatus::Active => ("Active", pal().success),
-                    PluginStatus::NeedsReboot => ("Reboot required", pal().warning),
-                    PluginStatus::UpdateAvailable => ("Update available", pal().accent),
-                    PluginStatus::NotInstalled => ("Install", pal().accent),
+                    PluginStatus::NotInstalled => ("Start", pal().accent),
                 };
                 setting_row(
                     ui,

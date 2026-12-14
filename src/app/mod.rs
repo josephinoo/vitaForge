@@ -1743,12 +1743,18 @@ impl App {
         self.bg_plugin_offer_at = None;
         let settings = crate::data::settings::load();
         let status = bg_plugin::status();
-        // mode on but plugin missing/outdated is broken, so always ask; a plain offer stops after the user declined it twice
-        let broken = settings.bg_download_mode != BackgroundDownloadMode::Off
-            && matches!(status, PluginStatus::NotInstalled | PluginStatus::UpdateAvailable);
+        // mode on: start the plugin quietly (pending jobs resume after a reboot); a plain offer
+        // stops after the user declined it twice
+        if settings.bg_download_mode != BackgroundDownloadMode::Off && status == PluginStatus::NotInstalled {
+            std::thread::spawn(|| {
+                if let Err(err) = bg_plugin::ensure_loaded() {
+                    crate::install::log_file(&format!("background plugin not loaded: {err:#}"));
+                }
+            });
+        }
         let offer = settings.bg_download_mode == BackgroundDownloadMode::Off
             && settings.bg_offer_declines < crate::data::settings::BG_OFFER_MAX_DECLINES;
-        let wanted = crate::data::settings::BG_DOWNLOADS_AVAILABLE && (broken || offer);
+        let wanted = crate::data::settings::BG_DOWNLOADS_AVAILABLE && offer;
         if wanted {
             self.bg_plugin_prompt = Some(BackgroundDownloadMode::DownloadAndInstall);
             self.audio.play(crate::audio::Sfx::ShowModal);
@@ -1862,7 +1868,7 @@ impl App {
                 use crate::install::bg_plugin::{self, PluginStatus};
                 let next = crate::data::settings::load().bg_download_mode.cycle();
                 if next != BackgroundDownloadMode::Off
-                    && matches!(bg_plugin::status(), PluginStatus::NotInstalled | PluginStatus::UpdateAvailable)
+                    && bg_plugin::status() == PluginStatus::NotInstalled
                 {
                     self.bg_plugin_prompt = Some(next);
                     self.audio.play(crate::audio::Sfx::ShowModal);
@@ -1874,10 +1880,10 @@ impl App {
             Some(Row::BgDownloadPlugin) => {
                 use crate::install::bg_plugin::{self, PluginStatus};
                 match bg_plugin::status() {
-                    PluginStatus::Active | PluginStatus::NeedsReboot => {
-                        self.tai_ok("Already installed — use Plugin Manager to disable".to_owned());
+                    PluginStatus::Active => {
+                        self.tai_ok("Running — loaded on demand, nothing to uninstall".to_owned());
                     }
-                    PluginStatus::NotInstalled | PluginStatus::UpdateAvailable => {
+                    PluginStatus::NotInstalled => {
                         self.bg_plugin_prompt = Some(crate::data::settings::load().bg_download_mode);
                         self.audio.play(crate::audio::Sfx::ShowModal);
                     }
@@ -2535,23 +2541,19 @@ impl App {
                     self.bg_plugin_prompt = None;
                     self.audio.play(crate::audio::Sfx::HideModal);
                     use crate::install::bg_plugin::PluginStatus;
-                    if matches!(crate::install::bg_plugin::status(), PluginStatus::Active | PluginStatus::NeedsReboot) {
-                        // already the bundled build: only switch the mode, no reinstall or reboot
-                        crate::data::settings::set_bg_download_mode(target_mode);
-                        self.tai_ok(self.lang.tr("bgp-enabled"));
-                        return Ok(());
-                    }
-                    let result = crate::install::bg_plugin::install_or_update();
-                    crate::install::bg_plugin::invalidate();
-                    if result.is_ok() {
-                        crate::data::settings::set_bg_download_mode(target_mode);
-                        self.tai_finish(Ok(()), "Background plugin installed — rebooting...".to_owned());
-                        if let Err(err) = crate::install::lifecycle::reboot() {
-                            let reason = format!("{err:#}");
-                            self.tai_error(self.lang.tr_args("tai-reboot-failed", &[("reason", &reason)]));
-                        }
+                    // loaded into SceShell right now: no config.txt, no reboot
+                    let result = if crate::install::bg_plugin::status() == PluginStatus::Active {
+                        Ok(())
                     } else {
-                        self.tai_finish(result, String::new());
+                        crate::install::bg_plugin::ensure_loaded()
+                    };
+                    crate::install::bg_plugin::invalidate();
+                    match result {
+                        Ok(()) => {
+                            crate::data::settings::set_bg_download_mode(target_mode);
+                            self.tai_ok(self.lang.tr("bgp-enabled"));
+                        }
+                        Err(err) => self.tai_error(format!("{err:#}")),
                     }
                 }
                 AppCommand::Input(InputCommand::Back) => {

@@ -9,6 +9,7 @@
 #include <psp2/kernel/clib.h>
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/promoterutil.h>
+#include <psp2/appmgr.h>
 #include <psp2/sysmodule.h>
 #include <stdint.h>
 #include <string.h>
@@ -156,8 +157,24 @@ static void rm_tree(const char *dir, int depth)
 	sceIoRmdir(dir);
 }
 
-static int promote_dir(const char *stage)
+int sceAppMgrGetStatusByName(const char *name, void *status);
+int sceAppMgrQuitApp(SceUID app_id);
+
+/* An app that has just exited can still hold its AppMgr record, and updating it over that
+ * record fails: release it first (as BHBB does before PromotePkgWithRif). */
+static void release_app(const char *tid)
 {
+	if (plat_app_running(tid) != 0) return; /* running (VitaForge updating itself): never kill it */
+	uint32_t status[32];
+	memset(status, 0, sizeof(status));
+	int r = sceAppMgrGetStatusByName(tid, status);
+	plat_log("promoter app record", r);
+	if (r >= 0) plat_log("promoter release app", sceAppMgrQuitApp((SceUID)status[0x30 / 4]));
+}
+
+static int promote_dir(const char *stage, const char *tid)
+{
+	if (tid && tid[0]) release_app(tid);
 	int paf_loaded = 0, prom_loaded = 0;
 	if (sceSysmoduleIsLoadedInternal(SCE_SYSMODULE_INTERNAL_PAF) < 0) {
 		uint32_t ptr[0x100];
@@ -237,7 +254,7 @@ int vpk_install(const char *vpk_path, zipx_progress cb, void *user, char tid[16]
 		rm_tree(VPK_STAGE, 0);
 		return ZIPX_E_FORMAT;
 	}
-	int pr = promote_dir(VPK_STAGE);
+	int pr = promote_dir(VPK_STAGE, tid);
 	rm_tree(VPK_STAGE, 0);
 	return pr ? ZIPX_E_IO : 0;
 }

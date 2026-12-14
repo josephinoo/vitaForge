@@ -22,6 +22,10 @@ int      plat_exists(const char *path);
 int      plat_mkdir_p(const char *path);                 /* 0 ok */
 int64_t  plat_file_size(const char *path);               /* < 0 if missing */
 int64_t  plat_free_space(const char *path);              /* bytes, < 0 unknown */
+int      plat_is_dir(const char *path);                  /* 1 folder, 0 not / missing */
+int      plat_rmdir(const char *path);                   /* 0 ok, empty folders only */
+void     plat_sync(const char *path);                    /* flush the path's device to the card */
+int      plat_app_running(const char *title_id);         /* 1 running, 0 not, <0 unknown */
 uint64_t plat_us(void);                                  /* monotonic-enough microseconds, for perf logs */
 uint64_t plat_now(void);                                 /* unix seconds */
 void     plat_sleep_ms(uint32_t ms);

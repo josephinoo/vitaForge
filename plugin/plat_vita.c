@@ -74,6 +74,29 @@ int plat_mkdir_p(const char *path)
 	return 0;
 }
 
+int plat_is_dir(const char *p)
+{
+	SceIoStat st;
+	return sceIoGetstat(p, &st) >= 0 && SCE_S_ISDIR(st.st_mode);
+}
+int plat_rmdir(const char *p) { return sceIoRmdir(p) < 0 ? -1 : 0; }
+void plat_sync(const char *path)
+{
+	char dev[16];
+	size_t i = 0;
+	while (path[i] && path[i] != ':' && i < 10) i++;
+	if (path[i] != ':') return;
+	memcpy(dev, path, i + 1);
+	dev[i + 1] = 0;
+	sceIoSync(dev, 0);
+}
+int plat_app_running(const char *title_id)
+{
+	SceUID pid = -1;
+	int r = sceAppMgrGetIdByName(&pid, title_id);
+	if (r >= 0) return 1;
+	return (unsigned)r == 0x80802012u ? 0 : -1; /* AppMgr: no such running app */
+}
 int64_t plat_free_space(const char *path)
 {
 	char dev[16];

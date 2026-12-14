@@ -4,6 +4,7 @@
 #include "../pace.h"
 #include "../plat.h"
 #include "../zipx.h"
+#include "../stage.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -154,6 +155,72 @@ static void dl_sched_tests(void)
 	CHECK(dl_sched_adapt(&s, 800 * 1024, 10000) == 3);        /* +60% (>15%) -> keep 3 */
 }
 
+static void put(const char *dir, const char *rel, const char *text)
+{
+	char p[1024];
+	snprintf(p, sizeof p, "%s/%s", dir, rel);
+	char *slash = strrchr(p, '/'); *slash = 0; plat_mkdir_p(p); *slash = '/';
+	FILE *f = fopen(p, "w"); fputs(text, f); fclose(f);
+}
+static int has(const char *dir, const char *rel, const char *text)
+{
+	char p[1024], b[64] = { 0 };
+	snprintf(p, sizeof p, "%s/%s", dir, rel);
+	FILE *f = fopen(p, "r"); if (!f) return 0;
+	fgets(b, sizeof b, f); fclose(f);
+	return !strcmp(b, text);
+}
+static int there(const char *dir, const char *rel)
+{
+	char p[1024];
+	snprintf(p, sizeof p, "%s/%s", dir, rel);
+	return plat_exists(p);
+}
+
+/* stage.c: shadow-copy publish with an undo folder */
+static void stage_tests(const char *root)
+{
+	char src[512], dst[512], bak[512];
+	snprintf(src, sizeof src, "%s/st_src", root);
+	snprintf(dst, sizeof dst, "%s/st_dst", root);
+	snprintf(bak, sizeof bak, "%s/st_bak", root);
+	stage_rmtree(src); stage_rmtree(dst); stage_rmtree(bak);
+
+	/* new folder: goes in whole */
+	put(src, "Game/a.bin", "new-a"); put(src, "Game/sub/b.bin", "new-b");
+	plat_mkdir_p(dst);
+	CHECK(stage_merge(src, dst, bak) == 0);
+	CHECK(has(dst, "Game/a.bin", "new-a") && has(dst, "Game/sub/b.bin", "new-b"));
+	CHECK(!plat_exists(src) && !plat_exists(bak));
+
+	/* update: replaced file goes to undo, user's save is kept, new file added */
+	put(dst, "Game/save.dat", "mine");
+	put(src, "Game/a.bin", "v2-a"); put(src, "Game/sub/c.bin", "v2-c");
+	CHECK(stage_merge(src, dst, bak) == 0);
+	CHECK(has(dst, "Game/a.bin", "v2-a") && has(dst, "Game/sub/c.bin", "v2-c"));
+	CHECK(has(dst, "Game/save.dat", "mine") && has(dst, "Game/sub/b.bin", "new-b"));
+	CHECK(has(bak, "Game/a.bin", "new-a") && !there(bak, "Game/save.dat"));
+	CHECK(!plat_exists(src));
+
+	/* rollback: the undo folder puts the old version back */
+	CHECK(stage_merge(bak, dst, NULL) == 0);
+	CHECK(has(dst, "Game/a.bin", "new-a") && !plat_exists(bak));
+
+	/* redo after a crash: half the files already moved, the undo keeps the true original */
+	put(src, "Game/a.bin", "v3-a"); put(src, "Game/sub/b.bin", "v3-b");
+	put(bak, "Game/sub/b.bin", "orig-b");                 /* moved aside before the crash */
+	char p[1024]; snprintf(p, sizeof p, "%s/Game/sub/b.bin", dst); remove(p); /* and not yet replaced */
+	CHECK(stage_merge(src, dst, bak) == 0);
+	CHECK(has(dst, "Game/a.bin", "v3-a") && has(dst, "Game/sub/b.bin", "v3-b"));
+	CHECK(has(bak, "Game/sub/b.bin", "orig-b") && has(bak, "Game/a.bin", "new-a"));
+
+	/* a file where a folder now goes, and the reverse */
+	put(src, "Game/sub", "now-a-file");
+	CHECK(stage_merge(src, dst, NULL) == 0 && has(dst, "Game/sub", "now-a-file"));
+	CHECK(stage_rmtree(dst) == 0 && !plat_exists(dst) && stage_rmtree(bak) == 0);
+	CHECK(stage_rmtree(dst) == 0); /* missing is fine */
+}
+
 int main(int argc, char **argv)
 {
 	pace_tests();
@@ -225,6 +292,7 @@ int main(int argc, char **argv)
 		CHECK(job_read(p, &k) < 0);
 		CHECK(!plat_exists("/nonexistent/x"));
 		top_names_test(argv[1]);
+		stage_tests(argv[1]);
 	}
 	printf(fails ? "unit: %d FAILED\n" : "unit: all passed\n", fails);
 	return fails != 0;

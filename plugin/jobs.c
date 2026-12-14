@@ -3,8 +3,8 @@
 #include "plat.h"
 #include <string.h>
 
-static const char *NAMES[] = { "queued", "downloading", "paused", "verifying", "extracting", "completed", "failed", "cancelled" };
-const char *job_status_name(int s) { return s >= 0 && s <= JS_CANCELLED ? NAMES[s] : "failed"; }
+static const char *NAMES[] = { "queued", "downloading", "paused", "verifying", "extracting", "completed", "failed", "cancelled", "committing" };
+const char *job_status_name(int s) { return s >= 0 && s <= JS_COMMITTING ? NAMES[s] : "failed"; }
 
 int kv_get(const char *t, const char *key, char *out, int cap)
 {
@@ -126,7 +126,7 @@ int state_read(const char *path, state_t *s)
 	memset(s, 0, sizeof(*s));
 	kv_get(buf, "status", t, sizeof(t));
 	s->status = JS_FAILED;
-	for (int i = 0; i <= JS_CANCELLED; i++) if (!strcmp(t, NAMES[i])) s->status = i;
+	for (int i = 0; i <= JS_COMMITTING; i++) if (!strcmp(t, NAMES[i])) s->status = i;
 	if (kv_get(buf, "downloaded", t, sizeof(t))) s->downloaded = to_u64(t);
 	if (kv_get(buf, "total", t, sizeof(t))) s->total = to_u64(t);
 	if (kv_get(buf, "extract_done", t, sizeof(t))) s->extract_done = to_u64(t);

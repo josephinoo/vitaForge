@@ -236,9 +236,8 @@ fn bg_plugin_modal(ctx: &egui::Context, lang: Language, status: crate::install::
     use crate::input::InputCommand;
     use crate::install::bg_plugin::PluginStatus;
     let (title_key, confirm_key) = match status {
-        PluginStatus::UpdateAvailable => ("bgp-title-update", "bgp-confirm-update"),
-        PluginStatus::NotInstalled => ("bgp-title-offer", "bgp-confirm-install"),
-        PluginStatus::Active | PluginStatus::NeedsReboot => ("bgp-title-offer", "bgp-confirm-enable"),
+        // loaded on demand: nothing to install, no reboot
+        PluginStatus::NotInstalled | PluginStatus::Active => ("bgp-title-offer", "bgp-confirm-enable"),
     };
     egui::Area::new(egui::Id::new("bg_plugin_modal_scrim"))
         .fixed_pos(egui::Pos2::ZERO)
@@ -279,11 +278,8 @@ fn bg_plugin_modal(ctx: &egui::Context, lang: Language, status: crate::install::
                                 .color(theme::pal().warning),
                         );
                         ui.add_space(12.0);
-                        // what changes, what doesn't, and the cost: one line each so the reboot isn't a surprise
-                        let mut points = vec![("bgp-point-data", theme::pal().text), ("bgp-point-vita", theme::pal().text_dim)];
-                        if !matches!(status, PluginStatus::Active | PluginStatus::NeedsReboot) {
-                            points.push(("bgp-point-reboot", theme::pal().warning));
-                        }
+                        // what changes and what doesn't, one line each
+                        let points = [("bgp-point-data", theme::pal().text), ("bgp-point-vita", theme::pal().text_dim)];
                         for (key, color) in points {
                             ui.label(egui::RichText::new(format!("- {}", lang.tr(key))).size(theme::FONT_BODY).color(color));
                             ui.add_space(4.0);

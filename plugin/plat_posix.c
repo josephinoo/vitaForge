@@ -37,6 +37,18 @@ int plat_rename(const char *a, const char *b) { return rename(a, b); }
 int plat_remove(const char *p) { return unlink(p); }
 int plat_exists(const char *p) { struct stat s; return stat(p, &s) == 0; }
 int64_t plat_file_size(const char *p) { struct stat s; return stat(p, &s) ? -1 : (int64_t)s.st_size; }
+int plat_is_dir(const char *p) { struct stat s; return stat(p, &s) == 0 && S_ISDIR(s.st_mode); }
+int plat_rmdir(const char *p) { return rmdir(p) ? -1 : 0; }
+void plat_sync(const char *p) { (void)p; }
+/* tests: PLAT_RUNNING=<title id> is running for PLAT_RUNNING_CHECKS checks, then closes */
+int plat_app_running(const char *t)
+{
+	const char *r = getenv("PLAT_RUNNING");
+	static int checks = -1;
+	if (!r || strcmp(r, t)) return 0;
+	if (checks < 0) checks = getenv("PLAT_RUNNING_CHECKS") ? atoi(getenv("PLAT_RUNNING_CHECKS")) : 1000000;
+	return checks-- > 0;
+}
 int64_t plat_free_space(const char *p)
 {
 	const char *fake = getenv("PLAT_FREE"); /* tests simulate a nearly full card */

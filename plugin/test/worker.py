@@ -161,6 +161,49 @@ s18 = state(q, "j18")
 check("notification cancel: job paused, priority restored", s18["status"] == "paused" and int(out[2]) == 0)
 check("notification cancel: stays paused (ctl written)", open(q + "j18.ctl").read().startswith("pause"))
 
+# 19. crash-safe publish: an update keeps the user's files, leaves no stage/undo behind
+upd = zipfile_at(os.path.join(root, "upd.zip"), [("a.txt", b"v2"), ("d/new.bin", b"n")])
+q, w = new_case(); os.makedirs(w + "/out/d", exist_ok=True)
+open(w + "/out/a.txt", "w").write("v1"); open(w + "/out/d/save.dat", "w").write("mine")
+job(q, w, "j19", "file://" + upd, ow=1)
+run(q); left = os.listdir(w + "/out")
+check("publish: updated, user file kept", state(q, "j19")["status"] == "completed" and open(w + "/out/a.txt").read() == "v2"
+      and open(w + "/out/d/save.dat").read() == "mine" and open(w + "/out/d/new.bin").read() == "n")
+check("publish: no stage or undo folder left", not any(n.startswith(".vf") for n in left))
+
+# 20. power lost while committing: the move finishes, nothing is downloaded or extracted again
+q, w = new_case(); job(q, w, "j20", "file://FAIL_404")
+os.makedirs(w + "/out/.vfstage_j20/G", exist_ok=True); open(w + "/out/.vfstage_j20/G/x", "w").write("staged")
+os.makedirs(w + "/out/G", exist_ok=True); open(w + "/out/G/x", "w").write("old")
+open(q + "j20.state", "w").write("status=committing\ndownloaded=1\ntotal=1\nextract_done=1\nextract_total=1\nupdated=1\nerror=\n")
+open(q + "j20.ctl", "w").write("cancel")
+r = run(q)
+check("commit redo: finished without a download, cancel ignored", state(q, "j20")["status"] == "completed" and r[1] == 0
+      and open(w + "/out/G/x").read() == "staged" and not os.path.exists(w + "/out/.vfstage_j20") and not os.path.exists(w + "/out/.vfundo_j20"))
+
+# 21. interrupted extraction: the half stage is thrown away, live data untouched until the commit
+q, w = new_case(); job(q, w, "j21", "file://" + good, size=good_size); os.makedirs(w + "/out/.vfstage_j21", exist_ok=True)
+open(w + "/out/.vfstage_j21/junk", "w").write("half")
+run(q); check("stale stage: discarded", state(q, "j21")["status"] == "completed" and not os.path.exists(w + "/out/junk") and os.path.exists(w + "/out/a.txt"))
+
+# 22. waits for the game to close before publishing
+def run_env(q, **env):
+    out = subprocess.run([CLI, q, "10", "0"], capture_output=True, text=True, env={**os.environ, "PLAT_FAST": "1", **env}).stdout.split()
+    return [int(x) for x in out]
+q, w = new_case(); job(q, w, "j22", "file://" + good, size=good_size); open(q + "j22.job", "a").write("title_id=PCSG00001\n")
+run_env(q, PLAT_RUNNING="PCSG00001", PLAT_RUNNING_CHECKS="3")
+check("game open: published once it closes", state(q, "j22")["status"] == "completed" and os.path.exists(w + "/out/a.txt"))
+q, w = new_case(); job(q, w, "j23", "file://" + good, size=good_size); open(q + "j23.job", "a").write("title_id=PCSG00001\n")
+open(q + "j23.ctl", "w").write("pause"); os.remove(q + "j23.ctl")  # no-op, keeps the shape
+# a pause while waiting: nothing reaches the live folder
+import threading
+def pause_soon(): 
+    import time; time.sleep(0.3); open(q + "j23.ctl", "w").write("pause")
+t = threading.Thread(target=pause_soon); t.start()
+run_env(q, PLAT_RUNNING="PCSG00001", PLAT_RUNNING_CHECKS="100000000"); t.join()
+check("game open + pause: live data untouched, stage dropped", state(q, "j23")["status"] == "paused" and not os.path.exists(w + "/out/a.txt")
+      and not os.path.exists(w + "/out/.vfstage_j23"))
+
 shutil.rmtree(root)
 print("worker: all passed" if not fails else f"worker: {fails} FAILED")
 sys.exit(1 if fails else 0)

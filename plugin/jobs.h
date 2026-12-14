@@ -8,7 +8,9 @@
  *   <id>.ctl    "pause" | "resume" | "cancel", written by VitaForge, consumed by the plugin
  * Format: one "key=value" per line. Writes are tmp + rename (atomic). */
 
-enum job_status { JS_QUEUED, JS_DOWNLOADING, JS_PAUSED, JS_VERIFYING, JS_EXTRACTING, JS_COMPLETED, JS_FAILED, JS_CANCELLED };
+enum job_status { JS_QUEUED, JS_DOWNLOADING, JS_PAUSED, JS_VERIFYING, JS_EXTRACTING, JS_COMPLETED, JS_FAILED, JS_CANCELLED,
+	/* data extracted into its stage folder, being moved into place: resumes the move, never re-extracts */
+	JS_COMMITTING };
 
 typedef struct {
 	char url[1024], dest[512], extract_to[512], name[128], md5[33];

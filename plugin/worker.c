@@ -9,6 +9,7 @@
 #include "vpk_vita.h"
 #include "zipx.h"
 #include "pace.h"
+#include "stage.h"
 #include <string.h>
 
 #define MAX_TRIES 5
@@ -113,14 +114,14 @@ static int cancel_requested(void)
 
 static const char *Q; /* queue dir of the running tick (defined below) */
 /* Notification words in the app's language: the app writes <queue>/strings.txt, English if absent. */
-static struct { char dl[48], pause_q[64], inst[48], done[48], ready[64], paused[48], cancelled[48], failed[48]; } S;
+static struct { char dl[48], pause_q[64], inst[48], done[48], ready[64], paused[48], cancelled[48], failed[48], wait_close[64]; } S;
 static void load_strings(void)
 {
 	static char buf[1024];
 	char p[600];
 	strcpy(S.dl, "Downloading"); strcpy(S.inst, "Installing"); strcpy(S.done, "Installed");
 	strcpy(S.ready, "Open VitaForge to install"); strcpy(S.pause_q, "Pause download?"); strcpy(S.paused, "Paused");
-	strcpy(S.cancelled, "Cancelled"); strcpy(S.failed, "Failed");
+	strcpy(S.cancelled, "Cancelled"); strcpy(S.failed, "Failed"); strcpy(S.wait_close, "Close the game to finish");
 	if (!Q || cat(p, sizeof(p), Q, "strings.txt", "")) return;
 	int fd = plat_open(p, PLAT_R);
 	if (fd < 0) return;
@@ -136,6 +137,7 @@ static void load_strings(void)
 	kv_get(buf, "cancelled", S.cancelled, sizeof(S.cancelled));
 	kv_get(buf, "failed", S.failed, sizeof(S.failed));
 	kv_get(buf, "pause_q", S.pause_q, sizeof(S.pause_q));
+	kv_get(buf, "wait_close", S.wait_close, sizeof(S.wait_close));
 }
 
 static const char *job_icon(void);
@@ -401,7 +403,7 @@ static const char *job_icon(void)
 
 /* The one place extraction runs: below SceShell's UI priority, and that priority comes back
  * on every outcome because nothing returns between the two plat_thread_prio calls. */
-static int extract_job(int vpk, char tid[16])
+static int extract_job(const char *into, char tid[16])
 {
 	memset(&X, 0, sizeof(X)); /* else the gap since the last job reads as one slice */
 	zipx_meta_max_us = zipx_io_max_us = zipx_inflate_max_us = 0;
@@ -412,10 +414,9 @@ static int extract_job(int vpk, char tid[16])
 	int prev_io = plat_io_prio_low();
 	plat_probe_start();
 	uint64_t t0 = plat_us();
-	int rc = vpk ? vpk_install(C.job.dest, ex_cb, NULL, tid)
-	             : zipx_extract(C.job.dest, C.job.extract_to,
-	                            /* data re-extracts everything on retry (overwrite=1): no .vfpart */
-	                            C.job.overwrite ? ZIPX_DIRECT : 0, ex_cb, NULL);
+	/* data goes into a fresh stage folder (see publish_data): straight to final names, no .vfpart */
+	int rc = !into ? vpk_install(C.job.dest, ex_cb, NULL, tid)
+	               : zipx_extract(C.job.dest, into, ZIPX_DIRECT, ex_cb, NULL);
 	plat_probe_stop();
 	plat_io_prio_restore(prev_io);
 	plat_thread_prio(prev);
@@ -428,11 +429,79 @@ static int extract_job(int vpk, char tid[16])
 	return rc;
 }
 
+/* <extract_to>/.vfstage_<id> (new files) and .vfundo_<id> (files they replace): siblings of the
+ * data on the same device, so every move is a rename */
+static int stage_paths(char *stage, char *undo)
+{
+	return cat(stage, PLAT_PATH_MAX, C.job.extract_to, "/.vfstage_", C.id) ||
+	       cat(undo, PLAT_PATH_MAX, C.job.extract_to, "/.vfundo_", C.id);
+}
+
+/* Holds the publish until the game that reads this data is closed: files swapped under a
+ * running game are read half old, half new. 0 closed, 2 paused/cancelled meanwhile. */
+static int wait_game_closed(void)
+{
+	if (!C.job.title_id[0]) return 0;
+	while (plat_app_running(C.job.title_id) == 1) {
+		note(S.wait_close, 0, 0, 1);
+		if (cancel_requested()) return 2;
+		plat_sleep_ms(1000);
+	}
+	return 0;
+}
+
+/* Crash-safe data install (shadow copy + redo/undo log):
+ *  1. extract into the stage folder: the live data is untouched until step 3
+ *  2. wait for the game to close; sync; state = committing (the commit point)
+ *  3. move stage into place; replaced files go to the undo folder
+ *  4. sync; drop the undo folder
+ * Power lost before 2: the stage is thrown away and extraction starts over.
+ * Power lost after 2: the job comes back as committing and step 3 runs again (idempotent).
+ * A move that fails puts the undo folder back. 0 ok, 1 failed (state set), 2 interrupted. */
+static int publish_data(char tid[16])
+{
+	static char stage[PLAT_PATH_MAX], undo[PLAT_PATH_MAX];
+	if (stage_paths(stage, undo)) { set(JS_FAILED, "extract path too long"); return 1; }
+	if (C.st.status != JS_COMMITTING) {
+		stage_rmtree(stage); /* half an extraction from before a restart */
+		set(JS_EXTRACTING, NULL);
+		int rc = extract_job(stage, tid);
+		if (rc == ZIPX_E_CANCEL) { stage_rmtree(stage); return 2; }
+		if (rc) { stage_rmtree(stage); set(JS_FAILED, zerr(rc)); toast(S.failed); return 1; }
+		record_data_dirs();
+		if (wait_game_closed()) { stage_rmtree(stage); return 2; }
+		plat_sync(stage);
+		set(JS_COMMITTING, NULL);
+		plat_sync(C.state_path);
+	}
+	note(S.inst, 0, 0, 1);
+	if (stage_merge(stage, C.job.extract_to, undo)) {
+		plat_log("publish: move failed, rolling back", 0);
+		int back = stage_merge(undo, C.job.extract_to, NULL);
+		stage_rmtree(stage);
+		plat_sync(C.job.extract_to);
+		set(JS_FAILED, back ? "couldn't move the data into place (old files kept in .vfundo)" : "couldn't move the data into place");
+		toast(S.failed);
+		return 1;
+	}
+	plat_sync(C.job.extract_to);
+	stage_rmtree(undo);
+	plat_remove(C.job.dest);
+	return 0;
+}
+
 static void run_job(void)
 {
 	char part[600], tid[16] = { 0 };
 	if (cat(part, sizeof(part), C.job.dest, ".part", "")) { set(JS_FAILED, "dest path too long"); return; }
 
+	/* power lost while moving extracted data into place: finish the move, nothing else */
+	if (C.st.status == JS_COMMITTING && !strcmp(C.job.kind, "data")) {
+		int r = publish_data(tid);
+		if (r == 2) goto interrupted;
+		if (r) return;
+		goto completed;
+	}
 	/* the file may already be fully downloaded (crash between rename and state save) */
 	live_ok = 0;
 	dl_on_data = C.job.md5[0] ? live_md5_data : NULL;
@@ -470,6 +539,7 @@ static void run_job(void)
 		if (rc == DL_E_IO) { set(JS_FAILED, "couldn't write the download (disk full?)"); toast(S.failed); return; }
 		if (rc != DL_OK) { set(JS_FAILED, "network error: gave up after 5 retries"); toast(S.failed); return; }
 		if (plat_rename(part, C.job.dest)) { set(JS_FAILED, "couldn't finalise the download"); return; }
+		plat_sync(C.job.dest);
 	}
 	if (C.job.md5[0]) {
 		set(JS_VERIFYING, NULL);
@@ -478,19 +548,17 @@ static void run_job(void)
 		if (v) { plat_remove(C.job.dest); set(JS_FAILED, v < 0 ? "couldn't read the download" : "md5 mismatch: download is corrupt"); return; }
 	}
 	if (!strcmp(C.job.kind, "data")) {
-		set(JS_EXTRACTING, NULL);
-		int rc = extract_job(0, tid);
-		if (rc == ZIPX_E_CANCEL) goto interrupted;
-		if (rc) { set(JS_FAILED, zerr(rc)); toast(S.failed); return; }
-		record_data_dirs();
-		plat_remove(C.job.dest);
+		int r = publish_data(tid);
+		if (r == 2) goto interrupted;
+		if (r) return;
 	} else if (!strcmp(C.job.kind, "vpk")) {
 		set(JS_EXTRACTING, NULL);
-		int rc = extract_job(1, tid);
+		int rc = extract_job(NULL, tid);
 		if (rc == ZIPX_E_CANCEL) goto interrupted;
 		if (rc) { set(JS_FAILED, "vpk install failed"); toast(S.failed); return; }
 		plat_remove(C.job.dest);
 	}
+completed:
 	set(JS_COMPLETED, NULL);
 	notify_completed(Q, C.id, tid);
 	toast(needs_app() ? S.ready : S.done);
@@ -568,6 +636,8 @@ int worker_tick(const char *qdir)
 		}
 		if (C.st.status == JS_COMPLETED || C.st.status == JS_FAILED || C.st.status == JS_CANCELLED) { mark_done(C.id); continue; }
 		poll_ctl();
+		/* half-moved data can't be cancelled or paused: finishing the move is the only safe way out */
+		if (C.st.status == JS_COMMITTING) C.ctl = 0;
 		if (C.ctl == 2) {
 			char part[600];
 			if (!cat(part, sizeof(part), C.job.dest, ".part", "")) plat_remove(part);

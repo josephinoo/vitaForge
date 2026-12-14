@@ -57,7 +57,8 @@ impl Status {
             "downloading" => Status::Downloading,
             "paused" => Status::Paused,
             "verifying" => Status::Verifying,
-            "extracting" => Status::Extracting,
+            // moving the extracted data into place: still "extracting" to the user
+            "extracting" | "committing" => Status::Extracting,
             "completed" => Status::Completed,
             "cancelled" => Status::Cancelled,
             _ => Status::Failed,
@@ -114,6 +115,7 @@ pub fn write_strings(lang: crate::app::i18n::Language) {
         ("cancelled", "dl-phase-cancelled"),
         ("failed", "dl-phase-failed"),
         ("pause_q", "bg-pause-question"),
+        ("wait_close", "bg-wait-close"),
     ];
     let body: String = keys.iter().map(|(key, id)| format!("{key}={}\n", lang.tr(id).replace('\n', " "))).collect();
     let target = Path::new(QUEUE_DIR).join("strings.txt");
@@ -247,6 +249,11 @@ fn unique_id(now_ms: u64) -> u64 {
 
 fn enqueue_with(dir: &Path, job: &Job, bgdl: u8) -> Result<String> {
     std::fs::create_dir_all(dir).with_context(|| format!("couldn't create {}", dir.display()))?;
+    // a job needs the plugin running; if it can't start now the job waits in the queue for it
+    #[cfg(target_os = "vita")]
+    if let Err(err) = super::bg_plugin::ensure_loaded() {
+        super::log_file(&format!("background plugin not loaded: {err:#}"));
+    }
     let id = format!("{:x}", unique_id(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64));
     let body = format!(
         "url={}\ndest={}\nextract_to={}\nname={}\nmd5={}\nkind={}\nsize={}\noverwrite={}\ncreated={}\nbgdl={}\ntitle_id={}\n",
@@ -526,6 +533,8 @@ mod tests {
         assert_eq!(state.status, Status::Extracting);
         assert_eq!((state.downloaded, state.extract_done, state.extract_total), (100, 5, 9));
         assert!(read_state(&dir, "missing").is_none());
+        std::fs::write(dir.join("c.state"), "status=committing\n").unwrap();
+        assert_eq!(read_state(&dir, "c").unwrap().status, Status::Extracting);
         std::fs::write(dir.join("b.state"), "status=failed\nerror=network error: gave up after 5 retries\n").unwrap();
         let failed = read_state(&dir, "b").unwrap();
         assert!(failed.status.is_final() && failed.error.starts_with("network error"));
