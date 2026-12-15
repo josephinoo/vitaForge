@@ -39,54 +39,6 @@ pub fn init() {
     }
 }
 
-/// Receive buffer of the app's TCP sockets. Sized to cover rate x RTT of a far server
-/// (~4 MB/s x 60 ms is 250 KB). Unmeasured on the Vita yet: compare `perf/download` with
-/// and without NO_RCVBUF_FLAG before keeping it.
-#[cfg(target_os = "vita")]
-const APP_RCVBUF: i32 = 256 * 1024;
-/// On-device A/B switch: when this file exists sockets keep the system default buffer.
-#[cfg(target_os = "vita")]
-const NO_RCVBUF_FLAG: &str = "ux0:data/vitaforge/no_rcvbuf";
-
-/// reqwest can't set SO_RCVBUF, so `socket` is wrapped at link time (build.rs:
-/// --wrap=socket) and every TCP socket gets APP_RCVBUF before it connects.
-/// The first one logs the system default for comparison.
-#[cfg(target_os = "vita")]
-#[unsafe(no_mangle)]
-extern "C" fn __wrap_socket(domain: i32, ty: i32, protocol: i32) -> i32 {
-    // newlib's values, the BSD ones
-    const SOL_SOCKET: i32 = 0xffff;
-    const SO_RCVBUF: i32 = 0x1002;
-    const SOCK_STREAM: i32 = 1;
-    unsafe extern "C" {
-        fn __real_socket(domain: i32, ty: i32, protocol: i32) -> i32;
-        fn setsockopt(fd: i32, level: i32, name: i32, value: *const core::ffi::c_void, len: u32) -> i32;
-        fn getsockopt(fd: i32, level: i32, name: i32, value: *mut core::ffi::c_void, len: *mut u32) -> i32;
-    }
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    static LOGGED: std::sync::Once = std::sync::Once::new();
-    let fd = unsafe { __real_socket(domain, ty, protocol) };
-    if fd < 0 || ty & 0xf != SOCK_STREAM {
-        return fd;
-    }
-    let enabled = *ENABLED.get_or_init(|| !std::path::Path::new(NO_RCVBUF_FLAG).exists());
-    LOGGED.call_once(|| {
-        let (mut default, mut len) = (0i32, 4u32);
-        let rc = unsafe { getsockopt(fd, SOL_SOCKET, SO_RCVBUF, (&raw mut default).cast(), &mut len) };
-        let what = if enabled { format!("setting {APP_RCVBUF}") } else { "kept (no_rcvbuf)".to_owned() };
-        crate::install::log_file(&format!("net: SO_RCVBUF default {default} (rc {rc}), {what}"));
-    });
-    if enabled {
-        let size = APP_RCVBUF;
-        let rc = unsafe { setsockopt(fd, SOL_SOCKET, SO_RCVBUF, (&raw const size).cast(), 4) };
-        if rc < 0 {
-            static FAILED: std::sync::Once = std::sync::Once::new();
-            FAILED.call_once(|| crate::install::log_file(&format!("net: setting SO_RCVBUF failed ({rc})")));
-        }
-    }
-    fd
-}
-
 /// False only when the console says the link is down; any query failure counts as online.
 #[cfg(target_os = "vita")]
 pub fn is_online() -> bool {
