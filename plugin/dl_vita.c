@@ -139,7 +139,7 @@ static void wd_watch(int sock)
 
 /* ==== Adaptive parallel keep-alive Range downloader ====
  * 1..3 persistent-TLS workers (Falcon, IEEE TPDS '23), each with 2 pipelined Range requests
- * (Rodriguez & Biersack, IEEE/ACM ToN '02) -> 4x128 KiB ordered sliding window ->
+ * (Rodriguez & Biersack, IEEE/ACM ToN '02) -> DL_WIN_SLOTS x 128 KiB ordered sliding window ->
  * 1 sequential writer to .part (Swargo et al., SC '25) with work-conserving straggler hedging
  * (LÆDGE, USENIX NSDI '21). Preserves zero extra disk space, ux0-safe writes, and live MD5. */
 #define PAR_MIN_TOTAL (4ULL * 1024 * 1024)
@@ -311,7 +311,7 @@ static int dl_get_parallel(const char *url, const char *part, int64_t have, dl_p
 		return DL_E_FALLBACK;
 
 	unsigned char *bufs = (unsigned char *)plat_alloc((size_t)DL_TOTAL_BUFS * DL_CHUNK_SZ);
-	if (!bufs) return DL_E_FALLBACK;
+	if (!bufs) { plat_log("par alloc failed KB", (int)(DL_TOTAL_BUFS * DL_CHUNK_SZ / 1024)); return DL_E_FALLBACK; }
 
 	int out = plat_open(part, PLAT_A);
 	if (out < 0) { plat_free(bufs); return DL_E_IO; }

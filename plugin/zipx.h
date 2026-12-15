@@ -34,6 +34,8 @@ int zipx_top_names(const char *zip_path, void (*cb)(const char *name, void *u), 
 /* 1 if the entry name is safe to join under a destination directory. */
 /* perf counters for the worker log: files written, and us in open+close+rename */
 extern uint32_t zipx_files;
+/* set by the caller between callbacks: 1 = user idle, use 256 KiB card I/O slices */
+extern int zipx_big;
 extern uint64_t zipx_meta_us, zipx_inflate_us, zipx_io_us;
 extern uint64_t zipx_meta_max_us, zipx_inflate_max_us, zipx_io_max_us;
 

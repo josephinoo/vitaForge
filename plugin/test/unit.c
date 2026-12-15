@@ -29,15 +29,15 @@ static void pace_tests(void)
 	for (int i = 0; i < 40; i++) pace_rest_ms(&p, 10, 1, 1000, 0, 4);
 	CHECK(p.k_q8 == 256);                                        /* in use: never below 1x */
 	for (int i = 0; i < 40; i++) pace_rest_ms(&p, 10, 1, 1000, 1, 4);
-	CHECK(p.k_q8 == 64);                                         /* idle: down to 0.25x */
-	CHECK(pace_rest_ms(&p, 100, 0, 0, 1, 4) == 25);
+	CHECK(p.k_q8 == 16);                                         /* idle: down to 1/16x */
+	CHECK(pace_rest_ms(&p, 100, 0, 0, 1, 4) == 6);
 	CHECK(pace_rest_ms(&p, 1, 0, 0, 1, 4) == 4);                 /* floor */
 	CHECK(pace_rest_ms(&p, 100, 0, 0, 0, 4) == 100);             /* user back: 1x at once */
 	{ /* a folder filling up: the baseline follows slow growth instead of reading it as contention */
 		pace_t q; pace_init(&q);
 		uint64_t per = 1000;
 		for (int i = 0; i < 200; i++) { pace_rest_ms(&q, 10, 1, per, 1, 4); per += per / 100; }
-		CHECK(q.k_q8 == 64);
+		CHECK(q.k_q8 == 16);
 		CHECK(q.base_us > 1000);
 	}
 	{ /* files == 0 leaves the state alone; rest capped at 1 s */
@@ -110,13 +110,19 @@ static void dl_sched_tests(void)
 	CHECK(win == 1 && ab == -1);
 	CHECK(!dl_sched_peek_ready(&s, &bidx, &off, &len));
 
-	/* Fast worker 1 pulls chunks 2 and 3 while worker 0 is stalled on chunk 0 */
+	/* Fast worker 1 pulls chunks 2..4 while worker 0 is stalled on chunk 0 (all fit the window) */
 	CHECK(dl_sched_take(&s, 1, 300, 1, &t1) == 1 && t1.chunk_idx == 2);
 	dl_sched_done(&s, 1, 2, 0, &win, &ab);
 	CHECK(dl_sched_take(&s, 1, 400, 1, &t1) == 1 && t1.chunk_idx == 3);
 	dl_sched_done(&s, 1, 3, 0, &win, &ab);
+	/* Tail chunk 4 has exact remaining length (100 bytes); fail once -> re-queued and succeeds */
+	CHECK(dl_sched_take(&s, 1, 450, 1, &t1) == 1 && t1.chunk_idx == 4 && t1.len == 100);
+	dl_sched_fail(&s, 1, 4, 0);
+	CHECK(!s.failed);
+	CHECK(dl_sched_take(&s, 1, 460, 1, &t1) == 1 && t1.chunk_idx == 4 && t1.len == 100);
+	dl_sched_done(&s, 1, 4, 0, &win, &ab);
 
-	/* Window is now full (slots 1..3 ready, slot 0 inflight): no hedge before DL_HEDGE_US */
+	/* No forward chunk left, slot 0 inflight: no hedge before DL_HEDGE_US */
 	CHECK(dl_sched_take(&s, 1, 100 + DL_HEDGE_US - 1, 1, &th) == 0);
 	/* A pipelined take never hedges */
 	CHECK(dl_sched_take(&s, 1, 100 + DL_HEDGE_US, 0, &th) == 0 && s.hedges == 0);
@@ -126,23 +132,14 @@ static void dl_sched_tests(void)
 	/* Hedger wins -> tells caller to abort stalled worker 0 */
 	dl_sched_done(&s, 1, 0, 1, &win, &ab);
 	CHECK(win == 1 && ab == 0);
-	/* Writer pops 0 (from hedge buf), then 1, 2, 3 in strict order */
+	/* Writer pops 0 (from hedge buf), then 1..4 in strict order */
 	CHECK(dl_sched_peek_ready(&s, &bidx, &off, &len) && bidx == DL_WIN_SLOTS && off == 1000 && len == 1024);
 	dl_sched_release_written(&s);
-	/* Stalled worker 0 finishes aborting -> slot 0 becomes reusable for chunk 4 */
-	dl_sched_fail(&s, 0, 0, 0);
-	for (uint64_t want = 1; want <= 3; want++) {
-		CHECK(dl_sched_peek_ready(&s, &bidx, &off, &len) && off == 1000 + want * 1024);
+	dl_sched_fail(&s, 0, 0, 0); /* stalled worker 0 finishes aborting */
+	for (uint64_t want = 1; want <= 4; want++) {
+		CHECK(dl_sched_peek_ready(&s, &bidx, &off, &len) && off == 1000 + want * 1024 && len == (want == 4 ? 100u : 1024u));
 		dl_sched_release_written(&s);
 	}
-	/* Tail chunk 4 has exact remaining length (100 bytes); fail once -> re-queued and succeeds */
-	CHECK(dl_sched_take(&s, 0, 900, 1, &t0) == 1 && t0.chunk_idx == 4 && t0.len == 100);
-	dl_sched_fail(&s, 0, 4, 0);
-	CHECK(!s.failed);
-	CHECK(dl_sched_take(&s, 1, 950, 1, &t1) == 1 && t1.chunk_idx == 4 && t1.len == 100);
-	dl_sched_done(&s, 1, 4, 0, &win, &ab);
-	CHECK(dl_sched_peek_ready(&s, &bidx, &off, &len) && len == 100);
-	dl_sched_release_written(&s);
 	CHECK(dl_sched_finished(&s));
 
 	/* Falcon online concurrency controller: 2 -> probe 3 -> keep if >15% gain, else back off */

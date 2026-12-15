@@ -279,14 +279,16 @@ static int ex_cb(uint64_t done, uint64_t total, void *u)
 	 * 10 s inflating, ~35 ms slices) and SceShell crawled: rest as long as the slice worked */
 	{
 		uint32_t worked = X.last ? (uint32_t)((t0 - X.last) / 1000u) : 0;
-		uint32_t floor_ms = strcmp(C.job.kind, "data") ? 8 : 4;
+		int idle = plat_user_idle_ms() >= 5000u;
+		/* idle: nobody waits on the shell, so short rests and 256 KiB card I/O (<128 KiB is the slow path) */
+		uint32_t floor_ms = idle ? 1 : strcmp(C.job.kind, "data") ? 8 : 4;
+		zipx_big = idle;
 		/* adaptive (MS Manners / TCP Nice): creating files in a folder of thousands walks it on the
 		 * card, and SceShell's reads queue behind those kernel-side ops (no thread priority reaches
 		 * them). Our own open/close latency rising above its baseline means the shell is on the card:
 		 * back off; nobody touching the pad: rest less. See pace.c. */
 		uint64_t meta_us = zipx_meta_us >= ex_meta_seen ? zipx_meta_us - ex_meta_seen : zipx_meta_us;
 		uint32_t files = zipx_files >= ex_files_seen ? zipx_files - ex_files_seen : zipx_files;
-		int idle = plat_user_idle_ms() >= 5000u;
 		X.idle_calls += (unsigned)idle;
 		uint32_t rest = pace_rest_ms(&ex_pace, worked, files, meta_us, idle, floor_ms);
 		plat_sleep_ms(rest);

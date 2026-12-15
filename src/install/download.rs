@@ -136,18 +136,21 @@ fn eta_elapsed(elapsed_secs: f64, received: u64, base: u64) -> u32 {
 const MAX_ATTEMPTS: u32 = 5;
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const STALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Max part files on disk (resume and force_parts accept up to this many).
 pub const PARALLEL_PARTS: usize = 4;
+/// Streams for a new big download: >3 TCP flows lose airtime on 2.4 GHz WiFi.
+const DEFAULT_PARTS: usize = 3;
 const MIN_PARALLEL_BYTES: u64 = 1024 * 1024;
 const MID_PARALLEL_BYTES: u64 = 8 * 1024 * 1024;
 
-/// Picks 1 / 2 / PARALLEL_PARTS streams based on remote size so small files avoid range overhead.
+/// Picks 1 / 2 / DEFAULT_PARTS streams based on remote size so small files avoid range overhead.
 pub fn adaptive_parts(total: u64) -> usize {
     if total < MIN_PARALLEL_BYTES {
         1
     } else if total < MID_PARALLEL_BYTES {
-        2.min(PARALLEL_PARTS)
+        2
     } else {
-        PARALLEL_PARTS
+        DEFAULT_PARTS
     }
 }
 
@@ -541,7 +544,7 @@ impl PartsReader {
     pub fn open(dest: &Path) -> std::io::Result<Self> {
         let lens: Vec<u64> = (0..PARALLEL_PARTS).map(|i| downloaded_len_of(dest, i)).collect();
         let mut files = vec![(std::fs::File::open(dest)?, 0, lens[0], 0)];
-        // 1, 2 or 4 parts (adaptive_parts): count the part files actually on disk.
+        // 1..=PARALLEL_PARTS parts (adaptive_parts, force_parts, older 4-part partials): count the part files actually on disk.
         let parts = (1..PARALLEL_PARTS).take_while(|&i| part_path(dest, i).exists()).count() + 1;
         if parts > 1 {
             // dest is exactly part 0 (fetch_file_from finishes half-done joins), so its length is the chunk;
@@ -793,7 +796,11 @@ async fn fetch_file_from(
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
         .filter(|n| (1..=PARALLEL_PARTS).contains(n));
-    let part_count = forced.unwrap_or_else(|| probe.as_ref().map_or(PARALLEL_PARTS, |p| adaptive_parts(p.total)));
+    // A partial left by an older build keeps its split: resume it with the part count on disk.
+    let on_disk = (1..PARALLEL_PARTS).take_while(|&i| part_path(dest, i).exists()).count() + 1;
+    let part_count = forced
+        .or((on_disk > 1).then_some(on_disk))
+        .unwrap_or_else(|| probe.as_ref().map_or(DEFAULT_PARTS, |p| adaptive_parts(p.total)));
     let ranges = probe.as_ref().map(|p| split_ranges(p.total, part_count));
     // A single-stream partial longer than part 0 can't be split; finish it as one stream.
     let fits = ranges.as_ref().is_some_and(|r| {
@@ -1186,7 +1193,7 @@ mod tests {
     fn adaptive_parts_scales_with_size() {
         assert_eq!(adaptive_parts(512 * 1024), 1);
         assert_eq!(adaptive_parts(2 * 1024 * 1024), 2);
-        assert_eq!(adaptive_parts(16 * 1024 * 1024), PARALLEL_PARTS);
+        assert_eq!(adaptive_parts(16 * 1024 * 1024), DEFAULT_PARTS);
     }
     #[test]
     fn extract_validator_prefers_strong_etag_over_last_modified() {

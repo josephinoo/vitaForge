@@ -7,6 +7,10 @@
 
 /* bigger ux0 requests are faster on stock firmware; two of these live during an extract */
 #define CHUNK (64 * 1024) /* smaller slices: each one holds the card and CPU away from SceShell */
+#define BIG_CHUNK (256 * 1024) /* used while the user is idle (zipx_big), if the buffers fit */
+int zipx_big;
+static uint32_t buf_cap = CHUNK;
+static uint32_t slice(void) { return zipx_big ? buf_cap : CHUNK; }
 static char name_buf[1024], path_buf[PLAT_PATH_MAX];
 
 static uint32_t u16(const unsigned char *p) { return p[0] | p[1] << 8; }
@@ -250,7 +254,8 @@ static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
 
 	int stream_end = 0;
 	while (rc == ZIPX_OK && !stream_end && (left > 0 || (e->method == 8 && zs.avail_in))) {
-		uint32_t n = left > CHUNK ? CHUNK : (uint32_t)left;
+		uint32_t sl = slice();
+		uint32_t n = left > sl ? sl : (uint32_t)left;
 		if (n) {
 			uint64_t t0 = plat_us();
 			/* small pieces come from the read window, big ones straight from the card */
@@ -275,12 +280,13 @@ static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
 			zs.avail_in = n;
 			do {
 				zs.next_out = out_buf;
-				zs.avail_out = CHUNK;
+				uint32_t osl = slice();
+				zs.avail_out = osl;
 				uint64_t t0 = plat_us();
 				int z = inflate(&zs, Z_NO_FLUSH);
 				ACC(inflate, plat_us() - t0);
 				if (z != Z_OK && z != Z_STREAM_END && z != Z_BUF_ERROR) { rc = ZIPX_E_FORMAT; break; }
-				uint32_t have = CHUNK - zs.avail_out;
+				uint32_t have = osl - zs.avail_out;
 				if (have) {
 					uint64_t t1 = plat_us();
 					int w = plat_write(out, out_buf, have);
@@ -378,8 +384,16 @@ int zipx_extract(const char *zip_path, const char *dest_dir, int overwrite, zipx
 	made_next = 0;
 	memset(&X, 0, sizeof(X));
 	if (rc == ZIPX_OK) {
-		X.in = (unsigned char *)plat_alloc(CHUNK);
-		X.out = (unsigned char *)plat_alloc(CHUNK);
+		buf_cap = BIG_CHUNK;
+		X.in = (unsigned char *)plat_alloc(BIG_CHUNK);
+		X.out = (unsigned char *)plat_alloc(BIG_CHUNK);
+		if (!X.in || !X.out) { /* SceShell short on memory: the old 64 KiB buffers */
+			plat_free(X.in);
+			plat_free(X.out);
+			buf_cap = CHUNK;
+			X.in = (unsigned char *)plat_alloc(CHUNK);
+			X.out = (unsigned char *)plat_alloc(CHUNK);
+		}
 		if (!X.in || !X.out) rc = ZIPX_E_IO;
 	}
 	uint64_t done = 0;

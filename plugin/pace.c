@@ -1,6 +1,6 @@
 #include "pace.h"
 
-enum { K1 = 256, K_IDLE_MIN = K1 / 4, K_MAX = 8 * K1, REST_MAX_MS = 1000 };
+enum { K1 = 256, K_IDLE_MIN = K1 / 16, K_MAX = 8 * K1, REST_MAX_MS = 1000 };
 
 void pace_init(pace_t *p)
 {

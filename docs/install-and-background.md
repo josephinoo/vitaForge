@@ -269,3 +269,10 @@ at boot:
 - Venkataramani, Kokku & Dahlin, *TCP Nice*, OSDI 2002
 - Hahn et al., *FastTrack: Foreground App-Aware I/O Management*, USENIX ATC 2018
 - Hwang et al., *ZMS: Zone Abstraction for Mobile Flash Storage*, USENIX ATC 2024
+
+## Optional speed plugins
+
+VitaForge stays in userland and needs no kernel plugin. Users who install
+[vita-turbo-wifi](https://github.com/juanjsebgarcia/vita-turbo-wifi) (HT40, no WiFi power-save,
+bigger RX buffer) or [vita-turbo-storage](https://github.com/juanjsebgarcia/vita-turbo-storage)
+(faster SD2Vita / memory card I/O) get faster downloads and extraction with no change on our side.

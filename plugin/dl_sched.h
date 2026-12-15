@@ -9,10 +9,10 @@
 #include <stdint.h>
 
 #define DL_MAX_WORKERS  3
-#define DL_WIN_SLOTS    4
-#define DL_TOTAL_BUFS   (DL_WIN_SLOTS + 1) /* slots 0..3 + 1 dedicated hedge buffer */
-#define DL_CHUNK_SZ     (128u * 1024u)     /* 5 x 128 KiB = 640 KiB in SceShell */
-#define DL_HEDGE_US     (6000000ULL)       /* 6 s head-of-line stall before hedging */
+#define DL_WIN_SLOTS    8 /* 4 let one slow chunk stall every worker (archive.org, 2026-12-15) */
+#define DL_TOTAL_BUFS   (DL_WIN_SLOTS + 1) /* slots + 1 dedicated hedge buffer */
+#define DL_CHUNK_SZ     (128u * 1024u)     /* 9 x 128 KiB = 1.1 MiB in SceShell */
+#define DL_HEDGE_US     (2000000ULL)       /* 2 s head-of-line stall before hedging (a chunk takes ~0.3-0.9 s) */
 #define DL_CHUNK_RETRIES 5
 
 enum {

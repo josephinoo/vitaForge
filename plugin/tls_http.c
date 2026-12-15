@@ -637,9 +637,9 @@ static DaemonHttpStream* open_ex_internal(const char* url,
 
         int sndTo = 15 * 1000 * 1000;
         int rcvTo = 30 * 1000 * 1000;
-        /* Keep-alive parallel workers share SceShell's SceNet pool: 3 x 128K stays below the old 3 x 256K,
+        /* Keep-alive parallel workers share SceShell's SceNet pool: 3 x 192K stays below the old 3 x 256K,
          * and two pipelined 128K chunks need ~rate x RTT (~150 KB at 150 ms) of window per socket */
-        int rcvBuf = keepAliveReq ? (128 * 1024) : (256 * 1024);
+        int rcvBuf = keepAliveReq ? (192 * 1024) : (256 * 1024);
         int sndBuf = keepAliveReq ? (16 * 1024) : (64 * 1024);
         int noDelay = 1;
         sceNetSetsockopt(sock, SCE_NET_SOL_SOCKET, SCE_NET_SO_SNDTIMEO, &sndTo, sizeof(sndTo));
