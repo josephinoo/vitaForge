@@ -1743,12 +1743,10 @@ impl App {
         self.bg_plugin_offer_at = None;
         let settings = crate::data::settings::load();
         let status = bg_plugin::status();
-        // mode on but plugin missing/outdated is broken, so always ask; a plain offer stops after the user declined it twice
+        // Only ask when the user turned background mode on and the plugin is missing/outdated; never offer it unasked (in-app is the default).
         let broken = settings.bg_download_mode != BackgroundDownloadMode::Off
             && matches!(status, PluginStatus::NotInstalled | PluginStatus::UpdateAvailable);
-        let offer = settings.bg_download_mode == BackgroundDownloadMode::Off
-            && settings.bg_offer_declines < crate::data::settings::BG_OFFER_MAX_DECLINES;
-        let wanted = crate::data::settings::BG_DOWNLOADS_AVAILABLE && (broken || offer);
+        let wanted = crate::data::settings::BG_DOWNLOADS_AVAILABLE && broken;
         if wanted {
             self.bg_plugin_prompt = Some(BackgroundDownloadMode::DownloadAndInstall);
             self.audio.play(crate::audio::Sfx::ShowModal);
