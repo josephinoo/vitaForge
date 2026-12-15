@@ -1300,7 +1300,8 @@ async fn try_queue_bg_data(entry: &AppEntry, data_url: &str, data_dest: &Path) -
     let safe_key = if key.is_empty() { "data".to_owned() } else { key };
     // the plugin can't pick an archive.org node itself and gets stuck on slow ones: hand it the fastest
     // (plain http only comes back with an md5, which the plugin verifies)
-    let (url, md5) = match download::fastest_archive_node(data_url).await {
+    let fastest = download::fastest_archive_node(data_url).await.and_then(|(nodes, md5)| Some((nodes.into_iter().next()?, md5)));
+    let (url, md5) = match fastest {
         Some((node, md5)) => {
             log_file(&format!("bg data for '{}' from {node}", entry.name));
             (node, md5.unwrap_or_default())
@@ -1546,7 +1547,7 @@ async fn run_vita(
         if try_queue_bg_data(entry, data_url, data_dest).await? {
             return Ok(Progress::DataQueued);
         }
-        let md5 = fetch_data(data_url, &temp_data_path(entry), tx, cancel).await?;
+        let md5 = fetch_data(data_url, &temp_data_path(entry), tx, cancel, &download::Overlap::default()).await?;
         extract_after_promote(&temp_data_path(entry), data_dest, md5, tx, cancel).await?;
         if defer {
             installed::stamp_aux_hash(&Path::new("ux0:app").join(&titleid), &entry.hash2);
@@ -1628,6 +1629,7 @@ async fn fetch_data(
     dest: &Path,
     tx: &watch::Sender<Progress>,
     cancel: &Arc<AtomicBool>,
+    overlap: &download::Overlap,
 ) -> Result<Option<String>> {
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("couldn't create {}", dir.display()))?;
@@ -1642,7 +1644,7 @@ async fn fetch_data(
             total,
             elapsed_secs,
         }
-    }, cancel)
+    }, cancel, overlap)
     .await;
     let bytes = download::downloaded_len(dest).saturating_sub(before);
     let secs = started.elapsed().as_secs_f64().max(0.001);
@@ -1655,6 +1657,9 @@ async fn fetch_data(
     fetched.context("couldn't download the required game data")
 }
 
+/// On-device A/B switch: when this file exists, game data is extracted after its download, not during it.
+const NO_OVERLAP_FLAG: &str = "ux0:data/vitaforge/no_overlap";
+
 async fn stage_data_and_vpk(
     data_url: &str,
     dest: &Path,
@@ -1663,23 +1668,46 @@ async fn stage_data_and_vpk(
     tx: &watch::Sender<Progress>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<Option<Option<String>>> {
-    let md5 = fetch_data(data_url, dest, tx, cancel).await?;
+    let overlap = Arc::new(download::Overlap::default());
+    let extract_started = std::time::Instant::now();
+    // Extraction follows the download, segment by segment. Not with `defer`: that data lands
+    // inside the app dir, which the promoter has to create first.
+    let live = (!defer && !Path::new(NO_OVERLAP_FLAG).exists()).then(|| {
+        // Staged, not extracted over ux0:data: a failed VPK must not leave new data beside the old app.
+        let _ = std::fs::remove_dir_all(DATA_STAGE_DIR);
+        spawn_data_extract_with(dest, Path::new(DATA_STAGE_DIR), None, Some(overlap.clone()), tx, cancel)
+    });
+    let md5 = match fetch_data(data_url, dest, tx, cancel, &overlap).await {
+        Ok(md5) => md5,
+        Err(err) => {
+            // let the extraction roll back what it wrote before the next try
+            if let Some(task) = live {
+                let _ = task.await;
+            }
+            return Err(err);
+        }
+    };
     if defer {
         // Data lands inside the app dir: the promoter must run first, so only the VPK overlaps.
         let vpk_res = download(vpk_url, Path::new(TEMP_VPK), tx, cancel).await;
         vpk_res?;
         return Ok(Some(md5));
     }
-    let extract_started = std::time::Instant::now();
-    // Staged, not extracted over ux0:data: a failed VPK must not leave new data beside the old app.
-    let _ = std::fs::remove_dir_all(DATA_STAGE_DIR);
-    let extract_task = spawn_data_extract(dest, Path::new(DATA_STAGE_DIR), md5, tx, cancel);
-    // Overlap VPK network download with Game Data ZIP extraction on disk
+    let overlapped = live.is_some();
+    let extract_task = live.unwrap_or_else(|| {
+        let _ = std::fs::remove_dir_all(DATA_STAGE_DIR);
+        spawn_data_extract(dest, Path::new(DATA_STAGE_DIR), md5, tx, cancel)
+    });
+    // Overlap VPK network download with the rest of the Game Data ZIP extraction
     let vpk_res = download(vpk_url, Path::new(TEMP_VPK), tx, cancel).await;
     log_file(&format!("vpk download {}, waiting for game data", if vpk_res.is_ok() { "ok" } else { "failed" }));
     log_file("awaiting the game data worker");
     let extract_res = extract_task.await.context("the data extract worker crashed")?;
-    log_file(&format!("game data extract + md5: {:.0}s", extract_started.elapsed().as_secs_f64()));
+    log_file(&format!(
+        "game data {}: {:.0}s",
+        if overlapped { "download + extract + md5 (overlapped)" } else { "extract + md5" },
+        extract_started.elapsed().as_secs_f64()
+    ));
     extract_res?;
     vpk_res?;
     Ok(None)
@@ -1693,14 +1721,38 @@ fn spawn_data_extract(
     tx: &watch::Sender<Progress>,
     cancel: &Arc<AtomicBool>,
 ) -> tokio::task::JoinHandle<Result<()>> {
-    let _ = tx.send(Progress::Extracting { done: 0, total: 0, file: 0, files: 0 });
+    spawn_data_extract_with(dest, data_dest, md5, None, tx, cancel)
+}
+/// `live`: the download is still running; extraction reads its parts as they arrive
+/// (or waits for the end when it published no zip index) and takes the md5 from it.
+fn spawn_data_extract_with(
+    dest: &Path,
+    data_dest: &Path,
+    md5: Option<String>,
+    live: Option<Arc<download::Overlap>>,
+    tx: &watch::Sender<Progress>,
+    cancel: &Arc<AtomicBool>,
+) -> tokio::task::JoinHandle<Result<()>> {
+    if live.is_none() {
+        let _ = tx.send(Progress::Extracting { done: 0, total: 0, file: 0, files: 0 });
+    }
     let tx_worker = tx.clone();
     let cancel_worker = cancel.clone();
     let data_dest_owned = data_dest.to_path_buf();
     let dest_owned = dest.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        let parts = download::PartsReader::open(&dest_owned)
-            .context("couldn't reopen the downloaded game data")?;
+        let layout = live.as_ref().and_then(|overlap| overlap.wait_layout(&cancel_worker));
+        if let (Some(overlap), None) = (&live, &layout) {
+            overlap.wait_done(&cancel_worker);
+            if !overlap.succeeded() {
+                // the download reports why; nothing was written yet
+                bail!("the game data download didn't finish");
+            }
+        }
+        let parts = match (&live, &layout) {
+            (Some(overlap), Some(layout)) => download::PartsReader::live(&dest_owned, layout, overlap.clone(), cancel_worker.clone()),
+            _ => download::PartsReader::open(&dest_owned).context("couldn't reopen the downloaded game data")?,
+        };
         let mut written = Vec::new();
         let mut hashing = download::HashingReader::new(parts);
         let extracted = extract_from(
@@ -1709,10 +1761,23 @@ fn spawn_data_extract(
             &cancel_worker,
             &mut written,
             |done, total, file, files| {
-                let _ = tx_worker.send(Progress::Extracting { done, total, file, files });
+                // the download owns the progress bar until it ends
+                if live.as_ref().is_none_or(|overlap| !overlap.running()) {
+                    let _ = tx_worker.send(Progress::Extracting { done, total, file, files });
+                }
             },
         );
+        // Live, the download may still be finishing the segments that hold the zip index.
+        let download_ok = live.as_ref().is_none_or(|overlap| {
+            overlap.wait_done(&cancel_worker);
+            overlap.succeeded()
+        });
+        let md5 = match &live {
+            Some(overlap) => overlap.md5(),
+            None => md5,
+        };
         let verdict = match (&extracted, md5) {
+            (Ok(()), _) if !download_ok => Err(anyhow::anyhow!("the game data download didn't finish")),
             (Ok(()), Some(expected)) => {
                 let actual = hashing.finish(|percent| {
                     if cancel_worker.load(Ordering::Relaxed) {
@@ -1734,7 +1799,8 @@ fn spawn_data_extract(
             for path in &written {
                 let _ = std::fs::remove_file(path);
             }
-            if !matches!(&verdict, Err(e) if e.to_string() == CANCELLED_MESSAGE) {
+            // Only a whole download is thrown away: an unfinished one resumes on the next try.
+            if download_ok && !matches!(&verdict, Err(e) if e.to_string() == CANCELLED_MESSAGE) {
                 discard_data_download(&dest_owned);
             }
         }
@@ -2042,11 +2108,7 @@ fn extract_streaming(
     source.seek(SeekFrom::Start(total_bytes - tail_len))?;
     let mut tail = vec![0u8; tail_len as usize];
     source.read_exact(&mut tail)?;
-    let eocd = (0..tail.len().saturating_sub(21))
-        .rev()
-        .find(|&i| u32_at(&tail, i) == 0x0605_4b50)
-        .ok_or_else(|| anyhow::anyhow!("the download isn't a valid zip"))?;
-    let (count, cd_size, cd_offset) = (u16_at(&tail, eocd + 10), u32_at(&tail, eocd + 12), u32_at(&tail, eocd + 16));
+    let (count, cd_size, cd_offset) = download::eocd(&tail).ok_or_else(|| anyhow::anyhow!("the download isn't a valid zip"))?;
     if count == 0xFFFF || cd_size == u32::MAX || cd_offset == u32::MAX {
         return Err(unsupported("zip64"));
     }

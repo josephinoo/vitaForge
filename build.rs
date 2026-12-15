@@ -4,6 +4,8 @@ fn main() {
     println!("cargo:rerun-if-changed=tools/vita-sce-gap.ld");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("vita") {
         println!("cargo:rustc-link-arg=-Wl,-T,tools/vita-sce-gap.ld");
+        // net.rs sets the receive buffer of every TCP socket the app opens (reqwest has no option)
+        println!("cargo:rustc-link-arg=-Wl,--wrap=socket");
     }
     println!("cargo:rerun-if-env-changed=SERVER_URL");
     println!("cargo:rerun-if-env-changed=SERVER_URL_FALLBACK");
