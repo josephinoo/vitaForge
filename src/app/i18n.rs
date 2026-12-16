@@ -23,6 +23,16 @@ impl Language {
             Self::Portuguese => "Português",
         }
     }
+    /// The language key news are published under ("es", "en"...).
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Spanish => "es",
+            Self::English => "en",
+            Self::French => "fr",
+            Self::Italian => "it",
+            Self::Portuguese => "pt",
+        }
+    }
     pub fn detect() -> Self {
         #[cfg(target_os = "vita")]
         {

@@ -1,7 +1,7 @@
+pub mod news;
 pub mod api;
 pub mod auth;
 pub mod cache_manager;
-pub mod chat;
 pub mod client_id;
 pub mod settings;
 pub mod source;

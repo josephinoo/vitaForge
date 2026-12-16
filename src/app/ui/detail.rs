@@ -96,7 +96,8 @@ pub(crate) fn detail_screen(
         ];
         commands.extend(button_hints(ctx, lang, &hints, None));
     } else if lightbox.is_some() {
-        let hints = [(Glyph::Circle, lang.btn_back())];
+        let browse = lang.tr("lightbox-browse");
+        let hints = [(Glyph::Circle, lang.btn_back()), (Glyph::Shoulders, browse.as_str())];
         commands.extend(button_hints(ctx, lang, &hints, None));
     } else {
         let mut hints = vec![(Glyph::Circle, lang.btn_back())];
@@ -131,6 +132,8 @@ pub(crate) fn detail_screen(
                 }
             }
         }
+        let report = lang.tr("bugreport-btn");
+        hints.push((Glyph::Select, report.as_str()));
         commands.extend(button_hints(
             ctx,
             lang,

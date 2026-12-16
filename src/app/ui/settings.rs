@@ -237,6 +237,7 @@ pub(crate) struct SettingsView<'a> {
     pub psp_storage: crate::data::settings::PspStorage,
     pub roms_dirs: &'a [String],
     pub purge_armed: bool,
+    pub logout_armed: bool,
     pub plugins: PluginsView<'a>,
     pub auth_form: &'a crate::app::AuthForm,
     pub auth_busy: bool,
@@ -710,7 +711,8 @@ fn account_section(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<Ap
         }
 
         // Center content: "Log out" + icon, subtitle "Disconnect your VitaForge account from this console"
-        let logout_galley = ui.fonts(|f| f.layout_no_wrap(lang.tr("auth-logout"), font(FONT_BODY), pal().danger));
+        let logout_label = if view.logout_armed { lang.settings_purge_confirm().to_owned() } else { lang.tr("auth-logout") };
+        let logout_galley = ui.fonts(|f| f.layout_no_wrap(logout_label, font(FONT_BODY), pal().danger));
         let icon_w = 15.0;
         let gap = 6.0;
         let total_w = logout_galley.size().x + gap + icon_w;
@@ -1553,7 +1555,7 @@ mod tests {
                             psp_install_target: crate::data::settings::PspInstallTarget::Adrenaline,
                             psp_storage: crate::data::settings::PspStorage::Ux0,
                             roms_dirs: &[],
-                            purge_armed: false,
+                            purge_armed: false, logout_armed: false,
                             plugins: PluginsView {
                                 tai: Some(&snapshot),
                                 outdated: &[],
@@ -1610,7 +1612,7 @@ mod tests {
                         lang: Language::English, nav: &nav, catalog_count: 0, stats: &stats,
                         cache_notice: None, install_notifications: true, queue_without_asking: false, sound_effects: true,
                         psp_install_target: crate::data::settings::PspInstallTarget::Adrenaline,
-                        psp_storage: crate::data::settings::PspStorage::Ux0, roms_dirs: &[], purge_armed: false,
+                        psp_storage: crate::data::settings::PspStorage::Ux0, roms_dirs: &[], purge_armed: false, logout_armed: false,
                         plugins: PluginsView { tai: Some(&snapshot), outdated: &[], pending_reboot: false,
                             reboot_armed: false, armed: None, notice: None, notice_error: false },
                         appear: 1.0,

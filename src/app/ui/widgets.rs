@@ -11,6 +11,7 @@ pub(crate) enum Glyph {
     Square,
     Shoulders,
     Start,
+    Select,
 }
 
 static BUTTON_TEXTURES: std::sync::OnceLock<[egui::TextureHandle; 4]> = std::sync::OnceLock::new();
@@ -53,7 +54,7 @@ pub(crate) fn button_texture(ctx: &egui::Context, glyph: Glyph) -> Option<egui::
         Glyph::Circle => Some(textures[1].clone()),
         Glyph::Triangle => Some(textures[2].clone()),
         Glyph::Square => Some(textures[3].clone()),
-        Glyph::Shoulders | Glyph::Start => None,
+        Glyph::Shoulders | Glyph::Start | Glyph::Select => None,
     }
 }
 

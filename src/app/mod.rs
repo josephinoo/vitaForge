@@ -1,4 +1,3 @@
-pub mod chat;
 pub mod detail_actions;
 pub mod disk_lru;
 pub mod i18n;
@@ -168,9 +167,6 @@ pub struct App {
     verification_rx: Option<oneshot::Receiver<(String, data::api::Verification)>>,
     pub verify_modal: Option<VerifyDraft>,
     pub verify_entry: Option<crate::input::TextTarget>,
-    pub chat: Option<chat::ChatScreen>,
-    /// Lives while logged in, so new messages are announced with the screen closed.
-    pub chat_client: Option<crate::data::chat::Client>,
     social_rx: Option<oneshot::Receiver<(String, data::api::Social)>>,
     cache_stats_rx: Option<oneshot::Receiver<data::cache_manager::CacheStats>>,
     audio: crate::audio::AudioEngine,
@@ -243,6 +239,21 @@ pub struct App {
     /// △ remove in the plugin list / ✕ restore in the backups: the first press arms.
     /// The taiHEN action waiting for its second press; another action (or row) starts over.
     pub tai_armed: Option<TaiArm>,
+    /// News in the console's language, newest first; empty until the server answers.
+    pub news: Vec<data::news::Shown>,
+    /// As sent, every language: picking another language in Settings re-reads it.
+    news_raw: Vec<data::news::Item>,
+    news_rx: Option<oneshot::Receiver<Vec<data::news::Item>>>,
+    pub news_seen: data::news::Seen,
+    /// The News modal: which item, and whether it's open for reading.
+    pub news_view: Option<NewsView>,
+    /// Which urgent item the pop-up shows; ✕ closes it until the app opens again.
+    pub urgent_cursor: usize,
+    urgent_closed: bool,
+    /// Log out is the one account action you can't undo from the console: ✕ twice.
+    pub logout_armed: bool,
+    /// The game page START left from; leaving Settings goes back to it, like the PS quick menu.
+    settings_return: Option<AppState>,
     pub tai_notice: Option<String>,
     pub tai_notice_error: bool,
     /// config.txt as it was when □ picked a line up; the reorder is saved on ✕.
@@ -263,6 +274,31 @@ pub struct InstallJob {
     /// What to offer again if the app closes mid-install; `None` for the store's own update
     /// and for PKGs the plugin already downloaded (those come back on their own).
     queued_entry: Option<AppEntry>,
+}
+
+/// One ↑/↓ press while reading a news item.
+const NEWS_SCROLL_STEP: f32 = 48.0;
+
+/// The News modal's place: the list, or one item open for reading.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct NewsView {
+    pub cursor: usize,
+    pub reading: bool,
+    pub scroll: f32,
+}
+
+/// Asks the server for news once; a failure just leaves News empty this session.
+fn spawn_news() -> oneshot::Receiver<Vec<data::news::Item>> {
+    let (tx, rx) = oneshot::channel();
+    tokio::spawn(async move {
+        match data::api::fetch_news().await {
+            Ok(items) => {
+                let _ = tx.send(items);
+            }
+            Err(err) => crate::install::log_file(&format!("news fetch failed: {err:#}")),
+        }
+    });
+    rx
 }
 
 impl App {
@@ -328,14 +364,21 @@ impl App {
             verification_rx: None,
             verify_modal: None,
             verify_entry: None,
-            chat: None,
-            chat_client: None,
             social_rx: None,
             cache_stats_rx: None,
             audio: crate::audio::AudioEngine::new(settings.sound_effects),
             cache_stats: data::cache_manager::CacheStats::default(),
             cache_notice: None,
             purge_armed: false,
+            news: Vec::new(),
+            news_raw: Vec::new(),
+            news_rx: Some(spawn_news()),
+            news_seen: data::news::Seen::load(),
+            news_view: None,
+            urgent_cursor: 0,
+            urgent_closed: false,
+            logout_armed: false,
+            settings_return: None,
             cancel_armed_at: None,
             detail_max_scroll: 0.0,
             detail_rating_at: 0.0,
@@ -582,7 +625,6 @@ impl App {
         }
         self.icons.publish_completed(ctx);
         self.roms.poll();
-        self.sync_chat_client();
         if let Some((_, since)) = &self.pending_catalog
             && (!self.installed.is_scanning() || since.elapsed() >= PENDING_SCAN_LIMIT)
             && matches!(self.state, AppState::Loading)
@@ -785,6 +827,15 @@ impl App {
                 Ok(status) => self.verifier_status = Some(status),
                 Err(err) => self.auth_status_message = Some((err, true)),
             }
+            ctx.request_repaint();
+        }
+        if let Some(rx) = &mut self.news_rx
+            && let Ok(items) = rx.try_recv()
+        {
+            self.news_rx = None;
+            self.news_raw = items;
+            self.news = data::news::localize(self.news_raw.clone(), self.lang.code());
+            self.news_seen.save(&self.news);
             ctx.request_repaint();
         }
         if let Some(rx) = &mut self.verification_rx
@@ -1009,16 +1060,6 @@ impl App {
         Ok(())
     }
 
-    /// One chat worker per logged-in user; logging out drops it.
-    fn sync_chat_client(&mut self) {
-        let user = data::auth::username();
-        if self.chat_client.as_ref().map(|c| c.username.as_str()) != user.as_deref() {
-            self.chat = None;
-            self.chat_client = user
-                .map(|user| crate::data::chat::Client::start(user, self.lang, self.install_notifications));
-        }
-    }
-
     pub fn handle_command(&mut self, command: AppCommand) -> Result<()> {
         self.sync_account_rows();
         if self.self_update_prompt {
@@ -1034,14 +1075,6 @@ impl App {
                 }
                 _ => return Ok(()),
             }
-        }
-        if let (Some(screen), Some(client)) = (&mut self.chat, &self.chat_client) {
-            if !screen.handle(command, client) {
-                client.send(crate::data::chat::Command::Visible(false));
-                self.chat = None;
-                self.audio.play(crate::audio::Sfx::HideModal);
-            }
-            return Ok(());
         }
         if self.verify_modal.is_some() {
             self.handle_verify_modal(command);
@@ -1084,6 +1117,12 @@ impl App {
         if let Some(entry) = self.queue_prompt.take() {
             return self.handle_queue_prompt(entry, command);
         }
+        if let Some(view) = self.news_view {
+            return self.handle_news(view, command);
+        }
+        if self.urgent_open() {
+            return self.handle_urgent(command);
+        }
         if self.downloads_modal {
             return self.handle_downloads_modal(command);
         }
@@ -1098,31 +1137,12 @@ impl App {
             AppCommand::PickFilter(_) | AppCommand::CloseFilterPicker => {}
             // Only meaningful while the downloads modal is open, which handles them above.
             AppCommand::DownloadsFocus(_) | AppCommand::DownloadsAct(_) | AppCommand::DownloadsClear => {}
-            AppCommand::CloseChat
-            | AppCommand::ChatActivate(_)
-            | AppCommand::SubmitChatText(_)
-            | AppCommand::CloseChatEntry => {}
-            // Select keeps exporting on the profiles page.
-            AppCommand::OpenChat if self.in_profiles() => self.tai_profile_export(),
-            // Select still reports from the detail screen.
-            AppCommand::OpenChat if matches!(self.state, AppState::Detail { .. }) => {
+            // SELECT: export on the profiles page, report from a game's page; nothing elsewhere.
+            AppCommand::SelectButton if self.in_profiles() => self.tai_profile_export(),
+            AppCommand::SelectButton if matches!(self.state, AppState::Detail { .. }) => {
                 return self.handle_command(AppCommand::RequestReport);
             }
-            // Logged out: chat needs an account, so show where to sign in (Account is section 0).
-            AppCommand::OpenChat if data::auth::username().is_none() => {
-                if matches!(self.state, AppState::Settings { .. }) {
-                    return self.handle_command(AppCommand::SettingsSection(0));
-                }
-                return self.handle_command(AppCommand::OpenSettings);
-            }
-            AppCommand::OpenChat => {
-                self.sync_chat_client();
-                if let Some(client) = &self.chat_client {
-                    client.send(crate::data::chat::Command::Visible(true));
-                    self.chat = Some(Default::default());
-                    self.audio.play(crate::audio::Sfx::ShowModal);
-                }
-            }
+            AppCommand::SelectButton => {}
             AppCommand::RomsRetry => self.roms.load_catalog(),
             AppCommand::Input(InputCommand::Back) => {
                 if self.self_update_prompt {
@@ -1322,10 +1342,10 @@ impl App {
                     self.open_filter_picker(PickerTarget::GameGenre);
                     return Ok(());
                 }
-                if let AppState::Catalog(catalog) = &mut self.state {
-                    if catalog.tab != StoreTab::Categories {
-                        catalog.tab = StoreTab::Categories;
-                    }
+                // △ never moves you to another tab: outside Categories there is nothing to filter.
+                if let AppState::Catalog(catalog) = &mut self.state
+                    && catalog.tab == StoreTab::Categories
+                {
                     catalog.cycle_category_filter();
                     self.audio.play(crate::audio::Sfx::TabTransition);
                 }
@@ -1762,6 +1782,7 @@ impl App {
                         HomeLeadFocus::Updates => self.handle_command(AppCommand::SetStoreTab(StoreTab::Updates)),
                         HomeLeadFocus::Library => self.handle_command(AppCommand::SetStoreTab(StoreTab::Library)),
                         HomeLeadFocus::Downloads => self.handle_command(AppCommand::OpenDownloads),
+                        HomeLeadFocus::News => self.handle_command(AppCommand::OpenNews),
                     };
                 }
                 if let AppState::Catalog(catalog) = &mut self.state {
@@ -1802,6 +1823,7 @@ impl App {
             }
             AppCommand::SettingsSection(section) => {
                 self.purge_armed = false;
+                self.logout_armed = false;
                 self.cache_notice = None;
                 if let AppState::Settings { nav, .. } = &mut self.state {
                     close_settings_sub(nav);
@@ -1932,13 +1954,15 @@ impl App {
                     AppState::Catalog(catalog) => {
                         if let FocusPane::HomeLead(lead) = catalog.focus_pane {
                             let has_updates = self.installed.counts().1 > 0;
+                            let has_news = !self.news.is_empty();
                             let next = match (lead, direction) {
                                 (HomeLeadFocus::Banner, InputCommand::MoveRight) => Some(FocusPane::HomeLead(
                                     if has_updates { HomeLeadFocus::Updates } else { HomeLeadFocus::Library },
                                 )),
                                 (HomeLeadFocus::Updates, InputCommand::MoveLeft)
                                 | (HomeLeadFocus::Library, InputCommand::MoveLeft)
-                                | (HomeLeadFocus::Downloads, InputCommand::MoveLeft) => {
+                                | (HomeLeadFocus::Downloads, InputCommand::MoveLeft)
+                                | (HomeLeadFocus::News, InputCommand::MoveLeft) => {
                                     Some(FocusPane::HomeLead(HomeLeadFocus::Banner))
                                 }
                                 (HomeLeadFocus::Updates, InputCommand::MoveDown) => {
@@ -1953,7 +1977,13 @@ impl App {
                                 (HomeLeadFocus::Downloads, InputCommand::MoveUp) => {
                                     Some(FocusPane::HomeLead(HomeLeadFocus::Library))
                                 }
-                                (HomeLeadFocus::Banner | HomeLeadFocus::Downloads, InputCommand::MoveDown)
+                                (HomeLeadFocus::Downloads, InputCommand::MoveDown) if has_news => {
+                                    Some(FocusPane::HomeLead(HomeLeadFocus::News))
+                                }
+                                (HomeLeadFocus::News, InputCommand::MoveUp) => {
+                                    Some(FocusPane::HomeLead(HomeLeadFocus::Downloads))
+                                }
+                                (HomeLeadFocus::Banner | HomeLeadFocus::Downloads | HomeLeadFocus::News, InputCommand::MoveDown)
                                     if !catalog.filtered_indices.is_empty() =>
                                 {
                                     catalog.selection_active = true;
@@ -2002,7 +2032,8 @@ impl App {
                         {
                             let col = catalog.selected % grid_columns;
                             let lead = if col + 1 == grid_columns {
-                                HomeLeadFocus::Downloads
+                                // the column's bottom tile
+                                if self.news.is_empty() { HomeLeadFocus::Downloads } else { HomeLeadFocus::News }
                             } else {
                                 HomeLeadFocus::Banner
                             };
@@ -2141,6 +2172,7 @@ impl App {
                     }
                     AppState::Settings { nav, .. } => {
                         self.purge_armed = false;
+                        self.logout_armed = false;
                         self.reboot_armed = false;
                         self.tai_armed = None;
                         self.cache_notice = None;
@@ -2381,6 +2413,12 @@ impl App {
                     job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
             }
+            AppCommand::OpenNews => {
+                self.news_view = Some(NewsView::default());
+                self.audio.play(crate::audio::Sfx::MenuFlyIn);
+            }
+            // only reachable while the News modal is open, which handles it above
+            AppCommand::NewsOpen(_) => {}
             AppCommand::OpenDownloads => {
                 self.downloads_modal = true;
                 self.downloads_cursor = 0;
@@ -2393,8 +2431,17 @@ impl App {
             }
             AppCommand::OpenSettings => {
                 let previous = match std::mem::replace(&mut self.state, AppState::Loading) {
-                    AppState::Catalog(catalog) => Box::new(catalog),
-                    AppState::Detail { previous, .. } => previous,
+                    AppState::Catalog(catalog) => {
+                        self.settings_return = None;
+                        Box::new(catalog)
+                    }
+                    mut detail @ AppState::Detail { .. } => {
+                        let AppState::Detail { previous, lightbox, .. } = &mut detail else { unreachable!() };
+                        *lightbox = None; // come back to the page itself, not a full-screen shot
+                        let previous = std::mem::replace(previous, Box::new(CatalogState::empty()));
+                        self.settings_return = Some(detail);
+                        previous
+                    }
                     // Start toggles: pressing it inside Settings leaves.
                     other @ AppState::Settings { .. } => {
                         self.state = other;
@@ -2415,6 +2462,7 @@ impl App {
                 // ○ backs out one level: a reorder in progress, an open choice list, the rows back to the
         // section list, then Settings itself.
                 self.purge_armed = false;
+                self.logout_armed = false;
                 self.reboot_armed = false;
                 self.tai_armed = None;
                 if let AppState::Settings { nav, .. } = &mut self.state {
@@ -2438,6 +2486,7 @@ impl App {
             }
             AppCommand::SetLanguage(lang) => {
                 self.lang = lang;
+                self.news = data::news::localize(self.news_raw.clone(), lang.code());
                 crate::install::bg_jobs::write_strings(lang);
                 data::settings::set_language(lang);
                 if let AppState::Settings { nav, .. } = &mut self.state {
@@ -2705,6 +2754,10 @@ impl App {
                 }
             }
             AppCommand::AuthLogout => {
+                self.logout_armed = !self.logout_armed;
+                if self.logout_armed {
+                    return Ok(());
+                }
                 if let Some(token) = crate::data::auth::current().and_then(|s| s.refresh_token) {
                     tokio::spawn(crate::data::api::revoke_session(token));
                 }

@@ -440,12 +440,22 @@ impl App {
     }
     pub(super) fn leave_settings(&mut self) {
         self.purge_armed = false;
+        self.logout_armed = false;
         self.reboot_armed = false;
         self.tai_armed = None;
         if let AppState::Settings { previous, nav } = &mut self.state {
             close_settings_sub(nav);
             let previous = std::mem::replace(previous.as_mut(), CatalogState::empty());
-            self.state = AppState::Catalog(previous);
+            self.state = match self.settings_return.take() {
+                // back to the page START was pressed on, with the catalog Settings kept up to date
+                Some(mut detail @ AppState::Detail { .. }) => {
+                    if let AppState::Detail { previous: page_previous, .. } = &mut detail {
+                        **page_previous = previous;
+                    }
+                    detail
+                }
+                _ => AppState::Catalog(previous),
+            };
             self.audio.play(crate::audio::Sfx::MenuFlyOut);
         }
     }

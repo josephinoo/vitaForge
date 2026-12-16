@@ -35,7 +35,6 @@ pub enum TextTarget {
     AuthEmail,
     VerifyScore,
     VerifyNote,
-    Chat,
     /// Index into `roms::ROM_CONSOLES`.
     RomsDir(u8),
 }
@@ -195,6 +194,10 @@ pub enum AppCommand {
     ConfirmDataLanguage,
     OpenSettings,
     OpenDownloads,
+    /// The Home tile: the list of news.
+    OpenNews,
+    /// Touch on a news row: open it for reading.
+    NewsOpen(usize),
     CloseDownloads,
     /// Downloads modal: focus row i (touch).
     DownloadsFocus(usize),
@@ -244,12 +247,8 @@ pub enum AppCommand {
     AuthToggleMode,
     AuthSubmit,
     AuthLogout,
-    OpenChat,
-    CloseChat,
-    /// Touch on a chat row.
-    ChatActivate(crate::app::chat::Row),
-    SubmitChatText(String),
-    CloseChatEntry,
+    /// SELECT: export a profile, or report from a game's page.
+    SelectButton,
     VerifierApply,
     SelfUpdate,
     LaunchCurrent,
@@ -311,7 +310,7 @@ pub fn map_controller_button_event(event: &Event) -> Option<AppCommand> {
         Button::Start => return Some(AppCommand::OpenSettings),
         Button::X => return Some(AppCommand::FlipSortDirection),
         // Select.
-        Button::Back => return Some(AppCommand::OpenChat),
+        Button::Back => return Some(AppCommand::SelectButton),
         Button::LeftShoulder => InputCommand::CategoryPrev,
         Button::RightShoulder => InputCommand::CategoryNext,
         // First press comes from the event so a tap shorter than a slow frame isn't lost; polling only repeats.

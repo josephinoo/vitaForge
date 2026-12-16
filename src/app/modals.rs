@@ -1,4 +1,5 @@
-//! Modals that take over the buttons: the queue prompt, Downloads, verify, filter picker and report.
+//! Modals that take over the buttons: the queue prompt, Downloads, News and the urgent
+//! pop-up, verify, filter picker and report.
 
 use super::*;
 
@@ -22,6 +23,124 @@ impl App {
             _ => self.queue_prompt = Some(entry),
         }
         return Ok(());
+    }
+
+    /// Urgent news still to show over Home: not hidden for good.
+    pub fn urgent_items(&self) -> Vec<&data::news::Shown> {
+        self.news
+            .iter()
+            .filter(|item| item.kind == data::news::Kind::Urgent && !self.news_seen.hidden.contains(&item.id))
+            .collect()
+    }
+
+    /// The urgent pop-up shows on Home, only when nothing else is open; the UI asks the same.
+    pub fn urgent_open(&self) -> bool {
+        !self.urgent_closed
+            && self.news_view.is_none()
+            && !self.downloads_modal
+            && self.queue_prompt.is_none()
+            && self.bg_plugin_prompt.is_none()
+            && !self.self_update_prompt
+            && self.filter_picker.is_none()
+            && matches!(&self.state, AppState::Catalog(catalog) if catalog.is_home())
+            && !self.urgent_items().is_empty()
+    }
+
+    pub fn news_loading(&self) -> bool {
+        self.news_rx.is_some()
+    }
+
+    pub fn unread_news(&self) -> usize {
+        self.news.iter().filter(|item| !self.news_seen.read.contains(&item.id)).count()
+    }
+
+    fn mark_news_read(&mut self, id: String) {
+        if self.news_seen.read.insert(id) {
+            self.news_seen.save(&self.news);
+        }
+    }
+
+    /// ✕ closes until the app opens again, △ hides this one for good, ←/→ walk several.
+    pub(super) fn handle_urgent(&mut self, command: AppCommand) -> Result<()> {
+        let urgent: Vec<String> = self.urgent_items().iter().map(|item| item.id.clone()).collect();
+        self.urgent_cursor = self.urgent_cursor.min(urgent.len().saturating_sub(1));
+        let Some(id) = urgent.get(self.urgent_cursor).cloned() else { return Ok(()) };
+        match command {
+            AppCommand::Input(InputCommand::Confirm | InputCommand::Back) => {
+                self.urgent_closed = true;
+                self.mark_news_read(id);
+                self.audio.play(crate::audio::Sfx::HideModal);
+            }
+            AppCommand::CycleCategoryFilter => {
+                self.news_seen.hidden.insert(id.clone());
+                self.news_seen.read.insert(id);
+                self.news_seen.save(&self.news);
+                self.audio.play(crate::audio::Sfx::HideModal);
+            }
+            AppCommand::Input(step @ (InputCommand::MoveLeft | InputCommand::MoveRight | InputCommand::CategoryPrev | InputCommand::CategoryNext))
+                if urgent.len() > 1 =>
+            {
+                let forward = matches!(step, InputCommand::MoveRight | InputCommand::CategoryNext);
+                self.urgent_cursor = ring_step(self.urgent_cursor, urgent.len(), forward);
+                self.audio.play(crate::audio::Sfx::Navigate);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// List: ↑/↓ pick, ✕ read, ○ close. Reading: ↑/↓ scroll, ←/→ (or L/R) previous/next, ○ back to the list.
+    pub(super) fn handle_news(&mut self, mut view: NewsView, command: AppCommand) -> Result<()> {
+        let last = self.news.len().saturating_sub(1);
+        view.cursor = view.cursor.min(last);
+        match command {
+            AppCommand::Input(InputCommand::Back) if view.reading => {
+                view.reading = false;
+                self.audio.play(crate::audio::Sfx::Navigate);
+            }
+            AppCommand::Input(InputCommand::Back) => {
+                self.news_view = None;
+                self.audio.play(crate::audio::Sfx::HideModal);
+                return Ok(());
+            }
+            AppCommand::Input(direction @ (InputCommand::MoveUp | InputCommand::MoveDown)) if view.reading => {
+                let max = crate::app::ui::news::max_scroll();
+                let step = if direction == InputCommand::MoveUp { -NEWS_SCROLL_STEP } else { NEWS_SCROLL_STEP };
+                view.scroll = (view.scroll + step).clamp(0.0, max);
+            }
+            AppCommand::Input(InputCommand::MoveUp) if view.cursor > 0 => {
+                view.cursor -= 1;
+                self.audio.play(crate::audio::Sfx::Navigate);
+            }
+            AppCommand::Input(InputCommand::MoveDown) if view.cursor < last => {
+                view.cursor += 1;
+                self.audio.play(crate::audio::Sfx::Navigate);
+            }
+            AppCommand::Input(step @ (InputCommand::MoveLeft | InputCommand::MoveRight | InputCommand::CategoryPrev | InputCommand::CategoryNext))
+                if view.reading =>
+            {
+                let back = matches!(step, InputCommand::MoveLeft | InputCommand::CategoryPrev);
+                let next = if back { view.cursor.checked_sub(1) } else { (view.cursor < last).then_some(view.cursor + 1) };
+                if let Some(next) = next {
+                    view = NewsView { cursor: next, reading: true, scroll: 0.0 };
+                    self.audio.play(crate::audio::Sfx::Navigate);
+                }
+            }
+            AppCommand::Input(InputCommand::Confirm) if !view.reading && !self.news.is_empty() => {
+                view = NewsView { cursor: view.cursor, reading: true, scroll: 0.0 };
+                self.audio.play(crate::audio::Sfx::Activation);
+            }
+            AppCommand::NewsOpen(index) if index <= last && !self.news.is_empty() => {
+                view = NewsView { cursor: index, reading: true, scroll: 0.0 };
+                self.audio.play(crate::audio::Sfx::Activation);
+            }
+            _ => {}
+        }
+        if view.reading && let Some(item) = self.news.get(view.cursor) {
+            self.mark_news_read(item.id.clone());
+        }
+        self.news_view = Some(view);
+        Ok(())
     }
 
     /// The Downloads modal owns the buttons while it is open.
@@ -69,10 +188,12 @@ impl App {
                         if let Some(entry) = entry {
                             self.downloads_modal = false;
                             // open_entry starts from the catalog: leave the page or Settings first
+                            if matches!(self.state, AppState::Settings { .. }) {
+                                self.leave_settings();
+                            }
+                            // leaving Settings may land back on the page START came from
                             if matches!(self.state, AppState::Detail { .. }) {
                                 self.back_to_catalog();
-                            } else if matches!(self.state, AppState::Settings { .. }) {
-                                self.leave_settings();
                             }
                             if matches!(self.state, AppState::Catalog(_)) {
                                 self.open_entry(entry, None);

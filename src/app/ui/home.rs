@@ -48,6 +48,7 @@ pub(crate) fn home_lead<'a>(
     section: &'a str,
     home_focus: Option<HomeLeadFocus>,
     app_jobs: Option<(usize, Option<f32>)>,
+    news_unread: Option<usize>,
 ) -> Option<GridLead<'a>> {
     filtered.first().and_then(|&i| apps.get(i))?;
     let (on_console, updates) = installed.counts();
@@ -63,7 +64,7 @@ pub(crate) fn home_lead<'a>(
             egui::pos2(card.right() + GRID_COL_SPACING, card.top()),
             egui::vec2(SIDE_WIDTH, BANNER),
         );
-        let rows = if updates > 0 { 3.0 } else { 2.0 };
+        let rows = 2.0 + (updates > 0) as u8 as f32 + news_unread.is_some() as u8 as f32;
         let row_h = (BANNER - SIDE_GAP * (rows - 1.0)) / rows;
         let mut y_cursor = column.top();
 
@@ -137,6 +138,18 @@ pub(crate) fn home_lead<'a>(
             home_focus == Some(HomeLeadFocus::Downloads),
         ) {
             commands.push(AppCommand::OpenDownloads);
+        }
+        if let Some(unread) = news_unread {
+            let r = egui::Rect::from_min_size(egui::pos2(column.left(), dl_rect.bottom() + SIDE_GAP), egui::vec2(SIDE_WIDTH, row_h));
+            let color = if unread > 0 { pal().accent } else { pal().text_dim };
+            if tile(ui, "home_news", r, ChromeIcon::Bell, color, &lang.tr("news-title"), None, home_focus == Some(HomeLeadFocus::News)) {
+                commands.push(AppCommand::OpenNews);
+            }
+            if unread > 0 {
+                let c = egui::pos2(r.right() - 8.0, r.top() + 8.0);
+                ui.painter().circle_filled(c, 9.0, pal().accent);
+                ui.painter().text(c, egui::Align2::CENTER_CENTER, unread.min(99).to_string(), font(FONT_MICRO), egui::Color32::WHITE);
+            }
         }
         if summary.failed > 0 {
             // failures stand out even while others download: red count badge on the tile corner

@@ -8,6 +8,7 @@ pub enum HomeLeadFocus {
     Updates,
     Library,
     Downloads,
+    News,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]

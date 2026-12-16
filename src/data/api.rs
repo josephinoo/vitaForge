@@ -720,6 +720,10 @@ pub struct Social {
     #[serde(default)]
     pub user_rating: Option<u8>,
 }
+/// Everything published under News; one request when the app opens. Shape: `docs/news.md`.
+pub async fn fetch_news() -> anyhow::Result<Vec<super::news::Item>> {
+    Ok(request(reqwest::Method::GET, "/news").send().await?.error_for_status()?.json().await?)
+}
 pub async fn fetch_social(app_id: &str) -> anyhow::Result<Social> {
     Ok(send_authed(|| request(reqwest::Method::GET, &format!("/apps/{app_id}"))).await?.json().await?)
 }

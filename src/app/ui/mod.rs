@@ -1,4 +1,3 @@
-pub mod chat;
 pub mod chrome_icons;
 pub mod detail;
 pub mod downloads;
@@ -7,6 +6,7 @@ pub mod grid;
 pub mod header;
 pub mod home;
 pub mod loading;
+pub mod news;
 pub mod roms;
 pub mod settings;
 pub mod sidebar;
@@ -41,11 +41,6 @@ pub(crate) enum UpdateAllUi {
 pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
     theme::sync_visuals(ctx);
     theme::set_lively(ctx, app.last_input_at.elapsed() < theme::LIVELY_AFTER_INPUT);
-    if let (Some(screen), Some(client)) = (&app.chat, &app.chat_client)
-        && !app.self_update_prompt
-    {
-        return chat::chat_page(ctx, app.lang, screen, client);
-    }
     let self_update = app.self_update.as_ref();
     // Fades and slides the settings modal in; snaps back to 0 while it is closed.
     let appear = ctx.animate_bool_with_time(
@@ -175,6 +170,7 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
                     psp_storage: app.psp_storage,
                     roms_dirs: &app.roms_dirs,
                     purge_armed: app.purge_armed,
+                    logout_armed: app.logout_armed,
                     plugins: settings::PluginsView {
                         tai: app.tai.as_ref(),
                         outdated: &app.tai_outdated,
@@ -203,6 +199,16 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
     if let Some(entry) = &app.queue_prompt {
         let current = app.install.as_ref().map_or("", |job| job.title.as_str());
         queue_prompt_modal(ctx, app.lang, &entry.name, current, &mut commands);
+    }
+    if let Some(view) = app.news_view {
+        news::news_modal(ctx, app.lang, &app.news, &app.news_seen.read, view, &mut commands);
+    }
+    if app.urgent_open() {
+        news::urgent_modal(ctx, app.lang, &app.urgent_items(), app.urgent_cursor, &mut commands);
+    }
+    if app.news_loading() {
+        // the answer is polled in tick: keep a slow frame coming until it lands
+        ctx.request_repaint_after(std::time::Duration::from_millis(500));
     }
     if app.bg_plugin_prompt.is_some() {
         bg_plugin_modal(ctx, app.lang, crate::install::bg_plugin::status(), &mut commands);
@@ -572,6 +578,7 @@ fn catalog_view(
         app.filter_picker.is_some(),
         app.roms.view(),
         app.app_jobs(),
+        (!app.news.is_empty()).then(|| app.unread_news()),
     )
 }
 
@@ -616,6 +623,8 @@ fn catalog_screen(
     picking: bool,
     roms_view_data: self::roms::RomsView<'_>,
     app_jobs: Option<(usize, Option<f32>)>,
+    // None: nothing published in this language; Some(unread)
+    news_unread: Option<usize>,
 ) -> Vec<AppCommand> {
     let mut commands = Vec::new();
     let update_all_hint = match update_all {
@@ -668,6 +677,10 @@ fn catalog_screen(
             (Glyph::Start, lang.btn_settings()),
         ]
     };
+    // △ filters only in Categories (and updates all in Updates): elsewhere it's not offered.
+    if !picking && !self_update_prompt && !settings_open && tab != StoreTab::Roms && tab != StoreTab::Categories && update_all_hint.is_empty() {
+        hints.retain(|(glyph, _)| *glyph != Glyph::Triangle);
+    }
     if !picking && !self_update_prompt && !settings_open && home {
         // Home has no filters or sorting: △ does nothing and □ opens Search (app/mod.rs).
         hints.retain(|(glyph, _)| *glyph != Glyph::Triangle);
@@ -848,6 +861,7 @@ fn catalog_screen(
                                     banner_label,
                                     home_focus,
                                     app_jobs,
+                                    news_unread,
                                 )
                             })
                             .flatten();
