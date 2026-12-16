@@ -382,7 +382,7 @@ fn archive_parts(url: &str) -> Option<(String, String)> {
 }
 
 /// archive.org's redirect picks one storage node, often a slow one; its mirrors
-/// can differ 8x. Like PSVitaAlive: list the item's nodes, time a 256 KB range
+/// can differ 8x: list the item's nodes, time a 256 KB range
 /// from each, and download from the fastest. None keeps the original url.
 /// Nodes are fetched over plain http (TLS decrypt was the Vita's CPU ceiling);
 /// the md5 from the https metadata is returned so the file can be verified.
@@ -784,16 +784,21 @@ async fn fetch_file_from(
     join: bool,
 ) -> Result<()> {
     wait_for_network(tx, cancel, crate::net::is_online).await?;
-    let probe = or_cancelled(cancel, async { Ok(probe_parallel(url).await) }).await?;
+    // A probe lost to a network hiccup would cost the whole file its 4 connections: try it 3 times.
+    let mut probe = None;
+    for attempt in 0..3u64 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_secs(attempt)).await;
+        }
+        probe = or_cancelled(cancel, async { Ok(probe_parallel(url).await) }).await?;
+        if probe.is_some() {
+            break;
+        }
+    }
     if probe.is_none() {
         crate::install::log_file("parallel: range probe failed, using one connection");
     }
-    // shortcut: on-device A/B switch for the connection count (write 1, 2 or 4 to the file); drop once adaptive_parts is tuned.
-    let forced = std::fs::read_to_string("ux0:data/vitaforge/force_parts")
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .filter(|n| (1..=PARALLEL_PARTS).contains(n));
-    let part_count = forced.unwrap_or_else(|| probe.as_ref().map_or(PARALLEL_PARTS, |p| adaptive_parts(p.total)));
+    let part_count = probe.as_ref().map_or(PARALLEL_PARTS, |p| adaptive_parts(p.total));
     let ranges = probe.as_ref().map(|p| split_ranges(p.total, part_count));
     // A single-stream partial longer than part 0 can't be split; finish it as one stream.
     let fits = ranges.as_ref().is_some_and(|r| {

@@ -38,9 +38,8 @@ const STICK_REPEAT_DELAY: Duration = Duration::from_millis(200);
 const STICK_REPEAT_INTERVAL: Duration = Duration::from_millis(70);
 /// Longest nap of the idle loop, so input and background work are still polled often.
 const IDLE_POLL: Duration = Duration::from_millis(50);
-/// After the last input, keep painting at ~30 fps so time-driven effects (focus halo) stay alive.
-const LIVELY_AFTER_INPUT: Duration = Duration::from_secs(10);
-const LIVELY_FRAME_TIME: Duration = Duration::from_millis(33);
+/// Latin scripts only: 1024 wide holds every glyph size the UI uses.
+const FONT_ATLAS_SIDE: usize = 1024;
 /// Writes per-phase frame timings to the log. Off in normal builds: it hits ux0: from the render thread.
 const PERF_LOG: bool = cfg!(feature = "perf-log");
 /// Per-phase frame cost, logged every 120 frames to ux0:data/vitaforge/vitaforge.log.
@@ -219,7 +218,6 @@ pub fn run(mut app: App) -> Result<()> {
                         TextTarget::VerifyScore | TextTarget::VerifyNote => {
                             app.handle_command(AppCommand::SubmitVerifyText(text))?;
                         }
-                        TextTarget::Chat => app.handle_command(AppCommand::SubmitChatText(text))?,
                     },
                     ime::ImeResult::Canceled if session.target == TextTarget::Search => {
                         app.handle_command(AppCommand::SetSearchQuery(session.query_before))?;
@@ -235,7 +233,6 @@ pub fn run(mut app: App) -> Result<()> {
                         app.handle_command(AppCommand::CloseAuthInput)?
                     }
                     TextTarget::VerifyScore | TextTarget::VerifyNote => app.handle_command(AppCommand::CloseVerifyEntry)?,
-                    TextTarget::Chat => app.handle_command(AppCommand::CloseChatEntry)?,
                 }
                 held_direction = None;
                 held_since = Instant::now();
@@ -295,8 +292,6 @@ pub fn run(mut app: App) -> Result<()> {
             Some(target)
         } else if let Some(target) = app.verify_entry {
             Some(target)
-        } else if app.chat.as_ref().is_some_and(|chat| chat.prompt.is_some()) {
-            Some(TextTarget::Chat)
         } else {
             None
         };
@@ -310,9 +305,6 @@ pub fn run(mut app: App) -> Result<()> {
             } => Some(TextTarget::Comment),
             _ => None,
         });
-        if app.last_input_at.elapsed() < LIVELY_AFTER_INPUT {
-            lower_wake(Instant::now() + LIVELY_FRAME_TIME);
-        }
         // Nothing changed and nothing asked for a frame: the last one stays on screen,
         // so skip layout, tessellation and the GPU submit instead of redrawing it at 60 fps.
         let idle = !had_input
@@ -354,6 +346,8 @@ pub fn run(mut app: App) -> Result<()> {
             .collect(),
             time: Some(start_time.elapsed().as_secs_f64()),
             predicted_dt: ACTIVE_FRAME_TIME.as_secs_f32(),
+            // A narrower font atlas: vitaGL copies the whole texture on each patch while it is in use.
+            max_texture_side: Some(FONT_ATLAS_SIDE),
             events: egui_events,
             ..Default::default()
         };
@@ -426,10 +420,6 @@ pub fn run(mut app: App) -> Result<()> {
                 TextTarget::VerifyScore => ime::ImePurpose::VerifyScore,
                 TextTarget::VerifyNote => ime::ImePurpose::VerifyNote,
                 TextTarget::RomsDir(_) => ime::ImePurpose::ProfileName,
-                TextTarget::Chat => match app.chat.as_ref().and_then(|chat| chat.prompt.as_ref()) {
-                    Some(crate::app::chat::Prompt::Message | crate::app::chat::Prompt::Edit(..)) => ime::ImePurpose::ChatMessage,
-                    _ => ime::ImePurpose::ChatName,
-                },
             };
             let query_before = match &app.state {
                 crate::app::AppState::Catalog(catalog) => catalog.search_query.clone(),
@@ -460,13 +450,6 @@ pub fn run(mut app: App) -> Result<()> {
                     initial_string = app.verify_modal.as_ref().map(|d| d.note.clone()).unwrap_or_default();
                     initial_string.as_str()
                 }
-                TextTarget::Chat => {
-                    initial_string = match app.chat.as_ref().and_then(|chat| chat.prompt.as_ref()) {
-                        Some(crate::app::chat::Prompt::Edit(_, text)) => text.clone(),
-                        _ => String::new(),
-                    };
-                    initial_string.as_str()
-                }
                 TextTarget::RomsDir(index) => {
                     initial_string = app.roms_dirs.get(index as usize).cloned().unwrap_or_default();
                     initial_string.as_str()
@@ -488,7 +471,6 @@ pub fn run(mut app: App) -> Result<()> {
                         app.handle_command(AppCommand::CloseAuthInput)?
                     }
                     TextTarget::VerifyScore | TextTarget::VerifyNote => app.handle_command(AppCommand::CloseVerifyEntry)?,
-                    TextTarget::Chat => app.handle_command(AppCommand::CloseChatEntry)?,
                 }
             }
         }

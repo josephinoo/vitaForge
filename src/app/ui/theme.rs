@@ -743,8 +743,207 @@ pub fn sync_visuals(ctx: &egui::Context) {
     if APPLIED.swap(active, Ordering::Relaxed) != active {
         apply_visuals(ctx);
     }
+    let reduce = reduce_motion();
+    if MOTION_APPLIED.swap(u8::from(reduce), Ordering::Relaxed) != u8::from(reduce) {
+        ctx.style_mut(|style| style.animation_time = if reduce { 0.0 } else { ANIMATION_TIME });
+    }
 }
 
+static REDUCE_MOTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `reduce_motion` value egui's style was last built for (`u8::MAX`: never).
+static MOTION_APPLIED: AtomicU8 = AtomicU8::new(u8::MAX);
+
+/// "Reduce motion" setting: no looping effects, no entrance animations.
+pub fn reduce_motion() -> bool {
+    REDUCE_MOTION.load(Ordering::Relaxed)
+}
+
+pub fn set_reduce_motion(on: bool) {
+    REDUCE_MOTION.store(on, Ordering::Relaxed);
+}
+
+/// Time-driven effects (focus halo, Home carousel) run for this long after the last input.
+pub const LIVELY_AFTER_INPUT: std::time::Duration = std::time::Duration::from_secs(10);
+const LIVELY_FRAME_TIME: std::time::Duration = std::time::Duration::from_millis(33);
+const LIVELY_KEY: &str = "lively";
+
+pub fn set_lively(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(LIVELY_KEY), on));
+}
+
+/// Whether a time-driven effect may move this frame; if so, asks for the next frame (~30 fps).
+/// Only screens that show such an effect pay for those frames.
+pub fn keep_alive(ctx: &egui::Context) -> bool {
+    let on = !reduce_motion() && ctx.data(|d| d.get_temp::<bool>(egui::Id::new(LIVELY_KEY))).unwrap_or(false);
+    if on {
+        ctx.request_repaint_after(LIVELY_FRAME_TIME);
+    }
+    on
+}
+
+/// 0 → 1 over `secs` each time `id` starts being drawn again (it was skipped for a frame or more); 1 under reduce motion.
+pub fn appear_t(ctx: &egui::Context, id: egui::Id, secs: f64) -> f32 {
+    if reduce_motion() {
+        return 1.0;
+    }
+    let now = ctx.input(|i| i.time);
+    let pass = ctx.cumulative_pass_nr();
+    let start = ctx.data_mut(|d| {
+        let (start, last) = d.get_temp_mut_or_insert_with(id, || (now, pass));
+        if *last + 1 < pass {
+            *start = now;
+        }
+        *last = pass;
+        *start
+    });
+    let t = ((now - start) / secs).clamp(0.0, 1.0) as f32;
+    if t < 1.0 {
+        ctx.request_repaint();
+    }
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Lifts a modal 14 px into place while egui fades it in. `id` is the modal's Area id:
+/// it is also noted as open this frame, so `fade_out_closed_modals` can fade it away later.
+pub fn rise(ctx: &egui::Context, id: egui::Id) -> egui::Vec2 {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| {
+        let open = d.get_temp_mut_or_default::<(u64, Vec<egui::Id>)>(egui::Id::new(OPEN_MODALS));
+        if open.0 != pass {
+            *open = (pass, Vec::new());
+        }
+        open.1.push(id);
+    });
+    egui::vec2(0.0, (1.0 - appear_t(ctx, id.with("rise"), 0.15)) * 14.0)
+}
+
+const OPEN_MODALS: &str = "open_modals";
+const MODAL_GHOST: &str = "modal_ghost";
+/// The dark backdrops drawn behind the modals (Order::Middle).
+const MODAL_SCRIMS: [&str; 8] = [
+    "modal_scrim",
+    "downloads_modal_scrim",
+    "bg_plugin_modal_scrim",
+    "self_update_modal_scrim",
+    "filter_picker_scrim",
+    "queue_prompt_scrim",
+    "news_modal_scrim",
+    "urgent_news_scrim",
+];
+
+#[derive(Clone, Default)]
+struct ModalGhost {
+    shapes: Vec<(egui::Order, egui::epaint::ClippedShape)>,
+    closed_at: Option<f64>,
+}
+
+/// Call last in a frame. While a modal is open its painted shapes are kept; the frame after
+/// it closes they are painted again, fading out over 0.12 s, instead of vanishing at once.
+pub fn fade_out_closed_modals(ctx: &egui::Context) {
+    if reduce_motion() {
+        return;
+    }
+    let pass = ctx.cumulative_pass_nr();
+    let ghost_id = egui::Id::new(MODAL_GHOST);
+    let open = ctx.data(|d| d.get_temp::<(u64, Vec<egui::Id>)>(egui::Id::new(OPEN_MODALS)))
+        .filter(|open| open.0 == pass)
+        .map(|open| open.1)
+        .unwrap_or_default();
+    if !open.is_empty() {
+        let layers = open.iter().map(|id| egui::LayerId::new(egui::Order::Foreground, *id))
+            .chain(MODAL_SCRIMS.iter().map(|id| egui::LayerId::new(egui::Order::Middle, egui::Id::new(*id))));
+        let shapes = ctx.graphics(|g| {
+            layers.flat_map(|layer| {
+                g.get(layer).into_iter().flat_map(move |list| list.all_entries().map(move |s| (layer.order, s.clone())))
+            }).collect()
+        });
+        ctx.data_mut(|d| d.insert_temp(ghost_id, ModalGhost { shapes, closed_at: None }));
+        return;
+    }
+    let Some(mut ghost) = ctx.data(|d| d.get_temp::<ModalGhost>(ghost_id)).filter(|g| !g.shapes.is_empty()) else {
+        return;
+    };
+    let now = ctx.input(|i| i.time);
+    let closed_at = *ghost.closed_at.get_or_insert(now);
+    let t = ((now - closed_at) / 0.12) as f32;
+    if t >= 1.0 {
+        ctx.data_mut(|d| d.remove::<ModalGhost>(ghost_id));
+        return;
+    }
+    for (order, clipped) in &ghost.shapes {
+        let mut painter = ctx.layer_painter(egui::LayerId::new(*order, ghost_id)).with_clip_rect(clipped.clip_rect);
+        painter.set_opacity(1.0 - t);
+        painter.add(clipped.shape.clone());
+    }
+    ctx.data_mut(|d| d.insert_temp(ghost_id, ghost));
+    ctx.request_repaint();
+}
+
+/// A PS5-style notification: slides in from the top-right edge with the game's cover,
+/// stays ~3 s and slides back out.
+pub fn toast(ctx: &egui::Context, text: &str, art: Option<egui::TextureId>, age: std::time::Duration) {
+    const SHOW: f32 = 3.0;
+    const SLIDE: f32 = 0.25;
+    let age = age.as_secs_f32();
+    if age >= SHOW + SLIDE {
+        return;
+    }
+    // 0 = off screen, 1 = in place; in on arrival, out at the end
+    let t = if reduce_motion() { 1.0 } else { (age / SLIDE).min(1.0).min((SHOW + SLIDE - age) / SLIDE) };
+    let t = 1.0 - (1.0 - t).powi(3);
+    if t < 1.0 {
+        ctx.request_repaint();
+    } else {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f32((SHOW - age).max(0.01)));
+    }
+    egui::Area::new(egui::Id::new("toast"))
+        .order(egui::Order::Tooltip)
+        .interactable(false)
+        .fade_in(false)
+        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-SCREEN_MARGIN + (1.0 - t) * 320.0, 46.0))
+        .show(ctx, |ui| {
+            ui.multiply_opacity(t);
+            egui::Frame::NONE
+                .fill(glass_modal(pal().bg_card))
+                .stroke(egui::Stroke::new(1.0_f32, pal().accent_soft))
+                .corner_radius(RADIUS_LG)
+                .inner_margin(egui::vec2(8.0, 8.0))
+                .show(ui, |ui| {
+                    ui.set_max_width(300.0);
+                    ui.horizontal(|ui| {
+                        if let Some(art) = art {
+                            let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(36.0), egui::Sense::hover());
+                            ui.painter().add(
+                                egui::epaint::RectShape::filled(rect, RADIUS_SM, egui::Color32::WHITE)
+                                    .with_texture(art, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))),
+                            );
+                            ui.add_space(4.0);
+                        }
+                        ui.add(egui::Label::new(egui::RichText::new(text).size(FONT_BODY).color(pal().text)).wrap());
+                    });
+                });
+        });
+}
+
+/// Glides a value (a bar, a cursor) to `target` instead of jumping; jumps under reduce motion.
+pub fn glide(ctx: &egui::Context, id: egui::Id, target: f32) -> f32 {
+    ctx.animate_value_with_time(id, target, if reduce_motion() { 0.0 } else { 0.2 })
+}
+
+/// The focus highlight of a list: slides from the last focused row to `target` instead of
+/// jumping; snaps when the list was not drawn on the previous frame or under reduce motion.
+pub fn glide_rect(ctx: &egui::Context, id: egui::Id, target: egui::Rect) -> egui::Rect {
+    let pass = ctx.cumulative_pass_nr();
+    let fresh = ctx.data_mut(|d| std::mem::replace(d.get_temp_mut_or_insert_with(id, || pass), pass) + 1 < pass);
+    let secs = if fresh || reduce_motion() { 0.0 } else { 0.12 };
+    let v = |axis: &str, value: f32| ctx.animate_value_with_time(id.with(axis), value, secs);
+    egui::Rect::from_min_max(
+        egui::pos2(v("l", target.left()), v("t", target.top())),
+        egui::pos2(v("r", target.right()), v("b", target.bottom())),
+    )
+}
+
+const ANIMATION_TIME: f32 = 0.12;
 pub const GLASS_ALPHA: f32 = 0.88;
 pub const FONT_MICRO: f32 = 12.0;
 pub const FONT_SMALL: f32 = 13.0;
@@ -803,14 +1002,28 @@ pub fn dim(color: egui::Color32, focused: bool) -> egui::Color32 {
     if focused { color } else { color.gamma_multiply(0.45) }
 }
 
-/// Faint white wash behind an unfocused button or the active list item.
-pub const WASH: egui::Color32 = glow(0xffffff, 0x1a);
+/// Faint wash behind an unfocused button or the focused list item: white on dark themes,
+/// the text color on light ones (a white wash vanishes on a light background).
+pub fn wash() -> egui::Color32 {
+    if active_theme().is_light() { pal().text.gamma_multiply(0.12) } else { glow(0xffffff, 0x1a) }
+}
 
-/// PS5 button: solid white when focused, a faint wash otherwise. Returns the text color to use.
+/// PS5 button: solid when focused, a faint wash otherwise. Returns the text color to use.
+/// Dark themes: a white pill; light themes: a text-colored one, so it still stands out.
 pub fn focus_pill(painter: &egui::Painter, rect: egui::Rect, focused: bool) -> egui::Color32 {
-    let (fill, text) = if focused { (egui::Color32::WHITE, rgb(0x121314)) } else { (WASH, pal().text) };
+    let (fill, text) = match (focused, active_theme().is_light()) {
+        (true, false) => (egui::Color32::WHITE, rgb(0x121314)),
+        (true, true) => (pal().text, pal().bg_deep),
+        (false, _) => (wash(), pal().text),
+    };
     painter.rect_filled(rect, rect.height() / 2.0, fill);
     text
+}
+
+/// Click response for a drawn control whose visible `rect` is shorter than a finger.
+pub fn touch_target(ui: &egui::Ui, rect: egui::Rect, id: egui::Id) -> egui::Response {
+    let grow = ((TOUCH_MIN - rect.height()) / 2.0).max(0.0);
+    ui.interact(rect.expand2(egui::vec2(0.0, grow)), id, egui::Sense::click())
 }
 
 pub fn glass(color: egui::Color32) -> egui::Color32 {
@@ -845,6 +1058,8 @@ pub const SIDEBAR_ROW_HEIGHT: f32 = 34.0;
 pub const HEADER_HEIGHT: f32 = 44.0;
 pub const TAB_PILL_HEIGHT: f32 = 34.0;
 pub const FOCUS_STROKE: f32 = 2.5;
+/// Shortest a tap target may be; smaller chips keep their look and only grow the area that takes the touch.
+pub const TOUCH_MIN: f32 = 40.0;
 pub const SCROLLBAR_RESERVE: f32 = 6.0;
 pub const PRESS_SHRINK: f32 = 1.5;
 pub const SELECT_SCALE: f32 = 1.02;
@@ -884,7 +1099,7 @@ pub fn apply_theme(ctx: &egui::Context) {
     style.interaction.interact_radius = 8.0;
     // A finger drag must scroll, not highlight text.
     style.interaction.selectable_labels = false;
-    style.animation_time = 0.12;
+    style.animation_time = ANIMATION_TIME;
     style.scroll_animation = egui::style::ScrollAnimation::duration(0.08);
     ctx.set_style(style);
     apply_visuals(ctx);
@@ -985,7 +1200,8 @@ pub fn paint_frosted(painter: &egui::Painter, rect: egui::Rect, radius: f32, sha
     painter.rect_filled(rect, radius, scrim);
 }
 
-pub fn paint_hero(ui: &egui::Ui, icons: &IconCache, entry: &crate::data::AppEntry) -> bool {
+/// `scroll`: how far the page is scrolled; the art drifts up at a third of that speed and darkens (PS5 depth).
+pub fn paint_hero(ui: &egui::Ui, icons: &IconCache, entry: &crate::data::AppEntry, scroll: f32) -> bool {
     // Detail content must never paint over the navigation or footer panels.
     let screen = ui.clip_rect();
     paint_background(ui.painter(), screen);
@@ -996,7 +1212,8 @@ pub fn paint_hero(ui: &egui::Ui, icons: &IconCache, entry: &crate::data::AppEntr
         return icons.is_loading(url, crate::app::icons::HERO_SIDE);
     };
     // PS5: the art fills the screen and a scrim keeps the text side readable.
-    let band = screen;
+    let drift = if reduce_motion() { 0.0 } else { (scroll * 0.33).clamp(0.0, 80.0) };
+    let band = screen.translate(egui::vec2(0.0, -drift));
     let size = texture.size_vec2();
     let scale = (band.width() / size.x).max(band.height() / size.y);
     let uv_size = egui::vec2(band.width() / scale / size.x, band.height() / scale / size.y);
@@ -1022,6 +1239,9 @@ pub fn paint_hero(ui: &egui::Ui, icons: &IconCache, entry: &crate::data::AppEntr
     gradient(band, [shade(0.88), shade(0.25), shade(0.25), shade(0.88)]);
     let bottom = egui::Rect::from_min_max(egui::pos2(band.left(), band.center().y), band.right_bottom());
     gradient(bottom, [egui::Color32::TRANSPARENT, egui::Color32::TRANSPARENT, shade(0.95), shade(0.95)]);
+    // the lower edge the drift uncovers, and a deeper dim the further the page is read
+    ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(screen.left(), band.bottom()), screen.right_bottom()), 0.0, shade(0.95));
+    ui.painter().rect_filled(screen, 0.0, shade((scroll / 400.0).clamp(0.0, 0.5)));
     false
 }
 

@@ -19,7 +19,6 @@ pub(crate) fn detail_screen(
     install: Option<&crate::install::Progress>,
     // false for a background (plugin/BGDL) job: it shows on the button only, never as the blocking modal
     install_modal: bool,
-    busy: bool,
     cancel_armed: bool,
     scroll_delta: f32,
     comments: &[crate::data::api::Comment],
@@ -54,13 +53,8 @@ pub(crate) fn detail_screen(
         )
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                if busy {
-                    ui.label(
-                        egui::RichText::new(lang.install_in_progress())
-                            .size(FONT_BODY)
-                            .color(pal().warning),
-                    );
-                } else if back_button(ui, lang.back()) {
+                // An install never pins the page: it keeps running (and others queue) while the user browses.
+                if back_button(ui, lang.back()) {
                     commands.push(AppCommand::BackToCatalog);
                 }
             });
@@ -69,12 +63,13 @@ pub(crate) fn detail_screen(
     let primary = detail_actions::primary(entry, state);
     let failed = install.is_some_and(|job| matches!(job, crate::install::Progress::Failed(_)));
     if other_modal {
-    } else if busy || (install_modal && cancellable) {
-        // ✕ cancels (twice), ○ leaves: the install keeps running while the user browses
+    } else if install_modal && cancellable {
+        // ○ leaves (the install keeps going); □ cancels it on the second press.
         let cancel = if cancel_armed { lang.cancel_confirm() } else { lang.cancel_btn() };
-        let with_cancel = [(Glyph::Cross, cancel), (Glyph::Circle, lang.back())];
-        let hints: &[(Glyph, &str)] = if cancellable { &with_cancel } else { &[] };
-        commands.extend(button_hints(ctx, lang, hints, None));
+        // same words as the modal's own buttons
+        let keep = lang.tr("install-keep-browsing");
+        let hints = [(Glyph::Circle, keep.as_str()), (Glyph::Square, cancel)];
+        commands.extend(button_hints(ctx, lang, &hints, None));
     } else if install.is_some() {
         let mut hints = vec![(Glyph::Circle, lang.btn_back())];
         if failed {
@@ -93,13 +88,16 @@ pub(crate) fn detail_screen(
         ];
         commands.extend(button_hints(ctx, lang, &hints, None));
     } else if data_prompt || report_modal.is_some() || verify_modal.is_some() {
+        // past the first data screen ○ steps back a screen instead of cancelling
+        let back = if data_prompt && data_step != crate::input::DataStep::Choice { lang.btn_back() } else { lang.cancel_btn() };
         let hints = [
             (Glyph::Cross, lang.btn_choose()),
-            (Glyph::Circle, lang.cancel_btn()),
+            (Glyph::Circle, back),
         ];
         commands.extend(button_hints(ctx, lang, &hints, None));
     } else if lightbox.is_some() {
-        let hints = [(Glyph::Circle, lang.btn_back())];
+        let browse = lang.tr("lightbox-browse");
+        let hints = [(Glyph::Circle, lang.btn_back()), (Glyph::Shoulders, browse.as_str())];
         commands.extend(button_hints(ctx, lang, &hints, None));
     } else {
         let mut hints = vec![(Glyph::Circle, lang.btn_back())];
@@ -134,6 +132,8 @@ pub(crate) fn detail_screen(
                 }
             }
         }
+        let report = lang.tr("bugreport-btn");
+        hints.push((Glyph::Select, report.as_str()));
         commands.extend(button_hints(
             ctx,
             lang,
@@ -156,7 +156,7 @@ pub(crate) fn detail_screen(
     if uninstall_prompt {
         paint_modal_scrim(ctx);
         egui::Area::new(egui::Id::new("uninstall_prompt"))
-            .anchor(egui::Align2::CENTER_CENTER, modal_center_offset(ctx))
+            .anchor(egui::Align2::CENTER_CENTER, modal_center_offset(ctx) + crate::app::ui::theme::rise(ctx, egui::Id::new("uninstall_prompt")))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 egui::Frame::window(&ctx.style())
@@ -277,13 +277,13 @@ pub(crate) fn detail_screen(
     }
 
     if let Some(job) = install.filter(|_| install_modal) {
-        install_progress_modal_opt(ctx, lang, &entry.name, job, cancellable, cancel_armed, dimmed, &mut commands);
+        install_progress_modal_opt(ctx, lang, &entry.name, job, cancellable, cancel_armed, dimmed, true, &mut commands);
     }
 
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.inner_margin(SCREEN_MARGIN))
         .show(ctx, |ui| {
-            if paint_hero(ui, icons, entry) {
+            if paint_hero(ui, icons, entry, scroll_delta) {
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(200));
             }
@@ -303,6 +303,10 @@ pub(crate) fn detail_screen(
                 .show(ui, |ui| {
                     ui.set_max_width(viewport_w);
                     ui.multiply_opacity(enter_t);
+                    // title and buttons rise into place as the page fades in
+                    if !crate::app::ui::theme::reduce_motion() {
+                        ui.add_space((1.0 - enter_t) * 16.0);
+                    }
                     if entry.platform == Platform::Theme || entry.source_catalog == "roms" {
                         theme_detail(ui, icons, lang, entry, state, install, viewport_w, &mut commands);
                         return;
@@ -750,7 +754,7 @@ fn report_modal_ui(ctx: &egui::Context, lang: Language, focus: usize, choice: us
     let (cancel, submit) = (categories.len(), categories.len() + 1);
     paint_modal_scrim(ctx);
     egui::Area::new(egui::Id::new("report_prompt"))
-        .anchor(egui::Align2::CENTER_CENTER, modal_center_offset(ctx))
+        .anchor(egui::Align2::CENTER_CENTER, modal_center_offset(ctx) + crate::app::ui::theme::rise(ctx, egui::Id::new("report_prompt")))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             egui::Frame::window(&ctx.style())
@@ -835,7 +839,7 @@ fn verify_modal_ui(ctx: &egui::Context, lang: Language, draft: &crate::app::Veri
     paint_modal_scrim(ctx);
     egui::Area::new(egui::Id::new("verify_modal"))
         .order(egui::Order::Foreground)
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .anchor(egui::Align2::CENTER_CENTER, crate::app::ui::theme::rise(ctx, egui::Id::new("verify_modal")))
         .show(ctx, |ui| {
             egui::Frame::window(&ctx.style())
                 .fill(glass_modal(pal().bg_card))
@@ -935,17 +939,18 @@ pub(crate) fn install_progress_modal_opt(
     cancellable: bool,
     cancel_armed: bool,
     dimmed: bool,
+    // a game's page (not the store's own update): the user may leave while it installs
+    can_leave: bool,
     commands: &mut Vec<AppCommand>,
 ) {
     let finished = job.is_finished();
     if dimmed && !finished {
-        saver_screen(ctx, lang, job);
-        return;
+        return; // the OLED saver covers every screen (ui::build_ui)
     }
     paint_modal_scrim(ctx);
 
     egui::Area::new(egui::Id::new("install_progress_modal"))
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .anchor(egui::Align2::CENTER_CENTER, crate::app::ui::theme::rise(ctx, egui::Id::new("install_progress_modal")))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             let bg_color = if dimmed && !finished {
@@ -995,6 +1000,7 @@ pub(crate) fn install_progress_modal_opt(
                         ui.add_space(16.0);
                         if !finished {
                             if let Some(fraction) = job.fraction() {
+                                let fraction = crate::app::ui::theme::glide(ctx, egui::Id::new(("install_bar", title)), fraction);
                                 ui.add(egui::ProgressBar::new(fraction).desired_width(360.0).fill(pal().accent));
                             } else {
                                 let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(360.0, 8.0), egui::Sense::hover());
@@ -1023,7 +1029,29 @@ pub(crate) fn install_progress_modal_opt(
                             )
                             .wrap(),
                         );
-                        if cancellable {
+                        if cancellable && can_leave {
+                            // Say what leaving does, and offer both ways out as real buttons:
+                            // a bare "○" in the footer read as "cancel" to people.
+                            ui.add_space(12.0);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(lang.tr("install-leave-hint")).size(FONT_SMALL).color(pal().text),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(14.0);
+                            let cancel = if cancel_armed { lang.cancel_confirm() } else { lang.cancel_btn() };
+                            crate::app::ui::widgets::centered_row(ui, |ui| {
+                                if prompt_chip(ui, Glyph::Circle, &lang.tr("install-keep-browsing"), true) {
+                                    commands.push(AppCommand::BackToCatalog);
+                                }
+                                ui.add_space(12.0);
+                                // two presses, so a stray tap can't throw a download away
+                                if prompt_chip(ui, Glyph::Square, cancel, false) {
+                                    commands.push(AppCommand::RequestCancelInstall);
+                                }
+                            });
+                        } else if cancellable {
                             ui.add_space(14.0);
                             if cancel_armed {
                                 ui.label(
@@ -1034,8 +1062,9 @@ pub(crate) fn install_progress_modal_opt(
                                 );
                                 ui.add_space(6.0);
                             }
+                            // Two presses, like ○, so a stray tap can't throw a download away.
                             if cancel_button(ui, lang.cancel_btn()) {
-                                commands.push(AppCommand::CancelInstall);
+                                commands.push(AppCommand::RequestCancelInstall);
                             }
                         } else if finished {
                             ui.add_space(14.0);
@@ -1051,9 +1080,9 @@ pub(crate) fn install_progress_modal_opt(
     }
 }
 
-/// Idle-install saver: an all-black OLED with the stage, its percentage and the
-/// battery, centred and dim. It drifts a few points every 30 s against burn-in.
-fn saver_screen(ctx: &egui::Context, lang: Language, job: &crate::install::Progress) {
+/// Idle-install saver: an all-black OLED with the game, its stage and percentage, what is
+/// still queued and the battery, centred and dim. It drifts a few points every 30 s against burn-in.
+pub(crate) fn saver_screen(ctx: &egui::Context, lang: Language, title: &str, job: &crate::install::Progress, queued: usize) {
     let screen = ctx.screen_rect();
     let stage = lang.tr(match stage_index(job) {
         1 => "step-download",
@@ -1079,9 +1108,16 @@ fn saver_screen(ctx: &egui::Context, lang: Language, job: &crate::install::Progr
             let (bg, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
             let painter = ui.painter();
             painter.rect_filled(bg, 0.0, egui::Color32::BLACK);
+            painter.text(center - egui::vec2(0.0, 26.0), egui::Align2::CENTER_CENTER, title, egui::FontId::proportional(FONT_BODY), egui::Color32::from_gray(110));
             painter.text(center, egui::Align2::CENTER_CENTER, line, egui::FontId::proportional(FONT_BODY), egui::Color32::from_gray(90));
+            let mut below = center + egui::vec2(0.0, 26.0);
+            if queued > 0 {
+                let waiting = lang.tr_args("saver-queued", &[("count", &queued.to_string())]);
+                painter.text(below, egui::Align2::CENTER_CENTER, waiting, egui::FontId::proportional(FONT_SMALL), egui::Color32::from_gray(70));
+                below.y += 22.0;
+            }
             if let Some(battery) = battery {
-                painter.text(center + egui::vec2(0.0, 26.0), egui::Align2::CENTER_CENTER, battery, egui::FontId::proportional(FONT_SMALL), egui::Color32::from_gray(60));
+                painter.text(below, egui::Align2::CENTER_CENTER, battery, egui::FontId::proportional(FONT_SMALL), egui::Color32::from_gray(60));
             }
         });
     ctx.request_repaint_after(std::time::Duration::from_secs(2));
@@ -1256,7 +1292,8 @@ fn version_info_block(
 fn cancel_button(ui: &mut egui::Ui, label: &str) -> bool {
     let galley = ui.fonts(|f| f.layout_no_wrap(label.to_owned(), font(FONT_SMALL), pal().text));
     let desired = egui::vec2(galley.size().x + 24.0, 30.0);
-    let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    let response = touch_target(ui, rect, response.id.with("touch"));
     let (fill, stroke) = if response.hovered() {
         (
             pal().danger_bg,
@@ -1623,6 +1660,16 @@ fn install_action(
         }
         Some(job) => {
             let finished = job.is_finished();
+            // A short pop when the button turns to "Queued" or the install is done, so the change is seen.
+            let pop = match job {
+                Progress::Queued | Progress::DataQueued => Some("queued_pop"),
+                Progress::Done => Some("done_pop"),
+                _ => None,
+            };
+            let pop_t = pop.map_or(1.0, |key| {
+                crate::app::ui::theme::appear_t(ui.ctx(), egui::Id::new((key, entry.id.as_str())), 0.35)
+            });
+            let rect = rect.expand(4.0 * (pop_t * std::f32::consts::PI).sin());
             let (fill, text_color, track) = match job {
                 Progress::Done | Progress::RebootRequired | Progress::Restarting => (
                     pal().success.gamma_multiply(0.30),
@@ -1642,9 +1689,14 @@ fn install_action(
                 _ => (pal().accent, pal().text, pal().bg_card_hover),
             };
             painter.rect_filled(rect, radius, track);
+            if matches!(job, Progress::Done) && pop_t < 1.0 {
+                // done: a green flash that settles into the finished colour
+                painter.rect_filled(rect, radius, pal().success.gamma_multiply(0.6 * (1.0 - pop_t)));
+            }
             if !finished {
                 match job.fraction() {
                     Some(frac) => {
+                        let frac = crate::app::ui::theme::glide(ui.ctx(), egui::Id::new(("install_bar", entry.name.as_str())), frac);
                         let fill_w = (rect.width() * frac).max(size.y);
                         let bar = egui::Rect::from_min_size(rect.min, egui::vec2(fill_w, size.y));
                         painter.rect_filled(bar, radius, fill);
@@ -2124,8 +2176,12 @@ pub(crate) fn prompt_chip(ui: &mut egui::Ui, glyph: Glyph, label: &str, primary:
     let icon = 16.0;
     // 14 left + icon + 6 gap + text + 14 right, so the content sits centred.
     let size = egui::vec2(galley.size().x + icon + 34.0, 28.0);
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let response = touch_target(ui, rect, response.id.with("touch"));
     let t = if response.hovered() { 1.0_f32 } else { 0.0_f32 };
+    // pressed: the chip sinks a little under the finger
+    let press = ui.ctx().animate_bool_with_time(response.id.with("press"), response.is_pointer_button_down_on(), 0.08);
+    let rect = rect.shrink(1.5 * press);
     let (fill, stroke) = if primary {
         (pal().primary.lerp_to_gamma(pal().primary_hover, t), egui::Stroke::NONE)
     } else {
@@ -2168,12 +2224,11 @@ pub(crate) fn clash_modal(
     ctx: &egui::Context,
     lang: Language,
     installed: &str,
-    _confirm_focused: bool,
     commands: &mut Vec<AppCommand>,
 ) {
     paint_modal_scrim(ctx);
     egui::Area::new(egui::Id::new("clash_prompt"))
-        .anchor(egui::Align2::CENTER_CENTER, modal_center_offset(ctx))
+        .anchor(egui::Align2::CENTER_CENTER, modal_center_offset(ctx) + crate::app::ui::theme::rise(ctx, egui::Id::new("clash_prompt")))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             egui::Frame::window(&ctx.style())
@@ -2270,7 +2325,6 @@ mod tests {
                 None,
                 false,
                 false,
-                false,
                 0.0,
                 &[],
                 true,
@@ -2332,7 +2386,7 @@ mod tests {
             };
             let _ = ctx.run(input, |ctx| {
                 for command in super::detail_screen(
-                    ctx, &icons, &installed, super::Language::English, &entry, None, false, false, false, offset, &[], true, None,
+                    ctx, &icons, &installed, super::Language::English, &entry, None, false, false, offset, &[], true, None,
                     false, None, false, 0, crate::input::DataStep::Choice, false, false, None, &[], None,
                     super::DetailFocus::Primary, false, None, 0, None, false,
                 ) {
@@ -2379,7 +2433,6 @@ mod tests {
                     None,
                     false,
                     false,
-                    false,
                     0.0,
                     &comments,
                     true,
@@ -2420,7 +2473,7 @@ fn data_prompt_modal(
     paint_modal_scrim(ctx);
     let chosen = crate::data::with_data_language(entry, data_language);
     egui::Area::new(egui::Id::new("data_prompt").with(step as u8))
-        .anchor(egui::Align2::CENTER_CENTER, modal_center_offset(ctx))
+        .anchor(egui::Align2::CENTER_CENTER, modal_center_offset(ctx) + crate::app::ui::theme::rise(ctx, egui::Id::new("data_prompt").with(step as u8)))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             egui::Frame::window(&ctx.style())

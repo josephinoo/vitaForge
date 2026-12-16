@@ -240,10 +240,10 @@ fn paint_hints_row(ui: &mut egui::Ui, hints: &[(Glyph, &str)], top: f32, bottom:
             pal().text_dim,
         );
         match glyph {
-            Glyph::Shoulders | Glyph::Start => {
-                let text = if *glyph == Glyph::Start { "START" } else { "L / R" };
+            Glyph::Shoulders | Glyph::Start | Glyph::Select => {
+                let text = match glyph { Glyph::Start => "START", Glyph::Select => "SELECT", _ => "L / R" };
                 let (rect, _) = ui.allocate_exact_size(
-                    egui::vec2(if *glyph == Glyph::Start { 36.0 } else { 28.0 }, GLYPH),
+                    egui::vec2(match glyph { Glyph::Start => 36.0, Glyph::Select => 40.0, _ => 28.0 }, GLYPH),
                     egui::Sense::hover(),
                 );
                 ui.painter().rect_filled(rect, RADIUS_XS, pal().bg_card);
@@ -286,6 +286,7 @@ fn hints_width(ui: &egui::Ui, hints: &[(Glyph, &str)]) -> f32 {
             let text = ui.fonts(|f| f.layout_no_wrap((*label).to_owned(), font(FONT_MICRO), pal().text_dim).size().x);
             let icon = match glyph {
                 Glyph::Start => 36.0,
+                Glyph::Select => 40.0,
                 Glyph::Shoulders => 28.0,
                 _ => 14.0,
             };

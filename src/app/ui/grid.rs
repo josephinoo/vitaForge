@@ -137,7 +137,8 @@ fn paint_cover_placeholder(
         ),
         egui::Align2::CENTER_TOP,
         letter,
-        font((rect.width().min(rect.height()) * if is_plugin { 0.16 } else { 0.18 }).clamp(11.0, 18.0)),
+        // Whole sizes only: the rect animates with focus, and each new size is a new font in epaint.
+        font((rect.width().min(rect.height()) * if is_plugin { 0.16 } else { 0.18 }).clamp(FONT_MICRO, 18.0).round()),
         pal().text.gamma_multiply(if loading {
             0.55
         } else if is_plugin {
@@ -181,8 +182,9 @@ pub(crate) fn tile_label_below(ui: &mut egui::Ui, rect: egui::Rect, name: &str, 
     job.wrap.break_anywhere = false;
     job.wrap.overflow_character = Some('…');
     let galley = ui.fonts(|f| f.layout_job(job));
-    let painter = ui.painter().with_clip_rect(clip);
-    if focused && galley.elided {
+    if focused && galley.elided && !reduce_motion() {
+        // Only the marquee needs its own clip: a clip per label would split every tile into another draw call.
+        let painter = ui.painter().with_clip_rect(clip);
         // A long title on the focused tile scrolls past instead of ending in "…".
         let line = ui.fonts(|f| f.layout_no_wrap(name.to_owned(), font(FONT_SMALL), pal().text));
         let gap = 28.0;
@@ -200,7 +202,7 @@ pub(crate) fn tile_label_below(ui: &mut egui::Ui, rect: egui::Rect, name: &str, 
         return;
     }
     let y = label_rect.top() + (label_rect.height() - galley.size().y) / 2.0;
-    painter.galley(egui::pos2(label_rect.left(), y), galley, pal().text);
+    ui.painter().galley(egui::pos2(label_rect.left(), y), galley, pal().text);
 }
 
 pub(crate) fn tile_platform_badge(
@@ -268,12 +270,15 @@ const ENTER_STAGGER: f32 = 0.035;
 const ENTER_RISE: f32 = 18.0;
 
 /// Seconds since this grid came on screen; it restarts after a tab or filter change.
+/// "Came on screen" = skipped for a frame or more, not a gap in time: an idle screen (an open
+/// modal repaints once a second) must not replay the entrance on every repaint.
 fn grid_age(ctx: &egui::Context, restart: bool) -> f32 {
     let id = egui::Id::new("grid_enter");
     let now = ctx.input(|i| i.time);
-    let (start, seen) = ctx.data(|d| d.get_temp::<(f64, f64)>(id)).unwrap_or((now, now));
-    let start = if restart || now - seen > 0.25 { now } else { start };
-    ctx.data_mut(|d| d.insert_temp(id, (start, now)));
+    let pass = ctx.cumulative_pass_nr();
+    let (start, seen) = ctx.data(|d| d.get_temp::<(f64, u64)>(id)).unwrap_or((now, pass));
+    let start = if restart || seen + 1 < pass { now } else { start };
+    ctx.data_mut(|d| d.insert_temp(id, (start, pass)));
     (now - start) as f32
 }
 
@@ -311,15 +316,24 @@ pub(crate) fn cover_card(
             (rect.height() - TILE_LABEL_HEIGHT - TILE_LABEL_GAP - detail_height(detail)).max(0.0),
         ),
     );
-    // The focused cover lifts out of the row.
-    let image_rect = image_rect.expand(FOCUS_LIFT * focus_t);
+    // The focused cover lifts out of the row; coming back from a page (or Settings) it settles
+    // from a little larger, so the eye finds where it was.
+    let back_t = if focused { appear_t(&ctx, egui::Id::new("grid_focus_return"), 0.25) } else { 1.0 };
+    // the lift springs (overshoots a touch, then settles), like a modern launcher
+    let lift_t = ctx.animate_bool_with_time_and_easing(
+        anim_id.with("lift"),
+        focused,
+        if reduce_motion() { 0.0 } else { 0.26 },
+        egui::emath::easing::back_out,
+    );
+    let image_rect = image_rect.expand(FOCUS_LIFT * lift_t + 8.0 * (1.0 - back_t));
     let label_rect = egui::Rect::from_min_max(
         egui::pos2(rect.left(), image_rect.bottom() + TILE_LABEL_GAP),
         egui::pos2(rect.right(), rect.bottom() - detail_height(detail)),
     );
     if focus_t > 0.01 {
-        // The halo breathes so the cursor is easy to find.
-        let breath = 0.5 + 0.5 * (ui.input(|i| i.time) * 3.0).sin() as f32;
+        // The halo breathes (keep_alive is false with "reduce motion") so the cursor is easy to find.
+        let breath = if keep_alive(ui.ctx()) { 0.5 + 0.5 * (ui.input(|i| i.time) * 3.0).sin() as f32 } else { 1.0 };
         let glow = focus_ink().gamma_multiply((0.14 + 0.16 * breath) * focus_t);
         ui.painter().rect_stroke(
             image_rect.expand(2.0 * focus_t),
@@ -476,7 +490,7 @@ pub(crate) fn catalog_grid(
                         }
                         // Covers rise into place one after another, top left first.
                         let delay = ((grid_row - min_row) * 2 + column) as f32 * ENTER_STAGGER;
-                        let t = ((age - delay) / ENTER_SECS).clamp(0.0, 1.0);
+                        let t = if reduce_motion() { 1.0 } else { ((age - delay) / ENTER_SECS).clamp(0.0, 1.0) };
                         let eased = 1.0 - (1.0 - t).powi(3);
                         let card = ui
                             .push_id((entry.platform.label(), entry.id.as_str()), |ui| {

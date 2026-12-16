@@ -1,3 +1,4 @@
+use crate::app::TaiArm;
 use crate::app::i18n::Language;
 use crate::app::ui::chrome_icons::{self, ChromeIcon};
 use crate::app::ui::theme::*;
@@ -30,6 +31,8 @@ pub enum Row {
     Language,
     Notifications,
     SoundEffects,
+    ReduceMotion,
+    QueueWithoutAsking,
     PspTarget,
     PspStorage,
     BgDownloadMode,
@@ -62,8 +65,6 @@ pub enum SubPage {
     Backups,
     /// Saved plugin setups: save the current one, apply or delete another.
     Profiles,
-    /// Background downloads queue & native LiveArea BGDL manager.
-    Downloads,
 }
 
 /// Sections in rail order with the focusable rows each one holds.
@@ -81,8 +82,8 @@ pub const SECTIONS: [(Section, &[Row]); 6] = [
             Row::AccountVerifier,
         ],
     ),
-    (Section::General, &[Row::Language, Row::Notifications, Row::SoundEffects, Row::BgDownloadMode, Row::PspTarget]),
-    (Section::Appearance, &[Row::Theme]),
+    (Section::General, &[Row::Language, Row::Notifications, Row::SoundEffects, Row::QueueWithoutAsking, Row::BgDownloadMode, Row::PspTarget]),
+    (Section::Appearance, &[Row::Theme, Row::ReduceMotion]),
     (
         Section::Plugins,
         &[Row::BgDownloadPlugin, Row::BgDownloadsManager, Row::PluginManager, Row::ConfigViewer, Row::ConfigBackups, Row::Profiles, Row::SafeMode, Row::MigrateConfig, Row::Reboot],
@@ -160,7 +161,7 @@ impl SettingsNav {
         match self.sub {
             Some(SubPage::Language) => Language::ALL.len(),
             Some(SubPage::Theme) => ThemeId::ALL.len(),
-            Some(SubPage::Plugins | SubPage::Config | SubPage::Backups | SubPage::Profiles | SubPage::Downloads) => self.list_len,
+            Some(SubPage::Plugins | SubPage::Config | SubPage::Backups | SubPage::Profiles) => self.list_len,
             None => 0,
         }
     }
@@ -230,11 +231,13 @@ pub(crate) struct SettingsView<'a> {
     pub stats: &'a CacheStats,
     pub cache_notice: Option<&'a str>,
     pub install_notifications: bool,
+    pub queue_without_asking: bool,
     pub sound_effects: bool,
     pub psp_install_target: crate::data::settings::PspInstallTarget,
     pub psp_storage: crate::data::settings::PspStorage,
     pub roms_dirs: &'a [String],
     pub purge_armed: bool,
+    pub logout_armed: bool,
     pub plugins: PluginsView<'a>,
     pub auth_form: &'a crate::app::AuthForm,
     pub auth_busy: bool,
@@ -250,8 +253,8 @@ pub(crate) struct PluginsView<'a> {
     pub outdated: &'a [String],
     pub pending_reboot: bool,
     pub reboot_armed: bool,
-    /// △ in the plugin list or ✕ in the backups waits for a second press.
-    pub armed: bool,
+    /// The action that waits for its second press, shown on the focused row.
+    pub armed: Option<TaiArm>,
     pub notice: Option<&'a str>,
     pub notice_error: bool,
 }
@@ -353,7 +356,7 @@ fn follow_focus<T>(ctx: &egui::Context, output: &egui::containers::scroll_area::
 fn header(ui: &mut egui::Ui, lang: Language, commands: &mut Vec<AppCommand>) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), HEADER_HEIGHT), egui::Sense::hover());
     let back = egui::Rect::from_min_size(egui::pos2(rect.left(), rect.center().y - 15.0), egui::vec2(30.0, 30.0));
-    let response = ui.interact(back, ui.id().with("settings_back"), egui::Sense::click());
+    let response = touch_target(ui, back.expand2(egui::vec2((TOUCH_MIN - back.width()) / 2.0, 0.0)), ui.id().with("settings_back"));
     ui.painter().rect_filled(back, 15.0, pal().text.gamma_multiply(if response.hovered() { 0.14 } else { 0.08 }));
     let icon_rect = egui::Rect::from_center_size(back.center(), egui::Vec2::splat(16.0));
     chrome_icons::paint(ui, ChromeIcon::ChevronLeft, icon_rect, if response.hovered() { pal().text } else { pal().text_dim });
@@ -382,7 +385,7 @@ fn rail(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCommand>) 
         // PS5 rail: the chosen section is bright, the rest recede; focus adds a faint wash.
         let text = dim(pal().text, active || response.hovered());
         if focused {
-            ui.painter().rect_filled(rect, radius, WASH);
+            ui.painter().rect_filled(glide_rect(ui.ctx(), egui::Id::new("settings_rail_focus"), rect), radius, wash());
         }
         let icon = egui::Rect::from_center_size(egui::pos2(rect.left() + 26.0, rect.center().y), egui::Vec2::splat(18.0));
         chrome_icons::paint(ui, section_icon(*section), icon, text);
@@ -432,10 +435,6 @@ fn content(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCommand
             config_view(ui, view);
             return;
         }
-        Some(SubPage::Downloads) => {
-            crate::app::ui::downloads::render(ui, view.lang);
-            return;
-        }
         Some(SubPage::Backups) => {
             backup_list(ui, view, commands);
             return;
@@ -482,6 +481,12 @@ fn content(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCommand
             }),
             Row::SoundEffects => setting_row(ui, ChromeIcon::Sliders, lang.settings_sound_effects(), lang.settings_sound_effects_hint(), focused, false, |ui| {
                 toggle(ui, view.sound_effects);
+            }),
+            Row::ReduceMotion => setting_row(ui, ChromeIcon::Sliders, &lang.tr("settings-reduce-motion"), &lang.tr("settings-reduce-motion-hint"), focused, false, |ui| {
+                toggle(ui, reduce_motion());
+            }),
+            Row::QueueWithoutAsking => setting_row(ui, ChromeIcon::Downloads, &lang.tr("settings-queue-without-asking"), &lang.tr("settings-queue-without-asking-hint"), focused, false, |ui| {
+                toggle(ui, view.queue_without_asking);
             }),
             Row::PspTarget => setting_row(ui, ChromeIcon::Games, &lang.tr("settings-psp-target"), &lang.tr("settings-psp-target-hint"), focused, false, |ui| {
                 value(ui, view.psp_install_target.label());
@@ -706,7 +711,8 @@ fn account_section(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<Ap
         }
 
         // Center content: "Log out" + icon, subtitle "Disconnect your VitaForge account from this console"
-        let logout_galley = ui.fonts(|f| f.layout_no_wrap(lang.tr("auth-logout"), font(FONT_BODY), pal().danger));
+        let logout_label = if view.logout_armed { lang.settings_purge_confirm().to_owned() } else { lang.tr("auth-logout") };
+        let logout_galley = ui.fonts(|f| f.layout_no_wrap(logout_label, font(FONT_BODY), pal().danger));
         let icon_w = 15.0;
         let gap = 6.0;
         let total_w = logout_galley.size().x + gap + icon_w;
@@ -850,8 +856,10 @@ fn auth_input_row(
     let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_HEIGHT), egui::Sense::click());
     // PS5 list: plain rows on thin separators; only the focused one gets a wash.
     ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, egui::Stroke::new(1.0_f32, pal().separator));
-    if focused || response.hovered() {
-        ui.painter().rect_filled(rect, RADIUS_MD, WASH);
+    if focused {
+        ui.painter().rect_filled(glide_rect(ui.ctx(), egui::Id::new("settings_row_focus"), rect), RADIUS_MD, wash());
+    } else if response.hovered() {
+        ui.painter().rect_filled(rect, RADIUS_MD, wash());
     }
     if focused {
         scroll_on_focus_change(ui, &response);
@@ -1035,8 +1043,10 @@ fn setting_row(
     let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_HEIGHT), egui::Sense::click());
     // PS5 list: plain rows on thin separators; only the focused one gets a wash.
     ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, egui::Stroke::new(1.0_f32, pal().separator));
-    if focused || response.hovered() {
-        ui.painter().rect_filled(rect, RADIUS_MD, WASH);
+    if focused {
+        ui.painter().rect_filled(glide_rect(ui.ctx(), egui::Id::new("settings_row_focus"), rect), RADIUS_MD, wash());
+    } else if response.hovered() {
+        ui.painter().rect_filled(rect, RADIUS_MD, wash());
     }
     if focused {
         scroll_on_focus_change(ui, &response);
@@ -1136,8 +1146,10 @@ fn theme_row(ui: &mut egui::Ui, theme: ThemeId, name: &str, saved: bool, focused
     let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), THEME_ROW_HEIGHT), egui::Sense::click());
     // PS5 list: plain rows on thin separators; only the focused one gets a wash.
     ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, egui::Stroke::new(1.0_f32, pal().separator));
-    if focused || response.hovered() {
-        ui.painter().rect_filled(rect, RADIUS_MD, WASH);
+    if focused {
+        ui.painter().rect_filled(glide_rect(ui.ctx(), egui::Id::new("settings_row_focus"), rect), RADIUS_MD, wash());
+    } else if response.hovered() {
+        ui.painter().rect_filled(rect, RADIUS_MD, wash());
     }
     if focused {
         scroll_on_focus_change(ui, &response);
@@ -1314,7 +1326,7 @@ fn plugin_list(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCom
                 pill(ui, &lang.tr("tai-protected"), pal().text_faint, None);
             } else if focused && nav.moving {
                 pill(ui, &lang.tr("tai-moving"), pal().accent, None);
-            } else if focused && plugins.armed {
+            } else if focused && plugins.armed == Some(TaiArm::Remove) {
                 pill(ui, &lang.tr("tai-remove-confirm"), pal().danger, Some(ChromeIcon::Trash));
             } else {
                 toggle(ui, entry.enabled);
@@ -1405,7 +1417,7 @@ fn backup_list(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCom
         let focused = index == view.nav.sub_index;
         let reason = if backup.reason.is_empty() { "—".to_owned() } else { backup.reason.replace('-', " ") };
         let clicked = setting_row(ui, ChromeIcon::Database, &backup.label(), &reason, focused, false, |ui| {
-            if focused && plugins.armed {
+            if focused && plugins.armed == Some(TaiArm::Restore) {
                 pill(ui, &lang.tr("tai-restore-confirm"), pal().danger, None);
             } else if let Some(notice) = plugins.notice.filter(|_| focused) {
                 notice_pill(ui, notice, plugins.notice_error);
@@ -1441,8 +1453,10 @@ fn profile_list(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCo
         let focused = index == view.nav.sub_index;
         let on = profile.entries.iter().filter(|e| e.enabled).count().to_string();
         let clicked = setting_row(ui, ChromeIcon::Plugins, &profile.name, &lang.tr_args("tai-profile-count", &[("count", &on)]), focused, false, |ui| {
-            if focused && plugins.armed {
+            if focused && plugins.armed == Some(TaiArm::ProfileApply) {
                 pill(ui, &lang.tr("tai-profile-confirm"), pal().danger, None);
+            } else if focused && plugins.armed == Some(TaiArm::ProfileDelete) {
+                pill(ui, &lang.tr("tai-profile-delete-confirm"), pal().danger, Some(ChromeIcon::Trash));
             } else if let Some(notice) = plugins.notice.filter(|_| focused) {
                 notice_pill(ui, notice, plugins.notice_error);
             }
@@ -1536,17 +1550,18 @@ mod tests {
                             stats: &stats,
                             cache_notice: None,
                             install_notifications: true,
+        queue_without_asking: false,
                             sound_effects: true,
                             psp_install_target: crate::data::settings::PspInstallTarget::Adrenaline,
                             psp_storage: crate::data::settings::PspStorage::Ux0,
                             roms_dirs: &[],
-                            purge_armed: false,
+                            purge_armed: false, logout_armed: false,
                             plugins: PluginsView {
                                 tai: Some(&snapshot),
                                 outdated: &[],
                                 pending_reboot: true,
                                 reboot_armed: armed,
-                                armed,
+                                armed: armed.then_some(TaiArm::Remove),
                                 notice: Some("ok"),
                             notice_error: false,
                             },
@@ -1595,11 +1610,11 @@ mod tests {
                     egui::TopBottomPanel::bottom("hints").exact_height(47.0).show(ctx, |_| {});
                     settings_page(ctx, SettingsView {
                         lang: Language::English, nav: &nav, catalog_count: 0, stats: &stats,
-                        cache_notice: None, install_notifications: true, sound_effects: true,
+                        cache_notice: None, install_notifications: true, queue_without_asking: false, sound_effects: true,
                         psp_install_target: crate::data::settings::PspInstallTarget::Adrenaline,
-                        psp_storage: crate::data::settings::PspStorage::Ux0, roms_dirs: &[], purge_armed: false,
+                        psp_storage: crate::data::settings::PspStorage::Ux0, roms_dirs: &[], purge_armed: false, logout_armed: false,
                         plugins: PluginsView { tai: Some(&snapshot), outdated: &[], pending_reboot: false,
-                            reboot_armed: false, armed: false, notice: None, notice_error: false },
+                            reboot_armed: false, armed: None, notice: None, notice_error: false },
                         appear: 1.0,
                         auth_form: &crate::app::AuthForm::default(),
                         auth_busy: false,
@@ -1636,6 +1651,8 @@ mod tests {
             Row::PspTarget,
             Row::PspStorage,
             Row::Theme,
+            Row::ReduceMotion,
+            Row::QueueWithoutAsking,
             Row::ClearIcons,
             Row::ClearCatalog,
             Row::PurgeAll,

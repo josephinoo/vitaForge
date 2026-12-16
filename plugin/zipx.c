@@ -218,7 +218,7 @@ static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
 	int out;
 	if (!overwrite) {
 		/* keep-existing: create-only open, one ux0 op for a new file instead of stat + open + rename
-		 * (PSVitaAlive). Written in place, so an existing file only counts as done at its full
+		 * Written in place, so an existing file only counts as done at its full
 		 * size: a crash mid-write leaves it short, and the next run redoes it. */
 		strcpy(part_path, final_path);
 		out = plat_open(part_path, PLAT_WX);

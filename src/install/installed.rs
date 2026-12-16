@@ -706,7 +706,7 @@ fn scan(
                 } else if effective_version.is_some_and(|installed| {
                     entries.iter().any(|entry| version_is_current(installed, &entry.catalog_version))
                 }) {
-                    // Like PSVitaAlive: a digest mismatch with a version that is already current
+                    // A digest mismatch with a version that is already current
                     // (local or self-built eboot) is never offered as an update or downgrade.
                     InstallState::Installed
                 } else {

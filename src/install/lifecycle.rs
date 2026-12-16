@@ -8,7 +8,7 @@ fn clean_title(titleid: &str) -> Result<String> {
     Ok(id)
 }
 
-/// Hands the screen over to another app, the way PSVitaAlive's updater does.
+/// Hands the screen over to another app, the way an app updater does.
 /// The caller exits afterwards so the Vita switches cleanly.
 #[cfg(target_os = "vita")]
 pub fn launch(titleid: &str) -> Result<()> {

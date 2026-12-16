@@ -35,7 +35,6 @@ pub enum TextTarget {
     AuthEmail,
     VerifyScore,
     VerifyNote,
-    Chat,
     /// Index into `roms::ROM_CONSOLES`.
     RomsDir(u8),
 }
@@ -183,6 +182,8 @@ pub enum AppCommand {
     InstallCurrent,
     DismissInstall,
     CancelInstall,
+    /// Arms the cancel on the first press, cancels on the second (○ and the on-screen button).
+    RequestCancelInstall,
     CancelDataPrompt,
     InstallAppOnly,
     /// Game data choice in the data prompt: 0 = default, i = extra language i - 1.
@@ -193,6 +194,10 @@ pub enum AppCommand {
     ConfirmDataLanguage,
     OpenSettings,
     OpenDownloads,
+    /// The Home tile: the list of news.
+    OpenNews,
+    /// Touch on a news row: open it for reading.
+    NewsOpen(usize),
     CloseDownloads,
     /// Downloads modal: focus row i (touch).
     DownloadsFocus(usize),
@@ -208,6 +213,8 @@ pub enum AppCommand {
     SetLanguage(crate::app::i18n::Language),
     ToggleInstallNotifications,
     ToggleSoundEffects,
+    ToggleReduceMotion,
+    ToggleQueueWithoutAsking,
     TogglePspInstallTarget,
     TogglePspStorage,
     ClearIconCache,
@@ -240,12 +247,8 @@ pub enum AppCommand {
     AuthToggleMode,
     AuthSubmit,
     AuthLogout,
-    OpenChat,
-    CloseChat,
-    /// Touch on a chat row.
-    ChatActivate(crate::app::chat::Row),
-    SubmitChatText(String),
-    CloseChatEntry,
+    /// SELECT: export a profile, or report from a game's page.
+    SelectButton,
     VerifierApply,
     SelfUpdate,
     LaunchCurrent,
@@ -295,39 +298,19 @@ pub fn map_keyboard_event(event: &Event) -> Option<AppCommand> {
     };
     Some(command.into())
 }
-/// Returns `true` when the PS Vita system enter button is Circle (Asian/JP units).
-pub fn circle_confirms() -> bool {
-    static CIRCLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *CIRCLE.get_or_init(|| {
-        #[cfg(target_os = "vita")]
-        unsafe {
-            let mut enter_button: i32 = 1;
-            let rc = vitasdk_sys::sceAppUtilSystemParamGetInt(
-                vitasdk_sys::SCE_SYSTEM_PARAM_ID_ENTER_BUTTON as u32,
-                &mut enter_button,
-            );
-            rc == 0 && enter_button == vitasdk_sys::SCE_SYSTEM_PARAM_ENTER_BUTTON_CIRCLE as i32
-        }
-        #[cfg(not(target_os = "vita"))]
-        {
-            false
-        }
-    })
-}
-
 pub fn map_controller_button_event(event: &Event) -> Option<AppCommand> {
     let Event::ControllerButtonDown { button, .. } = event else {
         return None;
     };
-    let swapped = circle_confirms();
+    // ✕ always confirms and ○ always goes back, whatever the console's enter-button setting.
     let command = match button {
-        Button::A => if swapped { InputCommand::Back } else { InputCommand::Confirm },
-        Button::B => if swapped { InputCommand::Confirm } else { InputCommand::Back },
+        Button::A => InputCommand::Confirm,
+        Button::B => InputCommand::Back,
         Button::Y => return Some(AppCommand::CycleCategoryFilter),
         Button::Start => return Some(AppCommand::OpenSettings),
         Button::X => return Some(AppCommand::FlipSortDirection),
         // Select.
-        Button::Back => return Some(AppCommand::OpenChat),
+        Button::Back => return Some(AppCommand::SelectButton),
         Button::LeftShoulder => InputCommand::CategoryPrev,
         Button::RightShoulder => InputCommand::CategoryNext,
         // First press comes from the event so a tap shorter than a slow frame isn't lost; polling only repeats.

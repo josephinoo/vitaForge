@@ -116,6 +116,49 @@ pub struct BgDownloadRow {
     pub tone: Tone,
     /// Bytes per second, smoothed; only while bytes are moving.
     pub speed: Option<u64>,
+    /// An install VitaForge runs itself (not the plugin): the running one or a queued one.
+    pub app_job: Option<AppJob>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AppJob {
+    Running,
+    /// Index in the app's install queue.
+    Queued(usize),
+}
+
+/// A row for an install VitaForge runs itself; `held` = left from last time, waiting for ✕.
+/// `detail` says what it is doing (data or app, how far) or, queued, what it will fetch.
+pub fn app_row(job: AppJob, title: &str, detail: String, progress: Option<&crate::install::Progress>, held: bool) -> BgDownloadRow {
+    use crate::install::Progress;
+    let (phase, section, tone) = match (job, progress) {
+        (AppJob::Queued(_), _) if held => ("dl-phase-paused", Section::Queued, Tone::Paused),
+        (AppJob::Queued(_), _) => ("dl-phase-queued", Section::Queued, Tone::Busy),
+        (AppJob::Running, Some(Progress::Downloading { .. } | Progress::DownloadingData { .. } | Progress::Resolving)) => {
+            ("dl-phase-downloading", Section::Active, Tone::Busy)
+        }
+        (AppJob::Running, Some(Progress::Finishing { .. })) => ("dl-phase-finishing", Section::Active, Tone::Busy),
+        (AppJob::Running, _) => ("dl-phase-installing", Section::Active, Tone::Busy),
+    };
+    BgDownloadRow {
+        key: format!("app:{title}"),
+        id: None,
+        title: title.to_owned(),
+        phase,
+        fraction: progress.and_then(|p| p.fraction()),
+        done_bytes: 0,
+        total_bytes: 0,
+        detail,
+        active: false,
+        paused: held,
+        ready_vpk: None,
+        launch: None,
+        folder: None,
+        section,
+        tone,
+        speed: None,
+        app_job: Some(job),
+    }
 }
 
 /// Collects a snapshot of the plugin queue (`ux0:data/vitaforge/bg`) joined with live native
@@ -231,6 +274,7 @@ pub fn snapshot() -> Vec<BgDownloadRow> {
             section,
             tone,
             speed: None,
+            app_job: None,
         });
     }
 
@@ -264,6 +308,7 @@ pub fn snapshot() -> Vec<BgDownloadRow> {
             section,
             tone,
             speed: None,
+            app_job: None,
         });
     }
     let rank = |s: Section| s as u8;
@@ -382,6 +427,10 @@ pub fn refresh() {
 pub enum Primary {
     /// Pause or resume (handled by `act`).
     Toggle,
+    /// Start the install queue left from last time.
+    ResumeQueue,
+    /// Show the game's page: its install progress, or its place in the queue.
+    ViewApp,
     Launch(String),
     Retry(String),
     Nothing,
@@ -389,6 +438,7 @@ pub enum Primary {
 
 pub fn primary(row: &BgDownloadRow) -> Primary {
     match (&row.id, &row.launch) {
+        _ if row.app_job.is_some() => if row.paused { Primary::ResumeQueue } else { Primary::ViewApp },
         _ if row.active => Primary::Toggle,
         (_, Some(tid)) => Primary::Launch(tid.clone()),
         (Some(id), None) if row.tone == Tone::Bad || row.phase == "dl-phase-cancelled" => Primary::Retry(id.clone()),
@@ -396,15 +446,8 @@ pub fn primary(row: &BgDownloadRow) -> Primary {
     }
 }
 
-/// ✕ on the row at `cursor`.
-pub fn primary_at(cursor: usize) -> Primary {
-    grouped().get(cursor).map_or(Primary::Nothing, primary)
-}
-
-/// Pause/resume (✕) or cancel (□) the row at `cursor`.
-pub fn act(cursor: usize, cancel: bool) {
-    let rows = grouped();
-    let Some(row) = rows.get(cursor) else { return };
+/// Pause/resume (✕) or cancel (□) a plugin row.
+pub fn act(row: &BgDownloadRow, cancel: bool) {
     let (Some(id), true) = (row.id.as_deref(), row.active) else { return };
     let act = if cancel {
         Control::Cancel
@@ -432,10 +475,8 @@ fn remove_row(row: &BgDownloadRow) {
 }
 
 /// □ on a finished/failed row.
-pub fn remove(cursor: usize) {
-    if let Some(row) = grouped().get(cursor) {
-        remove_row(row);
-    }
+pub fn remove(row: &BgDownloadRow) {
+    remove_row(row);
     refresh();
 }
 
@@ -474,12 +515,15 @@ fn row_card(ui: &mut egui::Ui, lang: Language, row: &BgDownloadRow, focused: boo
     let has_bar = row.fraction.is_some() && row.tone != Tone::Bad;
     let height = if has_bar { 52.0 } else { 40.0 };
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
-    let painter = ui.painter_at(rect.expand(2.0));
+    let mut painter = ui.painter_at(rect.expand(2.0));
+    // New rows (one just queued, say) fade in instead of popping into the list.
+    painter.multiply_opacity(crate::app::ui::theme::appear_t(ui.ctx(), egui::Id::new(("dl_row_in", row.key.as_str())), 0.25));
     let color = tone_color(row.tone);
     let fill = if focused { pal().bg_card_hover } else { pal().bg_card };
     painter.rect_filled(rect, RADIUS_MD, fill);
     if focused {
-        painter.rect_stroke(rect, RADIUS_MD, egui::Stroke::new(2.0_f32, pal().accent), egui::StrokeKind::Inside);
+        let ring = crate::app::ui::theme::glide_rect(ui.ctx(), egui::Id::new("downloads_focus"), rect);
+        ui.painter().rect_stroke(ring, RADIUS_MD, egui::Stroke::new(2.0_f32, pal().accent), egui::StrokeKind::Inside);
         crate::app::ui::widgets::scroll_on_focus_arrival(ui, &response);
     }
     // status stripe
@@ -512,7 +556,14 @@ fn row_card(ui: &mut egui::Ui, lang: Language, row: &BgDownloadRow, focused: boo
     ui.painter_at(title_clip).galley(title_clip.min, title, pal().text);
 
     let mut info = Vec::new();
-    if row.tone == Tone::Bad && !row.detail.is_empty() {
+    // two queues share this list and behave differently (only the plugin's pause and survive a
+    // closed app): say which one each row belongs to
+    if row.app_job.is_some() {
+        info.push(lang.tr("dl-source-app"));
+    } else if row.id.is_some() {
+        info.push(lang.tr("dl-source-bg"));
+    }
+    if !row.detail.is_empty() {
         info.push(row.detail.clone());
     } else if row.total_bytes > 0 {
         info.push(format!("{} / {}", format_bytes(row.done_bytes), format_bytes(row.total_bytes)));
@@ -538,6 +589,7 @@ fn row_card(ui: &mut egui::Ui, lang: Language, row: &BgDownloadRow, focused: boo
         if row.tone == Tone::Bad { pal().danger } else { pal().text_dim },
     );
     if let (true, Some(f)) = (has_bar, row.fraction) {
+        let f = crate::app::ui::theme::glide(ui.ctx(), egui::Id::new(("install_bar", row.key.as_str())), f);
         let track = egui::Rect::from_min_max(egui::pos2(left, rect.bottom() - 9.0), egui::pos2(right, rect.bottom() - 5.0));
         painter.rect_filled(track, 2.5, pal().text.gamma_multiply(0.10));
         if f > 0.0 {
@@ -615,26 +667,9 @@ fn plugin_badge(ui: &mut egui::Ui, lang: Language) {
     ui.painter().galley(egui::pos2(rect.left() + 19.0, rect.center().y - galley.size().y / 2.0), galley, color);
 }
 
-/// Renders the Background Downloads Manager inside a Settings subpage.
-pub fn render(ui: &mut egui::Ui, lang: Language) {
-    ui.horizontal(|ui| {
-        plugin_badge(ui, lang);
-        ui.add_space(8.0);
-        if ui.button(lang.tr("dl-clear")).clicked() {
-            clear_finished();
-        }
-    });
-    ui.add_space(8.0);
-    let rows = grouped();
-    if rows.is_empty() {
-        empty_state(ui, lang);
-    } else {
-        render_list(ui, lang, &rows, None, &mut Vec::new());
-    }
-}
-
 /// Centered glass modal: active downloads, what's up next, and recent results.
-pub fn modal(ctx: &egui::Context, lang: Language, cursor: usize, commands: &mut Vec<crate::input::AppCommand>) {
+/// `rows`: the app's own installs first, then `grouped()`.
+pub fn modal(ctx: &egui::Context, lang: Language, rows: &[BgDownloadRow], cursor: usize, cancel_armed: bool, commands: &mut Vec<crate::input::AppCommand>) {
     use crate::app::ui::detail::prompt_chip;
     use crate::input::AppCommand;
     ctx.request_repaint_after(Duration::from_secs(1));
@@ -649,10 +684,9 @@ pub fn modal(ctx: &egui::Context, lang: Language, cursor: usize, commands: &mut 
                 commands.push(AppCommand::CloseDownloads);
             }
         });
-    let rows = grouped();
     let cursor = cursor.min(rows.len().saturating_sub(1));
     egui::Area::new(egui::Id::new("downloads_modal"))
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .anchor(egui::Align2::CENTER_CENTER, crate::app::ui::theme::rise(ctx, egui::Id::new("downloads_modal")))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             egui::Frame::window(&ctx.style())
@@ -696,7 +730,7 @@ pub fn modal(ctx: &egui::Context, lang: Language, cursor: usize, commands: &mut 
                             if rows.is_empty() {
                                 empty_state(ui, lang);
                             } else {
-                                render_list(ui, lang, &rows, Some(cursor), commands);
+                                render_list(ui, lang, rows, Some(cursor), commands);
                             }
                         });
                     ui.add_space(8.0);
@@ -707,6 +741,8 @@ pub fn modal(ctx: &egui::Context, lang: Language, cursor: usize, commands: &mut 
                             let cross = match primary(row) {
                                 Primary::Toggle if row.paused => Some("dl-resume"),
                                 Primary::Toggle => Some("dl-pause"),
+                                Primary::ResumeQueue => Some("dl-resume"),
+                                Primary::ViewApp => Some("dl-view"),
                                 Primary::Launch(_) => Some("dl-open"),
                                 Primary::Retry(_) => Some("dl-retry"),
                                 Primary::Nothing => None,
@@ -716,10 +752,14 @@ pub fn modal(ctx: &egui::Context, lang: Language, cursor: usize, commands: &mut 
                             {
                                 commands.push(AppCommand::DownloadsAct(false));
                             }
-                            let square = if row.active { "dl-cancel" } else { "dl-remove" };
+                            let square = match (row.active || row.app_job == Some(AppJob::Running), cancel_armed) {
+                                (true, true) => lang.cancel_confirm().to_owned(),
+                                (true, false) => lang.tr("dl-cancel"),
+                                (false, _) => lang.tr("dl-remove"),
+                            };
                             // another app's LiveArea card: nothing of ours to remove unless it failed
-                            let foreign = row.id.is_none() && row.tone != Tone::Bad;
-                            if !foreign && prompt_chip(ui, Glyph::Square, &lang.tr(square), false) {
+                            let foreign = row.id.is_none() && row.app_job.is_none() && row.tone != Tone::Bad;
+                            if !foreign && prompt_chip(ui, Glyph::Square, &square, false) {
                                 commands.push(AppCommand::DownloadsAct(true));
                             }
                         }
@@ -760,6 +800,7 @@ mod tests {
             section: Section::Recent,
             tone,
             speed: None,
+            app_job: None,
         }
     }
 
@@ -800,6 +841,7 @@ mod tests {
             section: Section::Active,
             tone: Tone::Busy,
             speed: None,
+            app_job: None,
         }
     }
 

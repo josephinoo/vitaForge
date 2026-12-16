@@ -47,6 +47,8 @@ pub(crate) fn home_lead<'a>(
     filtered: &'a [usize],
     section: &'a str,
     home_focus: Option<HomeLeadFocus>,
+    app_jobs: Option<(usize, Option<f32>)>,
+    news_unread: Option<usize>,
 ) -> Option<GridLead<'a>> {
     filtered.first().and_then(|&i| apps.get(i))?;
     let (on_console, updates) = installed.counts();
@@ -57,87 +59,60 @@ pub(crate) fn home_lead<'a>(
         let card = egui::Rect::from_min_size(area.min, egui::vec2(area.width() - side - SCROLLBAR_RESERVE, BANNER));
         banner(ui, lang, icons, apps, filtered, card, home_focus == Some(HomeLeadFocus::Banner), commands);
 
-        // Beside the banner: updates (optional), installed library, and background downloads queue.
-        let column = egui::Rect::from_min_size(
-            egui::pos2(card.right() + GRID_COL_SPACING, card.top()),
-            egui::vec2(SIDE_WIDTH, BANNER),
-        );
-        let rows = if updates > 0 { 3.0 } else { 2.0 };
-        let row_h = (BANNER - SIDE_GAP * (rows - 1.0)) / rows;
-        let mut y_cursor = column.top();
+        // Beside the banner: a fixed 2x2 of cards (library, downloads / updates, news), always all four
+        // so the layout and the d-pad paths never shift.
+        let cell = egui::vec2((SIDE_WIDTH - SIDE_GAP) / 2.0, (BANNER - SIDE_GAP) / 2.0);
+        let at = |col: f32, row: f32| {
+            egui::Rect::from_min_size(
+                egui::pos2(card.right() + GRID_COL_SPACING + col * (cell.x + SIDE_GAP), card.top() + row * (cell.y + SIDE_GAP)),
+                cell,
+            )
+        };
+        let focused = |f: HomeLeadFocus| home_focus == Some(f);
 
-        if updates > 0 {
-            let r = egui::Rect::from_min_size(egui::pos2(column.left(), y_cursor), egui::vec2(SIDE_WIDTH, row_h));
-            let label = lang.status_updates(updates);
-            if tile(
-                ui,
-                "home_updates",
-                r,
-                ChromeIcon::UpdateAvailable,
-                pal().warning,
-                &label,
-                None,
-                home_focus == Some(HomeLeadFocus::Updates),
-            ) {
-                commands.push(AppCommand::SetStoreTab(StoreTab::Updates));
-            }
-            y_cursor = r.bottom() + SIDE_GAP;
-        }
-
-        let lib_rect = egui::Rect::from_min_size(egui::pos2(column.left(), y_cursor), egui::vec2(SIDE_WIDTH, row_h));
+        let lib_bar = storage.filter(|&(_, total)| total > 0).map(|(used, total)| (used as f32 / total as f32).min(1.0));
         let label = lang.status_installed(on_console);
-        let lib_bar = storage.filter(|&(_, total)| total > 0).map(|(used, total)| {
-            let free = crate::data::cache_manager::format_bytes(total.saturating_sub(used));
-            (free, (used as f32 / total as f32).min(1.0))
-        });
-        if tile(
-            ui,
-            "home_library",
-            lib_rect,
-            ChromeIcon::Installed,
-            pal().success,
-            &label,
-            lib_bar,
-            home_focus == Some(HomeLeadFocus::Library),
-        ) {
+        if tile(ui, "home_library", at(0.0, 0.0), ChromeIcon::Installed, pal().success, &label, lib_bar, None, focused(HomeLeadFocus::Library)) {
             commands.push(AppCommand::SetStoreTab(StoreTab::Library));
         }
-        y_cursor = lib_rect.bottom() + SIDE_GAP;
 
-        let dl_rect = egui::Rect::from_min_size(egui::pos2(column.left(), y_cursor), egui::vec2(SIDE_WIDTH, row_h));
-        let summary = crate::app::ui::downloads::cached_summary();
-        let dl_color = if summary.active > 0 {
+        let mut summary = crate::app::ui::downloads::cached_summary();
+        // the app's own installs (and their queue) count too, not only the plugin's downloads
+        if let Some((count, progress)) = app_jobs {
+            summary.active += count;
+            summary.progress = progress.or(summary.progress);
+        }
+        // nothing running: say a reboot is pending here, not only deep in Settings
+        let reboot = summary.active == 0
+            && summary.failed == 0
+            && crate::app::REBOOT_PENDING.load(std::sync::atomic::Ordering::Relaxed);
+        let dl_color = if reboot {
+            pal().warning
+        } else if summary.active > 0 {
             pal().accent
         } else if summary.failed > 0 {
             pal().danger
         } else {
             pal().text_dim
         };
-        let dl_bar = summary.progress.map(|f| (String::new(), f));
-        // nothing running: say a reboot is pending here, not only deep in Settings
-        let reboot = summary.active == 0
-            && summary.failed == 0
-            && crate::app::REBOOT_PENDING.load(std::sync::atomic::Ordering::Relaxed);
-        let dl_color = if reboot { pal().warning } else { dl_color };
         let dl_label = if reboot { lang.tr("dl-plugin-reboot") } else { summary.label(lang) };
-        if tile(
-            ui,
-            "home_downloads",
-            dl_rect,
-            ChromeIcon::Downloads,
-            dl_color,
-            &dl_label,
-            dl_bar,
-            home_focus == Some(HomeLeadFocus::Downloads),
-        ) {
+        let failed = (summary.failed > 0).then(|| (summary.failed, pal().danger));
+        if tile(ui, "home_downloads", at(1.0, 0.0), ChromeIcon::Downloads, dl_color, &dl_label, summary.progress, failed, focused(HomeLeadFocus::Downloads)) {
             commands.push(AppCommand::OpenDownloads);
         }
-        if summary.failed > 0 {
-            // failures stand out even while others download: red count badge on the tile corner
-            let n = summary.failed.min(99).to_string();
-            let c = egui::pos2(dl_rect.right() - 8.0, dl_rect.top() + 8.0);
-            ui.painter().circle_filled(c, 9.0, pal().danger);
-            ui.painter().text(c, egui::Align2::CENTER_CENTER, n, font(FONT_MICRO), egui::Color32::WHITE);
+
+        let up_color = if updates > 0 { pal().warning } else { pal().text_dim };
+        let up_badge = (updates > 0).then(|| (updates, pal().warning));
+        let label = lang.status_updates(updates);
+        if tile(ui, "home_updates", at(0.0, 1.0), ChromeIcon::UpdateAvailable, up_color, &label, None, up_badge, focused(HomeLeadFocus::Updates)) {
+            commands.push(AppCommand::SetStoreTab(StoreTab::Updates));
+        }
+
+        let unread = news_unread.unwrap_or(0);
+        let news_color = if unread > 0 { pal().accent } else { pal().text_dim };
+        let news_badge = (unread > 0).then(|| (unread, pal().accent));
+        if tile(ui, "home_news", at(1.0, 1.0), ChromeIcon::Bell, news_color, &lang.tr("news-title"), None, news_badge, focused(HomeLeadFocus::News)) {
+            commands.push(AppCommand::OpenNews);
         }
 
         let y = card.bottom() + 7.0;
@@ -149,7 +124,7 @@ pub(crate) fn home_lead<'a>(
     Some(GridLead { height: LEAD_HEIGHT, paint: Box::new(paint) })
 }
 
-/// One side card: icon and label, plus an optional sub-label and progress bar. True when tapped.
+/// One card of the 2x2: icon and count badge on top, label below, optional bar along the bottom. True when tapped.
 fn tile(
     ui: &mut egui::Ui,
     id: &str,
@@ -157,7 +132,8 @@ fn tile(
     icon: ChromeIcon,
     color: egui::Color32,
     label: &str,
-    sub_bar: Option<(String, f32)>,
+    bar: Option<f32>,
+    badge: Option<(usize, egui::Color32)>,
     focused: bool,
 ) -> bool {
     let response = ui.interact(rect, ui.id().with(id), egui::Sense::click());
@@ -165,39 +141,25 @@ fn tile(
     let fill = if focused || response.hovered() { pal().bg_card_hover } else { pal().bg_card };
     ui.painter().rect_filled(rect, RADIUS_LG, fill);
     if focused {
-        ui.painter().rect_stroke(
-            rect,
-            RADIUS_LG,
-            egui::Stroke::new(2.0_f32, pal().accent),
-            egui::StrokeKind::Inside,
-        );
+        ui.painter().rect_stroke(rect, RADIUS_LG, egui::Stroke::new(2.0_f32, pal().accent), egui::StrokeKind::Inside);
     }
-    let compact = rect.height() < 44.0;
-    let has_text = !compact && sub_bar.as_ref().is_some_and(|(s, _)| !s.is_empty());
-    let middle = if has_text {
-        rect.center().y - 9.0
-    } else if sub_bar.is_some() {
-        rect.center().y - 2.0
-    } else {
-        rect.center().y
-    };
-    let icon_sz = if compact { 14.0 } else { 16.0 };
-    let font_sz = if compact { FONT_SMALL } else { FONT_BODY };
-    let icon_rect = egui::Rect::from_center_size(egui::pos2(rect.left() + 20.0, middle), egui::Vec2::splat(icon_sz));
+    let icon_rect = egui::Rect::from_min_size(rect.min + egui::vec2(10.0, 9.0), egui::Vec2::splat(18.0));
     chrome_icons::paint(ui, icon, icon_rect, color);
-    let at = egui::pos2(rect.left() + 34.0, middle - if compact { 7.5 } else { 9.0 });
-    text(ui, at, rect.width() - 42.0, label.to_owned(), font_sz, pal().text);
-    if let Some((sub_text, frac)) = sub_bar {
+    if let Some((n, badge_color)) = badge {
+        let c = egui::pos2(rect.right() - 14.0, icon_rect.center().y);
+        ui.painter().circle_filled(c, 9.0, badge_color);
+        ui.painter().text(c, egui::Align2::CENTER_CENTER, n.min(99).to_string(), font(FONT_MICRO), egui::Color32::WHITE);
+    }
+    let label_y = rect.bottom() - if bar.is_some() { 25.0 } else { 22.0 };
+    text(ui, egui::pos2(rect.left() + 10.0, label_y), rect.width() - 18.0, label.to_owned(), FONT_SMALL, pal().text);
+    if let Some(frac) = bar {
         let bar = egui::Rect::from_min_size(
-            egui::pos2(rect.left() + 12.0, rect.bottom() - if compact { 5.0 } else { 8.0 }),
-            egui::vec2(rect.width() - 24.0, if compact { 2.5 } else { 3.0 }),
+            egui::pos2(rect.left() + 10.0, rect.bottom() - 7.0),
+            egui::vec2(rect.width() - 20.0, 2.5),
         );
         ui.painter().rect_filled(bar, 1.5, pal().separator);
         let filled = egui::vec2(bar.width() * frac.clamp(0.0, 1.0), bar.height());
         ui.painter().rect_filled(egui::Rect::from_min_size(bar.min, filled), 1.5, color);
-        if has_text {
-            text(ui, egui::pos2(bar.left(), bar.top() - 15.0), bar.width(), sub_text, FONT_MICRO, pal().text_faint);
-        }
     }
     response.clicked()
 }
@@ -236,10 +198,12 @@ fn banner(
     commands: &mut Vec<AppCommand>,
 ) {
     let count = filtered.len().min(SLIDES);
-    let (index, fade, progress) = if focused {
+    // "Reduce motion" holds the banner still, like focus does.
+    let (index, fade, progress) = if focused || reduce_motion() {
         let locked = CURRENT_HOME_SLIDE.load(Ordering::Relaxed).min(count.saturating_sub(1));
         (locked, 1.0, 0.0)
     } else {
+        keep_alive(ui.ctx());
         let state = slide_at(ui.input(|i| i.time), count);
         CURRENT_HOME_SLIDE.store(state.0, Ordering::Relaxed);
         state
@@ -312,7 +276,7 @@ fn banner(
 
 /// A soft wash of the current slide's category color behind the whole page.
 pub(crate) fn home_glow(ui: &egui::Ui, apps: &[AppEntry], filtered: &[usize]) {
-    let (index, ..) = slide_at(ui.input(|i| i.time), filtered.len().min(SLIDES));
+    let index = if reduce_motion() { current_slide() } else { slide_at(ui.input(|i| i.time), filtered.len().min(SLIDES)).0 };
     let Some(entry) = filtered.get(index).and_then(|&i| apps.get(i)) else {
         return;
     };
