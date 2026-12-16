@@ -270,12 +270,15 @@ const ENTER_STAGGER: f32 = 0.035;
 const ENTER_RISE: f32 = 18.0;
 
 /// Seconds since this grid came on screen; it restarts after a tab or filter change.
+/// "Came on screen" = skipped for a frame or more, not a gap in time: an idle screen (an open
+/// modal repaints once a second) must not replay the entrance on every repaint.
 fn grid_age(ctx: &egui::Context, restart: bool) -> f32 {
     let id = egui::Id::new("grid_enter");
     let now = ctx.input(|i| i.time);
-    let (start, seen) = ctx.data(|d| d.get_temp::<(f64, f64)>(id)).unwrap_or((now, now));
-    let start = if restart || now - seen > 0.25 { now } else { start };
-    ctx.data_mut(|d| d.insert_temp(id, (start, now)));
+    let pass = ctx.cumulative_pass_nr();
+    let (start, seen) = ctx.data(|d| d.get_temp::<(f64, u64)>(id)).unwrap_or((now, pass));
+    let start = if restart || seen + 1 < pass { now } else { start };
+    ctx.data_mut(|d| d.insert_temp(id, (start, pass)));
     (now - start) as f32
 }
 

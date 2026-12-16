@@ -820,8 +820,14 @@ pub fn rise(ctx: &egui::Context, id: egui::Id) -> egui::Vec2 {
 const OPEN_MODALS: &str = "open_modals";
 const MODAL_GHOST: &str = "modal_ghost";
 /// The dark backdrops drawn behind the modals (Order::Middle).
-const MODAL_SCRIMS: [&str; 5] =
-    ["modal_scrim", "downloads_modal_scrim", "bg_plugin_modal_scrim", "self_update_modal_scrim", "filter_picker_scrim"];
+const MODAL_SCRIMS: [&str; 6] = [
+    "modal_scrim",
+    "downloads_modal_scrim",
+    "bg_plugin_modal_scrim",
+    "self_update_modal_scrim",
+    "filter_picker_scrim",
+    "queue_prompt_scrim",
+];
 
 #[derive(Clone, Default)]
 struct ModalGhost {
@@ -871,34 +877,48 @@ pub fn fade_out_closed_modals(ctx: &egui::Context) {
     ctx.request_repaint();
 }
 
-/// A short message over the footer that rises in and fades out after ~2 s.
-pub fn toast(ctx: &egui::Context, text: &str, age: std::time::Duration) {
-    const SHOW: f32 = 2.0;
-    const FADE: f32 = 0.3;
+/// A PS5-style notification: slides in from the top-right edge with the game's cover,
+/// stays ~3 s and slides back out.
+pub fn toast(ctx: &egui::Context, text: &str, art: Option<egui::TextureId>, age: std::time::Duration) {
+    const SHOW: f32 = 3.0;
+    const SLIDE: f32 = 0.25;
     let age = age.as_secs_f32();
-    if age >= SHOW + FADE {
+    if age >= SHOW + SLIDE {
         return;
     }
-    let opacity = if reduce_motion() { 1.0 } else { (1.0 - (age - SHOW) / FADE).clamp(0.0, 1.0) };
-    if age < SHOW {
-        ctx.request_repaint_after(std::time::Duration::from_secs_f32(SHOW - age));
-    } else {
+    // 0 = off screen, 1 = in place; in on arrival, out at the end
+    let t = if reduce_motion() { 1.0 } else { (age / SLIDE).min(1.0).min((SHOW + SLIDE - age) / SLIDE) };
+    let t = 1.0 - (1.0 - t).powi(3);
+    if t < 1.0 {
         ctx.request_repaint();
+    } else {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f32((SHOW - age).max(0.01)));
     }
-    let lift = if reduce_motion() { 0.0 } else { (1.0 - (age / 0.15).min(1.0)) * 10.0 };
     egui::Area::new(egui::Id::new("toast"))
         .order(egui::Order::Tooltip)
         .interactable(false)
-        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -52.0 + lift))
+        .fade_in(false)
+        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-SCREEN_MARGIN + (1.0 - t) * 320.0, 46.0))
         .show(ctx, |ui| {
-            ui.multiply_opacity(opacity);
+            ui.multiply_opacity(t);
             egui::Frame::NONE
                 .fill(glass_modal(pal().bg_card))
                 .stroke(egui::Stroke::new(1.0_f32, pal().accent_soft))
                 .corner_radius(RADIUS_LG)
-                .inner_margin(egui::vec2(16.0, 8.0))
+                .inner_margin(egui::vec2(8.0, 8.0))
                 .show(ui, |ui| {
-                    ui.label(egui::RichText::new(text).size(FONT_BODY).color(pal().text));
+                    ui.set_max_width(300.0);
+                    ui.horizontal(|ui| {
+                        if let Some(art) = art {
+                            let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(36.0), egui::Sense::hover());
+                            ui.painter().add(
+                                egui::epaint::RectShape::filled(rect, RADIUS_SM, egui::Color32::WHITE)
+                                    .with_texture(art, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))),
+                            );
+                            ui.add_space(4.0);
+                        }
+                        ui.add(egui::Label::new(egui::RichText::new(text).size(FONT_BODY).color(pal().text)).wrap());
+                    });
                 });
         });
 }
@@ -1178,7 +1198,8 @@ pub fn paint_frosted(painter: &egui::Painter, rect: egui::Rect, radius: f32, sha
     painter.rect_filled(rect, radius, scrim);
 }
 
-pub fn paint_hero(ui: &egui::Ui, icons: &IconCache, entry: &crate::data::AppEntry) -> bool {
+/// `scroll`: how far the page is scrolled; the art drifts up at a third of that speed and darkens (PS5 depth).
+pub fn paint_hero(ui: &egui::Ui, icons: &IconCache, entry: &crate::data::AppEntry, scroll: f32) -> bool {
     // Detail content must never paint over the navigation or footer panels.
     let screen = ui.clip_rect();
     paint_background(ui.painter(), screen);
@@ -1189,7 +1210,8 @@ pub fn paint_hero(ui: &egui::Ui, icons: &IconCache, entry: &crate::data::AppEntr
         return icons.is_loading(url, crate::app::icons::HERO_SIDE);
     };
     // PS5: the art fills the screen and a scrim keeps the text side readable.
-    let band = screen;
+    let drift = if reduce_motion() { 0.0 } else { (scroll * 0.33).clamp(0.0, 80.0) };
+    let band = screen.translate(egui::vec2(0.0, -drift));
     let size = texture.size_vec2();
     let scale = (band.width() / size.x).max(band.height() / size.y);
     let uv_size = egui::vec2(band.width() / scale / size.x, band.height() / scale / size.y);
@@ -1215,6 +1237,9 @@ pub fn paint_hero(ui: &egui::Ui, icons: &IconCache, entry: &crate::data::AppEntr
     gradient(band, [shade(0.88), shade(0.25), shade(0.25), shade(0.88)]);
     let bottom = egui::Rect::from_min_max(egui::pos2(band.left(), band.center().y), band.right_bottom());
     gradient(bottom, [egui::Color32::TRANSPARENT, egui::Color32::TRANSPARENT, shade(0.95), shade(0.95)]);
+    // the lower edge the drift uncovers, and a deeper dim the further the page is read
+    ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(screen.left(), band.bottom()), screen.right_bottom()), 0.0, shade(0.95));
+    ui.painter().rect_filled(screen, 0.0, shade((scroll / 400.0).clamp(0.0, 0.5)));
     false
 }
 

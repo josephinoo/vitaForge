@@ -128,7 +128,8 @@ pub enum AppJob {
 }
 
 /// A row for an install VitaForge runs itself; `held` = left from last time, waiting for ✕.
-pub fn app_row(job: AppJob, title: &str, progress: Option<&crate::install::Progress>, held: bool) -> BgDownloadRow {
+/// `detail` says what it is doing (data or app, how far) or, queued, what it will fetch.
+pub fn app_row(job: AppJob, title: &str, detail: String, progress: Option<&crate::install::Progress>, held: bool) -> BgDownloadRow {
     use crate::install::Progress;
     let (phase, section, tone) = match (job, progress) {
         (AppJob::Queued(_), _) if held => ("dl-phase-paused", Section::Queued, Tone::Paused),
@@ -147,7 +148,7 @@ pub fn app_row(job: AppJob, title: &str, progress: Option<&crate::install::Progr
         fraction: progress.and_then(|p| p.fraction()),
         done_bytes: 0,
         total_bytes: 0,
-        detail: String::new(),
+        detail,
         active: false,
         paused: held,
         ready_vpk: None,
@@ -428,6 +429,8 @@ pub enum Primary {
     Toggle,
     /// Start the install queue left from last time.
     ResumeQueue,
+    /// Show the game's page: its install progress, or its place in the queue.
+    ViewApp,
     Launch(String),
     Retry(String),
     Nothing,
@@ -435,7 +438,7 @@ pub enum Primary {
 
 pub fn primary(row: &BgDownloadRow) -> Primary {
     match (&row.id, &row.launch) {
-        _ if row.app_job.is_some() => if row.paused { Primary::ResumeQueue } else { Primary::Nothing },
+        _ if row.app_job.is_some() => if row.paused { Primary::ResumeQueue } else { Primary::ViewApp },
         _ if row.active => Primary::Toggle,
         (_, Some(tid)) => Primary::Launch(tid.clone()),
         (Some(id), None) if row.tone == Tone::Bad || row.phase == "dl-phase-cancelled" => Primary::Retry(id.clone()),
@@ -553,7 +556,14 @@ fn row_card(ui: &mut egui::Ui, lang: Language, row: &BgDownloadRow, focused: boo
     ui.painter_at(title_clip).galley(title_clip.min, title, pal().text);
 
     let mut info = Vec::new();
-    if row.tone == Tone::Bad && !row.detail.is_empty() {
+    // two queues share this list and behave differently (only the plugin's pause and survive a
+    // closed app): say which one each row belongs to
+    if row.app_job.is_some() {
+        info.push(lang.tr("dl-source-app"));
+    } else if row.id.is_some() {
+        info.push(lang.tr("dl-source-bg"));
+    }
+    if !row.detail.is_empty() {
         info.push(row.detail.clone());
     } else if row.total_bytes > 0 {
         info.push(format!("{} / {}", format_bytes(row.done_bytes), format_bytes(row.total_bytes)));
@@ -732,6 +742,7 @@ pub fn modal(ctx: &egui::Context, lang: Language, rows: &[BgDownloadRow], cursor
                                 Primary::Toggle if row.paused => Some("dl-resume"),
                                 Primary::Toggle => Some("dl-pause"),
                                 Primary::ResumeQueue => Some("dl-resume"),
+                                Primary::ViewApp => Some("dl-view"),
                                 Primary::Launch(_) => Some("dl-open"),
                                 Primary::Retry(_) => Some("dl-retry"),
                                 Primary::Nothing => None,

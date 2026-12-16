@@ -276,7 +276,7 @@ pub(crate) fn detail_screen(
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.inner_margin(SCREEN_MARGIN))
         .show(ctx, |ui| {
-            if paint_hero(ui, icons, entry) {
+            if paint_hero(ui, icons, entry, scroll_delta) {
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(200));
             }
@@ -296,6 +296,10 @@ pub(crate) fn detail_screen(
                 .show(ui, |ui| {
                     ui.set_max_width(viewport_w);
                     ui.multiply_opacity(enter_t);
+                    // title and buttons rise into place as the page fades in
+                    if !crate::app::ui::theme::reduce_motion() {
+                        ui.add_space((1.0 - enter_t) * 16.0);
+                    }
                     if entry.platform == Platform::Theme || entry.source_catalog == "roms" {
                         theme_detail(ui, icons, lang, entry, state, install, viewport_w, &mut commands);
                         return;
@@ -932,8 +936,7 @@ pub(crate) fn install_progress_modal_opt(
 ) {
     let finished = job.is_finished();
     if dimmed && !finished {
-        saver_screen(ctx, lang, job);
-        return;
+        return; // the OLED saver covers every screen (ui::build_ui)
     }
     paint_modal_scrim(ctx);
 
@@ -1046,9 +1049,9 @@ pub(crate) fn install_progress_modal_opt(
     }
 }
 
-/// Idle-install saver: an all-black OLED with the stage, its percentage and the
-/// battery, centred and dim. It drifts a few points every 30 s against burn-in.
-fn saver_screen(ctx: &egui::Context, lang: Language, job: &crate::install::Progress) {
+/// Idle-install saver: an all-black OLED with the game, its stage and percentage, what is
+/// still queued and the battery, centred and dim. It drifts a few points every 30 s against burn-in.
+pub(crate) fn saver_screen(ctx: &egui::Context, lang: Language, title: &str, job: &crate::install::Progress, queued: usize) {
     let screen = ctx.screen_rect();
     let stage = lang.tr(match stage_index(job) {
         1 => "step-download",
@@ -1074,9 +1077,16 @@ fn saver_screen(ctx: &egui::Context, lang: Language, job: &crate::install::Progr
             let (bg, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
             let painter = ui.painter();
             painter.rect_filled(bg, 0.0, egui::Color32::BLACK);
+            painter.text(center - egui::vec2(0.0, 26.0), egui::Align2::CENTER_CENTER, title, egui::FontId::proportional(FONT_BODY), egui::Color32::from_gray(110));
             painter.text(center, egui::Align2::CENTER_CENTER, line, egui::FontId::proportional(FONT_BODY), egui::Color32::from_gray(90));
+            let mut below = center + egui::vec2(0.0, 26.0);
+            if queued > 0 {
+                let waiting = lang.tr_args("saver-queued", &[("count", &queued.to_string())]);
+                painter.text(below, egui::Align2::CENTER_CENTER, waiting, egui::FontId::proportional(FONT_SMALL), egui::Color32::from_gray(70));
+                below.y += 22.0;
+            }
             if let Some(battery) = battery {
-                painter.text(center + egui::vec2(0.0, 26.0), egui::Align2::CENTER_CENTER, battery, egui::FontId::proportional(FONT_SMALL), egui::Color32::from_gray(60));
+                painter.text(below, egui::Align2::CENTER_CENTER, battery, egui::FontId::proportional(FONT_SMALL), egui::Color32::from_gray(60));
             }
         });
     ctx.request_repaint_after(std::time::Duration::from_secs(2));

@@ -47,6 +47,7 @@ pub(crate) fn home_lead<'a>(
     filtered: &'a [usize],
     section: &'a str,
     home_focus: Option<HomeLeadFocus>,
+    app_jobs: Option<(usize, Option<f32>)>,
 ) -> Option<GridLead<'a>> {
     filtered.first().and_then(|&i| apps.get(i))?;
     let (on_console, updates) = installed.counts();
@@ -105,7 +106,12 @@ pub(crate) fn home_lead<'a>(
         y_cursor = lib_rect.bottom() + SIDE_GAP;
 
         let dl_rect = egui::Rect::from_min_size(egui::pos2(column.left(), y_cursor), egui::vec2(SIDE_WIDTH, row_h));
-        let summary = crate::app::ui::downloads::cached_summary();
+        let mut summary = crate::app::ui::downloads::cached_summary();
+        // the app's own installs (and their queue) count too, not only the plugin's downloads
+        if let Some((count, progress)) = app_jobs {
+            summary.active += count;
+            summary.progress = progress.or(summary.progress);
+        }
         let dl_color = if summary.active > 0 {
             pal().accent
         } else if summary.failed > 0 {

@@ -925,8 +925,12 @@ pub struct App {
     install_queue: std::collections::VecDeque<AppEntry>,
     /// The queue was left from last time: it waits for ✕ in Downloads instead of starting alone.
     pub queue_held: bool,
-    /// A short message over the footer and when it was shown (see `theme::toast`).
-    pub toast: Option<(String, std::time::Instant)>,
+    /// Install pressed while another runs: the app waiting for "queue it / next / cancel".
+    pub queue_prompt: Option<AppEntry>,
+    /// Settings: queue such installs straight away, no prompt.
+    pub queue_without_asking: bool,
+    /// A notification in the top-right corner: text, cover URL and when it was shown (see `theme::toast`).
+    pub toast: Option<(String, Option<String>, std::time::Instant)>,
     /// Ids last written to disk, so the file is only rewritten when the queue changes.
     queue_saved: Vec<String>,
     /// An "Update all" batch is running: counts its results and reports them at the end.
@@ -1251,6 +1255,8 @@ impl App {
             },
             queue_held: true,
             toast: None,
+            queue_prompt: None,
+            queue_without_asking: settings.queue_without_asking,
             queue_saved: Vec::new(),
             update_active: false,
             bg_pkg_check: std::time::Instant::now(),
@@ -1528,6 +1534,10 @@ impl App {
             {
                 self.installed.mark_installed(&job.app_id_title);
                 crate::install::requirements::invalidate_all();
+                if job.progress == crate::install::Progress::Done {
+                    let art = job.queued_entry.as_ref().and_then(tile_art_url).map(str::to_owned);
+                    self.toast = Some((self.lang.tr_args("install-done-toast", &[("title", &job.title)]), art, std::time::Instant::now()));
+                }
                 if self.install_notifications {
                     if job.progress == crate::install::Progress::DataQueued {
                         crate::install::notify::install_data_queued(self.lang, &job.title);
@@ -1950,6 +1960,7 @@ impl App {
             Some(Row::Notifications) => AppCommand::ToggleInstallNotifications,
             Some(Row::SoundEffects) => AppCommand::ToggleSoundEffects,
             Some(Row::ReduceMotion) => AppCommand::ToggleReduceMotion,
+            Some(Row::QueueWithoutAsking) => AppCommand::ToggleQueueWithoutAsking,
             Some(Row::PspTarget) => AppCommand::TogglePspInstallTarget,
             Some(Row::PspStorage) => AppCommand::TogglePspStorage,
             Some(Row::ClearIcons) => AppCommand::ClearIconCache,
@@ -2614,6 +2625,25 @@ impl App {
             }
             return Ok(());
         }
+        if let Some(entry) = self.queue_prompt.take() {
+            match command {
+                AppCommand::Input(InputCommand::Confirm) => self.start_install(entry),
+                // △, not □: □ always cancels or removes, so it must never be the one that queues
+                AppCommand::CycleCategoryFilter => {
+                    let before = self.install_queue.len();
+                    self.start_install(entry);
+                    // queued: move it from the back to the front ("install next")
+                    if self.install_queue.len() > before
+                        && let Some(next) = self.install_queue.pop_back()
+                    {
+                        self.install_queue.push_front(next);
+                    }
+                }
+                AppCommand::Input(InputCommand::Back) => self.audio.play(crate::audio::Sfx::HideModal),
+                _ => self.queue_prompt = Some(entry),
+            }
+            return Ok(());
+        }
         if self.downloads_modal {
             // Rows move between sections and drop out on their own: keep the cursor on a real row.
             let rows = self.download_rows();
@@ -2648,6 +2678,26 @@ impl App {
                                 downloads::act(row, false);
                             }
                             self.audio.play(crate::audio::Sfx::Navigate);
+                        }
+                        Primary::ViewApp => {
+                            let entry = match row.and_then(|r| r.app_job) {
+                                Some(downloads::AppJob::Running) => self.install.as_ref().and_then(|job| job.queued_entry.clone()),
+                                Some(downloads::AppJob::Queued(i)) => self.install_queue.get(i).cloned(),
+                                None => None,
+                            };
+                            if let Some(entry) = entry {
+                                self.downloads_modal = false;
+                                // open_entry starts from the catalog: leave the page or Settings first
+                                if matches!(self.state, AppState::Detail { .. }) {
+                                    self.back_to_catalog();
+                                } else if matches!(self.state, AppState::Settings { .. }) {
+                                    self.handle_command(AppCommand::CloseSettings)?;
+                                }
+                                if matches!(self.state, AppState::Catalog(_)) {
+                                    self.open_entry(entry, None);
+                                    self.audio.play(crate::audio::Sfx::Activation);
+                                }
+                            }
                         }
                         Primary::ResumeQueue => {
                             self.queue_held = false;
@@ -3940,7 +3990,7 @@ impl App {
                     entry.data_url = None;
                     entry.data_size_bytes = 0;
                     if crate::install::space_shortfall(&entry).is_none() {
-                        self.start_install(entry);
+                        self.request_install(entry);
                     }
                 }
             }
@@ -4033,6 +4083,10 @@ impl App {
             AppCommand::ToggleInstallNotifications => {
                 self.install_notifications = !self.install_notifications;
                 data::settings::set_install_notifications(self.install_notifications);
+            }
+            AppCommand::ToggleQueueWithoutAsking => {
+                self.queue_without_asking = !self.queue_without_asking;
+                data::settings::set_queue_without_asking(self.queue_without_asking);
             }
             AppCommand::ToggleReduceMotion => {
                 let enabled = !ui::theme::reduce_motion();
@@ -4327,9 +4381,22 @@ impl App {
         if let AppState::Detail { app, data_language, .. } = &self.state {
             let entry = data::with_data_language(app, *data_language);
             if crate::install::space_shortfall(&entry).is_none() {
-                self.start_install(entry);
+                self.request_install(entry);
             }
         }
+    }
+    /// Install from a page: with another install running, ask first (queue / next / cancel)
+    /// unless Settings says to queue without asking.
+    fn request_install(&mut self, entry: AppEntry) {
+        if self.install_busy() && !self.queue_without_asking {
+            if let AppState::Detail { data_prompt, .. } = &mut self.state {
+                *data_prompt = false;
+            }
+            self.queue_prompt = Some(entry);
+            self.audio.play(crate::audio::Sfx::ShowModal);
+            return;
+        }
+        self.start_install(entry);
     }
     /// Starts `entry` now, or queues it while another install runs (once: a second press is a no-op).
     fn start_install(&mut self, entry: AppEntry) {
@@ -4340,7 +4407,8 @@ impl App {
                 self.install_queue.push_back(entry);
                 self.audio.play(crate::audio::Sfx::Activation);
                 let count = self.install_queue.len().to_string();
-                self.toast = Some((self.lang.tr_args("queue-added", &[("count", &count)]), std::time::Instant::now()));
+                let art = self.install_queue.back().and_then(tile_art_url).map(str::to_owned);
+                self.toast = Some((self.lang.tr_args("queue-added", &[("count", &count)]), art, std::time::Instant::now()));
             }
             if let AppState::Detail { data_prompt, .. } = &mut self.state {
                 *data_prompt = false;
@@ -4410,13 +4478,23 @@ impl App {
         use crate::app::ui::downloads::{self, AppJob};
         let running = self.install.as_ref().filter(|job| !job.progress.is_finished());
         running
-            .map(|job| downloads::app_row(AppJob::Running, &job.title, Some(&job.progress), false))
+            .map(|job| downloads::app_row(AppJob::Running, &job.title, job.progress.label_for(self.lang), Some(&job.progress), false))
             .into_iter()
             .chain(self.install_queue.iter().enumerate().map(|(i, e)| {
-                downloads::app_row(AppJob::Queued(i), &e.name, None, self.queue_held)
+                let what = self.lang.tr(if e.data_url.is_some() { "queue-with-data" } else { "queue-app-only" });
+                downloads::app_row(AppJob::Queued(i), &e.name, what, None, self.queue_held)
             }))
             .chain(downloads::grouped())
             .collect()
+    }
+    /// For the Home downloads tile: installs running or queued in the app, and the running one's progress.
+    pub fn app_jobs(&self) -> Option<(usize, Option<f32>)> {
+        let running = self.install.as_ref().filter(|job| !job.progress.is_finished() && job.app_id != SELF_UPDATE_ID);
+        let count = usize::from(running.is_some()) + self.install_queue.len();
+        (count > 0).then(|| (count, running.and_then(|job| job.progress.fraction())))
+    }
+    pub fn queued_count(&self) -> usize {
+        self.install_queue.len()
     }
     /// The page's app is waiting in the install queue.
     pub fn is_queued(&self, entry: &AppEntry) -> bool {

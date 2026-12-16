@@ -92,6 +92,9 @@ pub struct Settings {
     pub sound_effects: bool,
     #[serde(default)]
     pub reduce_motion: bool,
+    /// Install pressed while another runs: queue it straight away instead of asking.
+    #[serde(default)]
+    pub queue_without_asking: bool,
     #[serde(default)]
     pub theme: crate::app::ui::theme::ThemeId,
     #[serde(default = "default_roms_3ds_dir")]
@@ -134,6 +137,7 @@ impl Default for Settings {
             install_notifications: true,
             sound_effects: true,
             reduce_motion: false,
+            queue_without_asking: false,
             theme: Default::default(),
             roms_3ds_dir: default_roms_3ds_dir(),
             roms_dirs: Default::default(),
@@ -209,6 +213,12 @@ pub fn set_install_notifications(enabled: bool) {
 pub fn set_sound_effects(enabled: bool) {
     let mut settings = load();
     settings.sound_effects = enabled;
+    save(&settings);
+}
+
+pub fn set_queue_without_asking(enabled: bool) {
+    let mut settings = load();
+    settings.queue_without_asking = enabled;
     save(&settings);
 }
 

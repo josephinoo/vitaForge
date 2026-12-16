@@ -211,6 +211,7 @@ pub enum AppCommand {
     ToggleInstallNotifications,
     ToggleSoundEffects,
     ToggleReduceMotion,
+    ToggleQueueWithoutAsking,
     TogglePspInstallTarget,
     TogglePspStorage,
     ClearIconCache,

@@ -32,6 +32,7 @@ pub enum Row {
     Notifications,
     SoundEffects,
     ReduceMotion,
+    QueueWithoutAsking,
     PspTarget,
     PspStorage,
     BgDownloadMode,
@@ -81,7 +82,7 @@ pub const SECTIONS: [(Section, &[Row]); 6] = [
             Row::AccountVerifier,
         ],
     ),
-    (Section::General, &[Row::Language, Row::Notifications, Row::SoundEffects, Row::BgDownloadMode, Row::PspTarget]),
+    (Section::General, &[Row::Language, Row::Notifications, Row::SoundEffects, Row::QueueWithoutAsking, Row::BgDownloadMode, Row::PspTarget]),
     (Section::Appearance, &[Row::Theme, Row::ReduceMotion]),
     (
         Section::Plugins,
@@ -230,6 +231,7 @@ pub(crate) struct SettingsView<'a> {
     pub stats: &'a CacheStats,
     pub cache_notice: Option<&'a str>,
     pub install_notifications: bool,
+    pub queue_without_asking: bool,
     pub sound_effects: bool,
     pub psp_install_target: crate::data::settings::PspInstallTarget,
     pub psp_storage: crate::data::settings::PspStorage,
@@ -481,6 +483,9 @@ fn content(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCommand
             }),
             Row::ReduceMotion => setting_row(ui, ChromeIcon::Sliders, &lang.tr("settings-reduce-motion"), &lang.tr("settings-reduce-motion-hint"), focused, false, |ui| {
                 toggle(ui, reduce_motion());
+            }),
+            Row::QueueWithoutAsking => setting_row(ui, ChromeIcon::Downloads, &lang.tr("settings-queue-without-asking"), &lang.tr("settings-queue-without-asking-hint"), focused, false, |ui| {
+                toggle(ui, view.queue_without_asking);
             }),
             Row::PspTarget => setting_row(ui, ChromeIcon::Games, &lang.tr("settings-psp-target"), &lang.tr("settings-psp-target-hint"), focused, false, |ui| {
                 value(ui, view.psp_install_target.label());
@@ -1543,6 +1548,7 @@ mod tests {
                             stats: &stats,
                             cache_notice: None,
                             install_notifications: true,
+        queue_without_asking: false,
                             sound_effects: true,
                             psp_install_target: crate::data::settings::PspInstallTarget::Adrenaline,
                             psp_storage: crate::data::settings::PspStorage::Ux0,
@@ -1602,7 +1608,7 @@ mod tests {
                     egui::TopBottomPanel::bottom("hints").exact_height(47.0).show(ctx, |_| {});
                     settings_page(ctx, SettingsView {
                         lang: Language::English, nav: &nav, catalog_count: 0, stats: &stats,
-                        cache_notice: None, install_notifications: true, sound_effects: true,
+                        cache_notice: None, install_notifications: true, queue_without_asking: false, sound_effects: true,
                         psp_install_target: crate::data::settings::PspInstallTarget::Adrenaline,
                         psp_storage: crate::data::settings::PspStorage::Ux0, roms_dirs: &[], purge_armed: false,
                         plugins: PluginsView { tai: Some(&snapshot), outdated: &[], pending_reboot: false,
@@ -1644,6 +1650,7 @@ mod tests {
             Row::PspStorage,
             Row::Theme,
             Row::ReduceMotion,
+            Row::QueueWithoutAsking,
             Row::ClearIcons,
             Row::ClearCatalog,
             Row::PurgeAll,

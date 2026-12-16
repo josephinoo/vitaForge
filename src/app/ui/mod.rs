@@ -169,6 +169,7 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
                     stats: &app.cache_stats,
                     cache_notice: app.cache_notice.as_deref(),
                     install_notifications: app.install_notifications,
+                queue_without_asking: app.queue_without_asking,
                     sound_effects: app.audio.is_enabled(),
                     psp_install_target: app.psp_install_target,
                     psp_storage: app.psp_storage,
@@ -199,6 +200,10 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
     if app.downloads_modal {
         downloads::modal(ctx, app.lang, &app.download_rows(), app.downloads_cursor, app.cancel_armed(), &mut commands);
     }
+    if let Some(entry) = &app.queue_prompt {
+        let current = app.install.as_ref().map_or("", |job| job.title.as_str());
+        queue_prompt_modal(ctx, app.lang, &entry.name, current, &mut commands);
+    }
     if app.bg_plugin_prompt.is_some() {
         bg_plugin_modal(ctx, app.lang, crate::install::bg_plugin::status(), &mut commands);
     }
@@ -220,10 +225,17 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
             &mut commands,
         );
     }
-    if let Some((text, at)) = &app.toast {
-        theme::toast(ctx, text, at.elapsed());
+    if let Some((text, art, at)) = &app.toast {
+        let art = art.as_deref().and_then(|url| app.icons.get_sized(ctx, url, crate::app::icons::MAX_ICON_SIDE));
+        theme::toast(ctx, text, art.map(|t| t.id()), at.elapsed());
     }
     theme::fade_out_closed_modals(ctx);
+    // Idle while an install (or the queue) runs: the OLED saver over whatever screen is open.
+    if app.is_dimmed()
+        && let Some(job) = &app.install
+    {
+        crate::app::ui::detail::saver_screen(ctx, app.lang, &job.title, shown_progress(job), app.queued_count());
+    }
     commands
 }
 
@@ -234,6 +246,55 @@ fn shown_progress(job: &crate::app::InstallJob) -> &crate::install::Progress {
     } else {
         &job.progress
     }
+}
+
+/// Install pressed while another runs: queue it (✕), put it first (△) or drop it (○).
+fn queue_prompt_modal(ctx: &egui::Context, lang: Language, title: &str, current: &str, commands: &mut Vec<AppCommand>) {
+    use crate::input::InputCommand;
+    egui::Area::new(egui::Id::new("queue_prompt_scrim"))
+        .fixed_pos(egui::Pos2::ZERO)
+        .order(egui::Order::Middle)
+        .show(ctx, |ui| {
+            let screen = ui.ctx().screen_rect();
+            let (bg, response) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            ui.painter().rect_filled(bg, 0.0, egui::Color32::from_black_alpha(175));
+            if response.clicked() {
+                commands.push(AppCommand::Input(InputCommand::Back));
+            }
+        });
+    egui::Area::new(egui::Id::new("queue_prompt"))
+        .anchor(egui::Align2::CENTER_CENTER, theme::rise(ctx, egui::Id::new("queue_prompt")))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            egui::Frame::window(&ctx.style())
+                .fill(theme::glass_modal(theme::pal().bg_card))
+                .stroke(egui::Stroke::new(1.5_f32, theme::pal().accent))
+                .corner_radius(theme::RADIUS_LG)
+                .inner_margin(egui::vec2(28.0, 20.0))
+                .show(ui, |ui| {
+                    ui.set_width(440.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(egui::RichText::new(lang.tr("queue-prompt-title")).size(theme::FONT_LARGE).strong().color(theme::pal().text));
+                        ui.add_space(8.0);
+                        let body = lang.tr_args("queue-prompt-body", &[("title", title), ("current", current)]);
+                        ui.label(egui::RichText::new(body).size(theme::FONT_BODY).color(theme::pal().text_dim));
+                        ui.add_space(18.0);
+                        crate::app::ui::widgets::centered_row(ui, |ui| {
+                            if self::detail::prompt_chip(ui, self::widgets::Glyph::Cross, &lang.tr("queue-prompt-add"), true) {
+                                commands.push(AppCommand::Input(InputCommand::Confirm));
+                            }
+                            ui.add_space(10.0);
+                            if self::detail::prompt_chip(ui, self::widgets::Glyph::Triangle, &lang.tr("queue-prompt-next"), false) {
+                                commands.push(AppCommand::CycleCategoryFilter);
+                            }
+                            ui.add_space(10.0);
+                            if self::detail::prompt_chip(ui, self::widgets::Glyph::Circle, lang.cancel_btn(), false) {
+                                commands.push(AppCommand::Input(InputCommand::Back));
+                            }
+                        });
+                    });
+                });
+        });
 }
 
 fn bg_plugin_modal(ctx: &egui::Context, lang: Language, status: crate::install::bg_plugin::PluginStatus, commands: &mut Vec<AppCommand>) {
@@ -498,6 +559,7 @@ fn catalog_view(
         app.self_update_prompt,
         app.filter_picker.is_some(),
         app.roms.view(),
+        app.app_jobs(),
     )
 }
 
@@ -532,6 +594,7 @@ fn catalog_screen(
     self_update_prompt: bool,
     picking: bool,
     roms_view_data: self::roms::RomsView<'_>,
+    app_jobs: Option<(usize, Option<f32>)>,
 ) -> Vec<AppCommand> {
     let mut commands = Vec::new();
     let update_all_hint = match update_all {
@@ -609,7 +672,7 @@ fn catalog_screen(
             paint_background(ui.painter(), ui.clip_rect());
             if home && home_focus.is_some() {
                 self::home::home_glow(ui, apps, filtered_indices);
-            } else if (home || tab == StoreTab::Categories)
+            } else if tab != StoreTab::Roms
                 && let Some(entry) = filtered_indices.get(selected.unwrap_or(0)).and_then(|&i| apps.get(i))
             {
                 selection_glow(ui, icons, entry);
@@ -759,6 +822,7 @@ fn catalog_screen(
                                     filtered_indices,
                                     banner_label,
                                     home_focus,
+                                    app_jobs,
                                 )
                             })
                             .flatten();
