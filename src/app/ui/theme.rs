@@ -781,6 +781,146 @@ pub fn keep_alive(ctx: &egui::Context) -> bool {
     on
 }
 
+/// 0 → 1 over `secs` each time `id` starts being drawn again (it was skipped for a frame or more); 1 under reduce motion.
+pub fn appear_t(ctx: &egui::Context, id: egui::Id, secs: f64) -> f32 {
+    if reduce_motion() {
+        return 1.0;
+    }
+    let now = ctx.input(|i| i.time);
+    let pass = ctx.cumulative_pass_nr();
+    let start = ctx.data_mut(|d| {
+        let (start, last) = d.get_temp_mut_or_insert_with(id, || (now, pass));
+        if *last + 1 < pass {
+            *start = now;
+        }
+        *last = pass;
+        *start
+    });
+    let t = ((now - start) / secs).clamp(0.0, 1.0) as f32;
+    if t < 1.0 {
+        ctx.request_repaint();
+    }
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Lifts a modal 14 px into place while egui fades it in. `id` is the modal's Area id:
+/// it is also noted as open this frame, so `fade_out_closed_modals` can fade it away later.
+pub fn rise(ctx: &egui::Context, id: egui::Id) -> egui::Vec2 {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| {
+        let open = d.get_temp_mut_or_default::<(u64, Vec<egui::Id>)>(egui::Id::new(OPEN_MODALS));
+        if open.0 != pass {
+            *open = (pass, Vec::new());
+        }
+        open.1.push(id);
+    });
+    egui::vec2(0.0, (1.0 - appear_t(ctx, id.with("rise"), 0.15)) * 14.0)
+}
+
+const OPEN_MODALS: &str = "open_modals";
+const MODAL_GHOST: &str = "modal_ghost";
+/// The dark backdrops drawn behind the modals (Order::Middle).
+const MODAL_SCRIMS: [&str; 5] =
+    ["modal_scrim", "downloads_modal_scrim", "bg_plugin_modal_scrim", "self_update_modal_scrim", "filter_picker_scrim"];
+
+#[derive(Clone, Default)]
+struct ModalGhost {
+    shapes: Vec<(egui::Order, egui::epaint::ClippedShape)>,
+    closed_at: Option<f64>,
+}
+
+/// Call last in a frame. While a modal is open its painted shapes are kept; the frame after
+/// it closes they are painted again, fading out over 0.12 s, instead of vanishing at once.
+pub fn fade_out_closed_modals(ctx: &egui::Context) {
+    if reduce_motion() {
+        return;
+    }
+    let pass = ctx.cumulative_pass_nr();
+    let ghost_id = egui::Id::new(MODAL_GHOST);
+    let open = ctx.data(|d| d.get_temp::<(u64, Vec<egui::Id>)>(egui::Id::new(OPEN_MODALS)))
+        .filter(|open| open.0 == pass)
+        .map(|open| open.1)
+        .unwrap_or_default();
+    if !open.is_empty() {
+        let layers = open.iter().map(|id| egui::LayerId::new(egui::Order::Foreground, *id))
+            .chain(MODAL_SCRIMS.iter().map(|id| egui::LayerId::new(egui::Order::Middle, egui::Id::new(*id))));
+        let shapes = ctx.graphics(|g| {
+            layers.flat_map(|layer| {
+                g.get(layer).into_iter().flat_map(move |list| list.all_entries().map(move |s| (layer.order, s.clone())))
+            }).collect()
+        });
+        ctx.data_mut(|d| d.insert_temp(ghost_id, ModalGhost { shapes, closed_at: None }));
+        return;
+    }
+    let Some(mut ghost) = ctx.data(|d| d.get_temp::<ModalGhost>(ghost_id)).filter(|g| !g.shapes.is_empty()) else {
+        return;
+    };
+    let now = ctx.input(|i| i.time);
+    let closed_at = *ghost.closed_at.get_or_insert(now);
+    let t = ((now - closed_at) / 0.12) as f32;
+    if t >= 1.0 {
+        ctx.data_mut(|d| d.remove::<ModalGhost>(ghost_id));
+        return;
+    }
+    for (order, clipped) in &ghost.shapes {
+        let mut painter = ctx.layer_painter(egui::LayerId::new(*order, ghost_id)).with_clip_rect(clipped.clip_rect);
+        painter.set_opacity(1.0 - t);
+        painter.add(clipped.shape.clone());
+    }
+    ctx.data_mut(|d| d.insert_temp(ghost_id, ghost));
+    ctx.request_repaint();
+}
+
+/// A short message over the footer that rises in and fades out after ~2 s.
+pub fn toast(ctx: &egui::Context, text: &str, age: std::time::Duration) {
+    const SHOW: f32 = 2.0;
+    const FADE: f32 = 0.3;
+    let age = age.as_secs_f32();
+    if age >= SHOW + FADE {
+        return;
+    }
+    let opacity = if reduce_motion() { 1.0 } else { (1.0 - (age - SHOW) / FADE).clamp(0.0, 1.0) };
+    if age < SHOW {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f32(SHOW - age));
+    } else {
+        ctx.request_repaint();
+    }
+    let lift = if reduce_motion() { 0.0 } else { (1.0 - (age / 0.15).min(1.0)) * 10.0 };
+    egui::Area::new(egui::Id::new("toast"))
+        .order(egui::Order::Tooltip)
+        .interactable(false)
+        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -52.0 + lift))
+        .show(ctx, |ui| {
+            ui.multiply_opacity(opacity);
+            egui::Frame::NONE
+                .fill(glass_modal(pal().bg_card))
+                .stroke(egui::Stroke::new(1.0_f32, pal().accent_soft))
+                .corner_radius(RADIUS_LG)
+                .inner_margin(egui::vec2(16.0, 8.0))
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new(text).size(FONT_BODY).color(pal().text));
+                });
+        });
+}
+
+/// Glides a value (a bar, a cursor) to `target` instead of jumping; jumps under reduce motion.
+pub fn glide(ctx: &egui::Context, id: egui::Id, target: f32) -> f32 {
+    ctx.animate_value_with_time(id, target, if reduce_motion() { 0.0 } else { 0.2 })
+}
+
+/// The focus highlight of a list: slides from the last focused row to `target` instead of
+/// jumping; snaps when the list was not drawn on the previous frame or under reduce motion.
+pub fn glide_rect(ctx: &egui::Context, id: egui::Id, target: egui::Rect) -> egui::Rect {
+    let pass = ctx.cumulative_pass_nr();
+    let fresh = ctx.data_mut(|d| std::mem::replace(d.get_temp_mut_or_insert_with(id, || pass), pass) + 1 < pass);
+    let secs = if fresh || reduce_motion() { 0.0 } else { 0.12 };
+    let v = |axis: &str, value: f32| ctx.animate_value_with_time(id.with(axis), value, secs);
+    egui::Rect::from_min_max(
+        egui::pos2(v("l", target.left()), v("t", target.top())),
+        egui::pos2(v("r", target.right()), v("b", target.bottom())),
+    )
+}
+
 const ANIMATION_TIME: f32 = 0.12;
 pub const GLASS_ALPHA: f32 = 0.88;
 pub const FONT_MICRO: f32 = 12.0;

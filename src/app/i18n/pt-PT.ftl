@@ -495,6 +495,7 @@ dl-phase-stopped = Parado na LiveArea
 dl-phase-finishing = A concluir
 dl-phase-completed = Concluído
 dl-pause = Pausar
+queue-added = Adicionado à fila · { $count } em espera
 queue-left = Ficaram { $count } instalações da última vez: abre Transferências para as retomar
 dl-resume = Retomar
 dl-remove = Remover

@@ -313,8 +313,10 @@ pub(crate) fn cover_card(
             (rect.height() - TILE_LABEL_HEIGHT - TILE_LABEL_GAP - detail_height(detail)).max(0.0),
         ),
     );
-    // The focused cover lifts out of the row.
-    let image_rect = image_rect.expand(FOCUS_LIFT * focus_t);
+    // The focused cover lifts out of the row; coming back from a page (or Settings) it settles
+    // from a little larger, so the eye finds where it was.
+    let back_t = if focused { appear_t(&ctx, egui::Id::new("grid_focus_return"), 0.25) } else { 1.0 };
+    let image_rect = image_rect.expand(FOCUS_LIFT * focus_t + 8.0 * (1.0 - back_t));
     let label_rect = egui::Rect::from_min_max(
         egui::pos2(rect.left(), image_rect.bottom() + TILE_LABEL_GAP),
         egui::pos2(rect.right(), rect.bottom() - detail_height(detail)),

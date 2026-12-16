@@ -149,7 +149,7 @@ pub(crate) fn detail_screen(
     if uninstall_prompt {
         paint_modal_scrim(ctx);
         egui::Area::new(egui::Id::new("uninstall_prompt"))
-            .anchor(egui::Align2::CENTER_CENTER, modal_center_offset(ctx))
+            .anchor(egui::Align2::CENTER_CENTER, modal_center_offset(ctx) + crate::app::ui::theme::rise(ctx, egui::Id::new("uninstall_prompt")))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 egui::Frame::window(&ctx.style())
@@ -743,7 +743,7 @@ fn report_modal_ui(ctx: &egui::Context, lang: Language, focus: usize, choice: us
     let (cancel, submit) = (categories.len(), categories.len() + 1);
     paint_modal_scrim(ctx);
     egui::Area::new(egui::Id::new("report_prompt"))
-        .anchor(egui::Align2::CENTER_CENTER, modal_center_offset(ctx))
+        .anchor(egui::Align2::CENTER_CENTER, modal_center_offset(ctx) + crate::app::ui::theme::rise(ctx, egui::Id::new("report_prompt")))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             egui::Frame::window(&ctx.style())
@@ -828,7 +828,7 @@ fn verify_modal_ui(ctx: &egui::Context, lang: Language, draft: &crate::app::Veri
     paint_modal_scrim(ctx);
     egui::Area::new(egui::Id::new("verify_modal"))
         .order(egui::Order::Foreground)
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .anchor(egui::Align2::CENTER_CENTER, crate::app::ui::theme::rise(ctx, egui::Id::new("verify_modal")))
         .show(ctx, |ui| {
             egui::Frame::window(&ctx.style())
                 .fill(glass_modal(pal().bg_card))
@@ -938,7 +938,7 @@ pub(crate) fn install_progress_modal_opt(
     paint_modal_scrim(ctx);
 
     egui::Area::new(egui::Id::new("install_progress_modal"))
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .anchor(egui::Align2::CENTER_CENTER, crate::app::ui::theme::rise(ctx, egui::Id::new("install_progress_modal")))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             let bg_color = if dimmed && !finished {
@@ -988,6 +988,7 @@ pub(crate) fn install_progress_modal_opt(
                         ui.add_space(16.0);
                         if !finished {
                             if let Some(fraction) = job.fraction() {
+                                let fraction = crate::app::ui::theme::glide(ctx, egui::Id::new(("install_bar", title)), fraction);
                                 ui.add(egui::ProgressBar::new(fraction).desired_width(360.0).fill(pal().accent));
                             } else {
                                 let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(360.0, 8.0), egui::Sense::hover());
@@ -1618,6 +1619,16 @@ fn install_action(
         }
         Some(job) => {
             let finished = job.is_finished();
+            // A short pop when the button turns to "Queued" or the install is done, so the change is seen.
+            let pop = match job {
+                Progress::Queued | Progress::DataQueued => Some("queued_pop"),
+                Progress::Done => Some("done_pop"),
+                _ => None,
+            };
+            let pop_t = pop.map_or(1.0, |key| {
+                crate::app::ui::theme::appear_t(ui.ctx(), egui::Id::new((key, entry.id.as_str())), 0.35)
+            });
+            let rect = rect.expand(4.0 * (pop_t * std::f32::consts::PI).sin());
             let (fill, text_color, track) = match job {
                 Progress::Done | Progress::RebootRequired | Progress::Restarting => (
                     pal().success.gamma_multiply(0.30),
@@ -1637,9 +1648,14 @@ fn install_action(
                 _ => (pal().accent, pal().text, pal().bg_card_hover),
             };
             painter.rect_filled(rect, radius, track);
+            if matches!(job, Progress::Done) && pop_t < 1.0 {
+                // done: a green flash that settles into the finished colour
+                painter.rect_filled(rect, radius, pal().success.gamma_multiply(0.6 * (1.0 - pop_t)));
+            }
             if !finished {
                 match job.fraction() {
                     Some(frac) => {
+                        let frac = crate::app::ui::theme::glide(ui.ctx(), egui::Id::new(("install_bar", entry.name.as_str())), frac);
                         let fill_w = (rect.width() * frac).max(size.y);
                         let bar = egui::Rect::from_min_size(rect.min, egui::vec2(fill_w, size.y));
                         painter.rect_filled(bar, radius, fill);
@@ -2168,7 +2184,7 @@ pub(crate) fn clash_modal(
 ) {
     paint_modal_scrim(ctx);
     egui::Area::new(egui::Id::new("clash_prompt"))
-        .anchor(egui::Align2::CENTER_CENTER, modal_center_offset(ctx))
+        .anchor(egui::Align2::CENTER_CENTER, modal_center_offset(ctx) + crate::app::ui::theme::rise(ctx, egui::Id::new("clash_prompt")))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             egui::Frame::window(&ctx.style())
@@ -2413,7 +2429,7 @@ fn data_prompt_modal(
     paint_modal_scrim(ctx);
     let chosen = crate::data::with_data_language(entry, data_language);
     egui::Area::new(egui::Id::new("data_prompt").with(step as u8))
-        .anchor(egui::Align2::CENTER_CENTER, modal_center_offset(ctx))
+        .anchor(egui::Align2::CENTER_CENTER, modal_center_offset(ctx) + crate::app::ui::theme::rise(ctx, egui::Id::new("data_prompt").with(step as u8)))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             egui::Frame::window(&ctx.style())

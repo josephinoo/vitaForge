@@ -512,12 +512,15 @@ fn row_card(ui: &mut egui::Ui, lang: Language, row: &BgDownloadRow, focused: boo
     let has_bar = row.fraction.is_some() && row.tone != Tone::Bad;
     let height = if has_bar { 52.0 } else { 40.0 };
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
-    let painter = ui.painter_at(rect.expand(2.0));
+    let mut painter = ui.painter_at(rect.expand(2.0));
+    // New rows (one just queued, say) fade in instead of popping into the list.
+    painter.multiply_opacity(crate::app::ui::theme::appear_t(ui.ctx(), egui::Id::new(("dl_row_in", row.key.as_str())), 0.25));
     let color = tone_color(row.tone);
     let fill = if focused { pal().bg_card_hover } else { pal().bg_card };
     painter.rect_filled(rect, RADIUS_MD, fill);
     if focused {
-        painter.rect_stroke(rect, RADIUS_MD, egui::Stroke::new(2.0_f32, pal().accent), egui::StrokeKind::Inside);
+        let ring = crate::app::ui::theme::glide_rect(ui.ctx(), egui::Id::new("downloads_focus"), rect);
+        ui.painter().rect_stroke(ring, RADIUS_MD, egui::Stroke::new(2.0_f32, pal().accent), egui::StrokeKind::Inside);
         crate::app::ui::widgets::scroll_on_focus_arrival(ui, &response);
     }
     // status stripe
@@ -576,6 +579,7 @@ fn row_card(ui: &mut egui::Ui, lang: Language, row: &BgDownloadRow, focused: boo
         if row.tone == Tone::Bad { pal().danger } else { pal().text_dim },
     );
     if let (true, Some(f)) = (has_bar, row.fraction) {
+        let f = crate::app::ui::theme::glide(ui.ctx(), egui::Id::new(("install_bar", row.key.as_str())), f);
         let track = egui::Rect::from_min_max(egui::pos2(left, rect.bottom() - 9.0), egui::pos2(right, rect.bottom() - 5.0));
         painter.rect_filled(track, 2.5, pal().text.gamma_multiply(0.10));
         if f > 0.0 {
@@ -672,7 +676,7 @@ pub fn modal(ctx: &egui::Context, lang: Language, rows: &[BgDownloadRow], cursor
         });
     let cursor = cursor.min(rows.len().saturating_sub(1));
     egui::Area::new(egui::Id::new("downloads_modal"))
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .anchor(egui::Align2::CENTER_CENTER, crate::app::ui::theme::rise(ctx, egui::Id::new("downloads_modal")))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             egui::Frame::window(&ctx.style())

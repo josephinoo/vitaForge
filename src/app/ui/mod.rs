@@ -220,6 +220,10 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
             &mut commands,
         );
     }
+    if let Some((text, at)) = &app.toast {
+        theme::toast(ctx, text, at.elapsed());
+    }
+    theme::fade_out_closed_modals(ctx);
     commands
 }
 
@@ -253,7 +257,7 @@ fn bg_plugin_modal(ctx: &egui::Context, lang: Language, status: crate::install::
             }
         });
     egui::Area::new(egui::Id::new("bg_plugin_modal"))
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .anchor(egui::Align2::CENTER_CENTER, crate::app::ui::theme::rise(ctx, egui::Id::new("bg_plugin_modal")))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             egui::Frame::window(&ctx.style())
@@ -331,7 +335,7 @@ fn self_update_modal(
             }
         });
     egui::Area::new(egui::Id::new("self_update_modal"))
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .anchor(egui::Align2::CENTER_CENTER, crate::app::ui::theme::rise(ctx, egui::Id::new("self_update_modal")))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             egui::Frame::window(&ctx.style())
@@ -396,7 +400,7 @@ fn filter_picker_modal(
             }
         });
     egui::Area::new(egui::Id::new("filter_picker"))
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .anchor(egui::Align2::CENTER_CENTER, crate::app::ui::theme::rise(ctx, egui::Id::new("filter_picker")))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             egui::Frame::window(&ctx.style())

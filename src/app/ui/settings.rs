@@ -382,7 +382,7 @@ fn rail(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCommand>) 
         // PS5 rail: the chosen section is bright, the rest recede; focus adds a faint wash.
         let text = dim(pal().text, active || response.hovered());
         if focused {
-            ui.painter().rect_filled(rect, radius, wash());
+            ui.painter().rect_filled(glide_rect(ui.ctx(), egui::Id::new("settings_rail_focus"), rect), radius, wash());
         }
         let icon = egui::Rect::from_center_size(egui::pos2(rect.left() + 26.0, rect.center().y), egui::Vec2::splat(18.0));
         chrome_icons::paint(ui, section_icon(*section), icon, text);
@@ -849,7 +849,9 @@ fn auth_input_row(
     let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_HEIGHT), egui::Sense::click());
     // PS5 list: plain rows on thin separators; only the focused one gets a wash.
     ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, egui::Stroke::new(1.0_f32, pal().separator));
-    if focused || response.hovered() {
+    if focused {
+        ui.painter().rect_filled(glide_rect(ui.ctx(), egui::Id::new("settings_row_focus"), rect), RADIUS_MD, wash());
+    } else if response.hovered() {
         ui.painter().rect_filled(rect, RADIUS_MD, wash());
     }
     if focused {
@@ -1034,7 +1036,9 @@ fn setting_row(
     let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_HEIGHT), egui::Sense::click());
     // PS5 list: plain rows on thin separators; only the focused one gets a wash.
     ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, egui::Stroke::new(1.0_f32, pal().separator));
-    if focused || response.hovered() {
+    if focused {
+        ui.painter().rect_filled(glide_rect(ui.ctx(), egui::Id::new("settings_row_focus"), rect), RADIUS_MD, wash());
+    } else if response.hovered() {
         ui.painter().rect_filled(rect, RADIUS_MD, wash());
     }
     if focused {
@@ -1135,7 +1139,9 @@ fn theme_row(ui: &mut egui::Ui, theme: ThemeId, name: &str, saved: bool, focused
     let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), THEME_ROW_HEIGHT), egui::Sense::click());
     // PS5 list: plain rows on thin separators; only the focused one gets a wash.
     ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, egui::Stroke::new(1.0_f32, pal().separator));
-    if focused || response.hovered() {
+    if focused {
+        ui.painter().rect_filled(glide_rect(ui.ctx(), egui::Id::new("settings_row_focus"), rect), RADIUS_MD, wash());
+    } else if response.hovered() {
         ui.painter().rect_filled(rect, RADIUS_MD, wash());
     }
     if focused {

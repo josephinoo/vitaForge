@@ -495,6 +495,7 @@ dl-phase-stopped = Arrêté dans LiveArea
 dl-phase-finishing = Finalisation
 dl-phase-completed = Terminé
 dl-pause = Pause
+queue-added = Ajouté à la file · { $count } en attente
 queue-left = { $count } installations restées de la dernière fois : ouvrez Téléchargements pour les reprendre
 dl-resume = Reprendre
 dl-remove = Retirer

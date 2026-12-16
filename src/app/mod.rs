@@ -925,6 +925,8 @@ pub struct App {
     install_queue: std::collections::VecDeque<AppEntry>,
     /// The queue was left from last time: it waits for ✕ in Downloads instead of starting alone.
     pub queue_held: bool,
+    /// A short message over the footer and when it was shown (see `theme::toast`).
+    pub toast: Option<(String, std::time::Instant)>,
     /// Ids last written to disk, so the file is only rewritten when the queue changes.
     queue_saved: Vec<String>,
     /// An "Update all" batch is running: counts its results and reports them at the end.
@@ -1248,6 +1250,7 @@ impl App {
                 left.into()
             },
             queue_held: true,
+            toast: None,
             queue_saved: Vec::new(),
             update_active: false,
             bg_pkg_check: std::time::Instant::now(),
@@ -4336,6 +4339,8 @@ impl App {
             if !running && !self.install_queue.iter().any(|q| crate::install::installed::index_key(q) == key) {
                 self.install_queue.push_back(entry);
                 self.audio.play(crate::audio::Sfx::Activation);
+                let count = self.install_queue.len().to_string();
+                self.toast = Some((self.lang.tr_args("queue-added", &[("count", &count)]), std::time::Instant::now()));
             }
             if let AppState::Detail { data_prompt, .. } = &mut self.state {
                 *data_prompt = false;
