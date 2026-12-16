@@ -1,0 +1,344 @@
+//! Modals that take over the buttons: the queue prompt, Downloads, verify, filter picker and report.
+
+use super::*;
+
+impl App {
+    /// Install pressed while another runs: ✕ queue, △ install next, ○ drop it.
+    pub(super) fn handle_queue_prompt(&mut self, entry: AppEntry, command: AppCommand) -> Result<()> {
+        match command {
+            AppCommand::Input(InputCommand::Confirm) => self.start_install(entry),
+            // △, not □: □ always cancels or removes, so it must never be the one that queues
+            AppCommand::CycleCategoryFilter => {
+                let before = self.install_queue.len();
+                self.start_install(entry);
+                // queued: move it from the back to the front ("install next")
+                if self.install_queue.len() > before
+                    && let Some(next) = self.install_queue.pop_back()
+                {
+                    self.install_queue.push_front(next);
+                }
+            }
+            AppCommand::Input(InputCommand::Back) => self.audio.play(crate::audio::Sfx::HideModal),
+            _ => self.queue_prompt = Some(entry),
+        }
+        return Ok(());
+    }
+
+    /// The Downloads modal owns the buttons while it is open.
+    pub(super) fn handle_downloads_modal(&mut self, command: AppCommand) -> Result<()> {
+        // Rows move between sections and drop out on their own: keep the cursor on a real row.
+        let rows = self.download_rows();
+        let last = rows.len().saturating_sub(1);
+        self.downloads_cursor = self.downloads_cursor.min(last);
+        let row = rows.get(self.downloads_cursor);
+        match command {
+            AppCommand::CloseDownloads
+            | AppCommand::Input(InputCommand::Back) => {
+                self.downloads_modal = false;
+                self.audio.play(crate::audio::Sfx::HideModal);
+            }
+            AppCommand::Input(InputCommand::MoveUp) => {
+                self.downloads_cursor = self.downloads_cursor.saturating_sub(1);
+                self.cancel_armed_at = None;
+                self.audio.play(crate::audio::Sfx::Navigate);
+            }
+            AppCommand::Input(InputCommand::MoveDown) => {
+                self.downloads_cursor = (self.downloads_cursor + 1).min(last);
+                self.cancel_armed_at = None;
+                self.audio.play(crate::audio::Sfx::Navigate);
+            }
+            AppCommand::DownloadsFocus(i) => {
+                self.downloads_cursor = i.min(last);
+                self.cancel_armed_at = None;
+            }
+            AppCommand::Input(InputCommand::Confirm) | AppCommand::DownloadsAct(false) => {
+                use crate::app::ui::downloads::{self, Primary};
+                match row.map_or(Primary::Nothing, downloads::primary) {
+                    Primary::Toggle => {
+                        if let Some(row) = row {
+                            downloads::act(row, false);
+                        }
+                        self.audio.play(crate::audio::Sfx::Navigate);
+                    }
+                    Primary::ViewApp => {
+                        let entry = match row.and_then(|r| r.app_job) {
+                            Some(downloads::AppJob::Running) => self.install.as_ref().and_then(|job| job.queued_entry.clone()),
+                            Some(downloads::AppJob::Queued(i)) => self.install_queue.get(i).cloned(),
+                            None => None,
+                        };
+                        if let Some(entry) = entry {
+                            self.downloads_modal = false;
+                            // open_entry starts from the catalog: leave the page or Settings first
+                            if matches!(self.state, AppState::Detail { .. }) {
+                                self.back_to_catalog();
+                            } else if matches!(self.state, AppState::Settings { .. }) {
+                                self.leave_settings();
+                            }
+                            if matches!(self.state, AppState::Catalog(_)) {
+                                self.open_entry(entry, None);
+                                self.audio.play(crate::audio::Sfx::Activation);
+                            }
+                        }
+                    }
+                    Primary::ResumeQueue => {
+                        self.queue_held = false;
+                        self.advance_install_queue();
+                        self.audio.play(crate::audio::Sfx::Activation);
+                    }
+                    Primary::Launch(tid) => match crate::install::lifecycle::launch(&tid) {
+                        Ok(()) => std::process::exit(0),
+                        Err(err) => {
+                            eprintln!("launch failed: {err:#}");
+                            crate::install::notify::send(&self.lang.notify_open_failed(&tid));
+                        }
+                    },
+                    Primary::Retry(id) => {
+                        self.audio.play(crate::audio::Sfx::Activation);
+                        let failed = self.lang.tr("dl-retry-failed");
+                        tokio::spawn(async move {
+                            if let Err(err) = crate::install::retry_native_job(id).await {
+                                crate::install::log_file(&format!("bg retry failed: {err:#}"));
+                                crate::install::notify::send(&failed);
+                            }
+                            downloads::refresh();
+                        });
+                    }
+                    Primary::Nothing => {}
+                }
+            }
+            AppCommand::FlipSortDirection | AppCommand::DownloadsAct(true) => {
+                use crate::app::ui::downloads::{self, AppJob};
+                let Some(row) = row else { return Ok(()) };
+                // □ cancels a running row (on the second press) and removes a finished/failed or queued one
+                if row.active || row.app_job == Some(AppJob::Running) {
+                    if !self.cancel_armed() {
+                        self.cancel_armed_at = Some(std::time::Instant::now());
+                        return Ok(());
+                    }
+                    self.cancel_armed_at = None;
+                    if row.app_job.is_some() {
+                        return self.handle_command(AppCommand::CancelInstall);
+                    }
+                    downloads::act(row, true);
+                } else if let Some(AppJob::Queued(i)) = row.app_job {
+                    self.install_queue.remove(i);
+                    if self.update_active {
+                        self.update_total = self.update_total.saturating_sub(1);
+                    }
+                    self.save_install_queue();
+                    self.downloads_cursor = self.downloads_cursor.min(last.saturating_sub(1));
+                } else {
+                    downloads::remove(row);
+                    self.downloads_cursor = self.downloads_cursor.min(last.saturating_sub(1));
+                }
+                self.audio.play(crate::audio::Sfx::HideModal);
+            }
+            AppCommand::CycleCategoryFilter | AppCommand::DownloadsClear => {
+                crate::app::ui::downloads::clear_finished();
+                self.downloads_cursor = 0;
+            }
+            _ => {}
+        }
+        return Ok(());
+    }
+    /// Rows: 0 score field, 1 note field, 2 installs, 3 works, 4 cancel, 5 submit.
+    pub(super) fn handle_verify_modal(&mut self, command: AppCommand) {
+        const ROWS: usize = 6;
+        let Some(draft) = &mut self.verify_modal else { return };
+        match command {
+            AppCommand::SubmitVerifyText(text) => {
+                match self.verify_entry.take() {
+                    // Whole numbers 0-100 only: keep the digits, clamp.
+                    Some(crate::input::TextTarget::VerifyScore) => {
+                        let digits: String = text.chars().filter(char::is_ascii_digit).take(3).collect();
+                        draft.score = digits.parse::<u16>().map_or(String::new(), |n| n.min(100).to_string());
+                    }
+                    Some(crate::input::TextTarget::VerifyNote) => draft.note = text.trim().chars().take(500).collect(),
+                    _ => {}
+                }
+            }
+            AppCommand::CloseVerifyEntry => self.verify_entry = None,
+            _ if self.verify_entry.is_some() => {}
+            AppCommand::Input(InputCommand::MoveDown) => draft.focus = (draft.focus + 1) % ROWS,
+            AppCommand::Input(InputCommand::MoveUp) => draft.focus = (draft.focus + ROWS - 1) % ROWS,
+            AppCommand::Input(InputCommand::MoveLeft | InputCommand::MoveRight) if draft.focus >= 4 => {
+                draft.focus = if draft.focus == 4 { 5 } else { 4 };
+            }
+            AppCommand::Input(InputCommand::Back) => {
+                self.verify_modal = None;
+                self.audio.play(crate::audio::Sfx::HideModal);
+            }
+            AppCommand::Input(InputCommand::Confirm) => {
+                let row = draft.focus;
+                self.verify_activate(row);
+            }
+            AppCommand::VerifyActivate(row) if row < ROWS => {
+                draft.focus = row;
+                self.verify_activate(row);
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn verify_activate(&mut self, row: usize) {
+        let Some(draft) = &mut self.verify_modal else { return };
+        match row {
+            0 => self.verify_entry = Some(crate::input::TextTarget::VerifyScore),
+            1 => self.verify_entry = Some(crate::input::TextTarget::VerifyNote),
+            2 => draft.installs = !draft.installs,
+            3 => draft.works = !draft.works,
+            4 => {
+                self.verify_modal = None;
+                self.audio.play(crate::audio::Sfx::HideModal);
+            }
+            _ => {
+                // A score is required; an empty field just keeps the modal open.
+                if let Ok(score) = draft.score.parse::<i16>() {
+                    let command = AppCommand::SubmitVerification {
+                        score,
+                        installs_ok: draft.installs,
+                        works_ok: draft.works,
+                        note: draft.note.clone(),
+                    };
+                    self.verify_modal = None;
+                    let _ = self.handle_command(command);
+                }
+            }
+        }
+    }
+
+    /// `(options, current)` for a picker target.
+    pub(crate) fn picker_options(&self, target: PickerTarget) -> (&[(String, usize)], Option<&str>) {
+        match target {
+            PickerTarget::RomGenre => (&self.roms.genre_counts, self.roms.genre_filter.as_deref()),
+            PickerTarget::RomRegion => (&self.roms.region_counts, self.roms.region_filter.as_deref()),
+            PickerTarget::GameGenre => match &self.state {
+                AppState::Catalog(catalog) => (&catalog.genre_counts, catalog.genre_filter.as_deref()),
+                _ => (&[], None),
+            },
+        }
+    }
+
+    pub(super) fn open_filter_picker(&mut self, target: PickerTarget) {
+        let (options, current) = self.picker_options(target);
+        if options.is_empty() {
+            return;
+        }
+        let cursor = current.and_then(|c| options.iter().position(|(o, _)| o == c)).map_or(0, |i| i + 1);
+        self.filter_picker = Some(FilterPicker { target, cursor });
+        self.audio.play(crate::audio::Sfx::ShowModal);
+    }
+
+    pub(super) fn handle_filter_picker(&mut self, picker: FilterPicker, command: AppCommand) -> Result<()> {
+        let len = self.picker_options(picker.target).0.len() + 1;
+        let picked = match command {
+            AppCommand::Input(InputCommand::Confirm) => picker.cursor,
+            AppCommand::PickFilter(row) => row,
+            AppCommand::Input(InputCommand::Back)
+            | AppCommand::CloseFilterPicker
+            | AppCommand::CycleCategoryFilter => {
+                self.filter_picker = None;
+                self.audio.play(crate::audio::Sfx::HideModal);
+                return Ok(());
+            }
+            AppCommand::Input(input) => {
+                let cursor = picker_step(picker.cursor.min(len - 1), len, input);
+                if cursor != picker.cursor {
+                    self.filter_picker = Some(FilterPicker { cursor, ..picker });
+                    self.audio.play(crate::audio::Sfx::Navigate);
+                }
+                return Ok(());
+            }
+            _ => return Ok(()),
+        };
+        let choice = picked
+            .checked_sub(1)
+            .and_then(|i| self.picker_options(picker.target).0.get(i))
+            .map(|(option, _)| option.clone());
+        self.filter_picker = None;
+        self.handle_command(match picker.target {
+            PickerTarget::RomGenre => AppCommand::RomsSetGenre(choice),
+            PickerTarget::RomRegion => AppCommand::RomsSetRegion(choice),
+            PickerTarget::GameGenre => AppCommand::SetGenreFilter(choice),
+        })
+    }
+
+    /// Focus runs over the categories (two columns), then Cancel, then Submit.
+    pub(super) fn handle_report_modal(&mut self, focus: usize, command: AppCommand) {
+        let count = data::api::REPORT_CATEGORIES.len();
+        let (cancel, submit) = (count, count + 1);
+        let half = count.div_ceil(2);
+        match command {
+            AppCommand::SubmitReport(text) => {
+                self.send_report(text);
+                self.report_entry = false;
+                self.report_modal = None;
+            }
+            AppCommand::CloseReportEntry => self.report_entry = false,
+            _ if self.report_entry => {}
+            AppCommand::Input(InputCommand::Confirm) => {
+                if focus < count {
+                    self.report_choice = focus;
+                } else if focus == cancel {
+                    self.report_modal = None;
+                } else {
+                    self.report_entry = true;
+                }
+            }
+            AppCommand::ReportPick(index) if index < count => {
+                self.report_choice = index;
+                self.report_modal = Some(index);
+            }
+            AppCommand::ReportSubmit => self.report_entry = true,
+            AppCommand::Input(InputCommand::MoveLeft | InputCommand::MoveRight) => {
+                self.report_modal = Some(match focus {
+                    f if f == cancel => submit,
+                    f if f == submit => cancel,
+                    f if f < half => (f + half).min(count - 1),
+                    f => f - half,
+                });
+            }
+            AppCommand::Input(InputCommand::MoveDown) => {
+                self.report_modal = Some(match focus {
+                    f if f >= cancel => 0,
+                    f if (f + 1) % half == 0 || f + 1 == count => submit,
+                    f => f + 1,
+                });
+            }
+            AppCommand::Input(InputCommand::MoveUp) => {
+                self.report_modal = Some(match focus {
+                    f if f == cancel => half - 1,
+                    f if f == submit => count - 1,
+                    f if f % half == 0 => submit,
+                    f => f - 1,
+                });
+            }
+            AppCommand::Input(InputCommand::Back) | AppCommand::CloseReport => {
+                self.report_modal = None;
+                self.audio.play(crate::audio::Sfx::HideModal);
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn send_report(&mut self, text: String) {
+        let AppState::Detail { app, .. } = &self.state else { return };
+        let (code, label) = data::api::REPORT_CATEGORIES[self.report_choice];
+        let text: String = text.trim().chars().take(1900).collect();
+        let message = if text.is_empty() { format!("{label} (reported from VitaForge)") } else { text };
+        let (app_id, version, title_id) = (app.id.parse::<i64>().ok(), app.version.clone(), app.titleid.clone());
+        let lang = self.lang;
+        self.audio.play(crate::audio::Sfx::Activation);
+        tokio::spawn(async move {
+            let key = match data::api::post_report(code, &message, app_id, &version, &title_id).await {
+                Ok(true) => "bugreport-sent",
+                Ok(false) => "bugreport-rate-limited",
+                Err(err) => {
+                    crate::install::log_file(&format!("report failed: {err:#}"));
+                    "bugreport-failed"
+                }
+            };
+            crate::install::notify::send(&lang.tr(key));
+        });
+    }
+}
