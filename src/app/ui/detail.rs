@@ -66,7 +66,9 @@ pub(crate) fn detail_screen(
     } else if install_modal && cancellable {
         // ○ leaves (the install keeps going); □ cancels it on the second press.
         let cancel = if cancel_armed { lang.cancel_confirm() } else { lang.cancel_btn() };
-        let hints = [(Glyph::Circle, lang.btn_back()), (Glyph::Square, cancel)];
+        // same words as the modal's own buttons
+        let keep = lang.tr("install-keep-browsing");
+        let hints = [(Glyph::Circle, keep.as_str()), (Glyph::Square, cancel)];
         commands.extend(button_hints(ctx, lang, &hints, None));
     } else if install.is_some() {
         let mut hints = vec![(Glyph::Circle, lang.btn_back())];
@@ -86,9 +88,11 @@ pub(crate) fn detail_screen(
         ];
         commands.extend(button_hints(ctx, lang, &hints, None));
     } else if data_prompt || report_modal.is_some() || verify_modal.is_some() {
+        // past the first data screen ○ steps back a screen instead of cancelling
+        let back = if data_prompt && data_step != crate::input::DataStep::Choice { lang.btn_back() } else { lang.cancel_btn() };
         let hints = [
             (Glyph::Cross, lang.btn_choose()),
-            (Glyph::Circle, lang.cancel_btn()),
+            (Glyph::Circle, back),
         ];
         commands.extend(button_hints(ctx, lang, &hints, None));
     } else if lightbox.is_some() {
@@ -270,7 +274,7 @@ pub(crate) fn detail_screen(
     }
 
     if let Some(job) = install.filter(|_| install_modal) {
-        install_progress_modal_opt(ctx, lang, &entry.name, job, cancellable, cancel_armed, dimmed, &mut commands);
+        install_progress_modal_opt(ctx, lang, &entry.name, job, cancellable, cancel_armed, dimmed, true, &mut commands);
     }
 
     egui::CentralPanel::default()
@@ -932,6 +936,8 @@ pub(crate) fn install_progress_modal_opt(
     cancellable: bool,
     cancel_armed: bool,
     dimmed: bool,
+    // a game's page (not the store's own update): the user may leave while it installs
+    can_leave: bool,
     commands: &mut Vec<AppCommand>,
 ) {
     let finished = job.is_finished();
@@ -1020,7 +1026,29 @@ pub(crate) fn install_progress_modal_opt(
                             )
                             .wrap(),
                         );
-                        if cancellable {
+                        if cancellable && can_leave {
+                            // Say what leaving does, and offer both ways out as real buttons:
+                            // a bare "○" in the footer read as "cancel" to people.
+                            ui.add_space(12.0);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(lang.tr("install-leave-hint")).size(FONT_SMALL).color(pal().text),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(14.0);
+                            let cancel = if cancel_armed { lang.cancel_confirm() } else { lang.cancel_btn() };
+                            crate::app::ui::widgets::centered_row(ui, |ui| {
+                                if prompt_chip(ui, Glyph::Circle, &lang.tr("install-keep-browsing"), true) {
+                                    commands.push(AppCommand::BackToCatalog);
+                                }
+                                ui.add_space(12.0);
+                                // two presses, so a stray tap can't throw a download away
+                                if prompt_chip(ui, Glyph::Square, cancel, false) {
+                                    commands.push(AppCommand::RequestCancelInstall);
+                                }
+                            });
+                        } else if cancellable {
                             ui.add_space(14.0);
                             if cancel_armed {
                                 ui.label(
@@ -2148,6 +2176,9 @@ pub(crate) fn prompt_chip(ui: &mut egui::Ui, glyph: Glyph, label: &str, primary:
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
     let response = touch_target(ui, rect, response.id.with("touch"));
     let t = if response.hovered() { 1.0_f32 } else { 0.0_f32 };
+    // pressed: the chip sinks a little under the finger
+    let press = ui.ctx().animate_bool_with_time(response.id.with("press"), response.is_pointer_button_down_on(), 0.08);
+    let rect = rect.shrink(1.5 * press);
     let (fill, stroke) = if primary {
         (pal().primary.lerp_to_gamma(pal().primary_hover, t), egui::Stroke::NONE)
     } else {

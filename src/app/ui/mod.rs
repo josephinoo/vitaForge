@@ -169,7 +169,7 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
                     stats: &app.cache_stats,
                     cache_notice: app.cache_notice.as_deref(),
                     install_notifications: app.install_notifications,
-                queue_without_asking: app.queue_without_asking,
+                    queue_without_asking: app.queue_without_asking,
                     sound_effects: app.audio.is_enabled(),
                     psp_install_target: app.psp_install_target,
                     psp_storage: app.psp_storage,
@@ -222,6 +222,7 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
             shown_progress(job).is_cancellable(),
             app.cancel_armed(),
             app.is_dimmed(),
+            false,
             &mut commands,
         );
     }
@@ -231,6 +232,10 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
     }
     theme::fade_out_closed_modals(ctx);
     // Idle while an install (or the queue) runs: the OLED saver over whatever screen is open.
+    // A still screen (Home) asks for no frames, so ask for the one that turns the saver on.
+    if app.install_busy() && !app.is_dimmed() {
+        ctx.request_repaint_after(App::DIM_AFTER.saturating_sub(app.last_input_at.elapsed()));
+    }
     if app.is_dimmed()
         && let Some(job) = &app.install
     {
@@ -278,6 +283,8 @@ fn queue_prompt_modal(ctx: &egui::Context, lang: Language, title: &str, current:
                         ui.add_space(8.0);
                         let body = lang.tr_args("queue-prompt-body", &[("title", title), ("current", current)]);
                         ui.label(egui::RichText::new(body).size(theme::FONT_BODY).color(theme::pal().text_dim));
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new(lang.tr("queue-prompt-setting")).size(theme::FONT_SMALL).color(theme::pal().text_dim));
                         ui.add_space(18.0);
                         crate::app::ui::widgets::centered_row(ui, |ui| {
                             if self::detail::prompt_chip(ui, self::widgets::Glyph::Cross, &lang.tr("queue-prompt-add"), true) {
@@ -556,11 +563,24 @@ fn catalog_view(
         catalog.sidebar_cursor,
         &update_all,
         matches!(app.state, crate::app::AppState::Settings { .. }),
+        match &app.state {
+            crate::app::AppState::Settings { nav, .. } if nav.sub.is_some() || nav.moving => SettingsLevel::SubPage,
+            crate::app::AppState::Settings { nav, .. } if nav.rail => SettingsLevel::Rail,
+            _ => SettingsLevel::Rows,
+        },
         app.self_update_prompt,
         app.filter_picker.is_some(),
         app.roms.view(),
         app.app_jobs(),
     )
+}
+
+/// Where the focus is inside Settings, for the footer's ✕ / ○ words.
+#[derive(Clone, Copy)]
+enum SettingsLevel {
+    Rail,
+    Rows,
+    SubPage,
 }
 
 fn catalog_screen(
@@ -591,6 +611,7 @@ fn catalog_screen(
     sidebar_cursor: usize,
     update_all: &UpdateAllUi,
     settings_open: bool,
+    settings_level: SettingsLevel,
     self_update_prompt: bool,
     picking: bool,
     roms_view_data: self::roms::RomsView<'_>,
@@ -610,6 +631,8 @@ fn catalog_screen(
     let roms_genre = lang.tr("filter-genre");
     let roms_region = lang.tr("filter-region");
     let retry = lang.tr("roms-retry");
+    let settings_exit = lang.tr("settings-exit");
+    let settings_sections = lang.tr("settings-sections");
     let mut hints = if picking {
         vec![(Glyph::Cross, lang.btn_choose()), (Glyph::Circle, lang.btn_back())]
     } else if self_update_prompt {
@@ -618,11 +641,13 @@ fn catalog_screen(
             (Glyph::Circle, lang.btn_back()),
         ]
     } else if settings_open {
-        vec![
-            (Glyph::Cross, lang.btn_choose()),
-            (Glyph::Circle, lang.btn_back()),
-            (Glyph::Shoulders, lang.btn_tabs()),
-        ]
+        // ○ names the level it goes back to: Settings closes, the section list, or the section
+        let (cross, circle) = match settings_level {
+            SettingsLevel::Rail => (lang.btn_open(), settings_exit.as_str()),
+            SettingsLevel::Rows => (lang.btn_choose(), settings_sections.as_str()),
+            SettingsLevel::SubPage => (lang.btn_choose(), lang.btn_back()),
+        };
+        vec![(Glyph::Cross, cross), (Glyph::Circle, circle), (Glyph::Shoulders, settings_sections.as_str())]
     } else {
         vec![
             (

@@ -319,7 +319,14 @@ pub(crate) fn cover_card(
     // The focused cover lifts out of the row; coming back from a page (or Settings) it settles
     // from a little larger, so the eye finds where it was.
     let back_t = if focused { appear_t(&ctx, egui::Id::new("grid_focus_return"), 0.25) } else { 1.0 };
-    let image_rect = image_rect.expand(FOCUS_LIFT * focus_t + 8.0 * (1.0 - back_t));
+    // the lift springs (overshoots a touch, then settles), like a modern launcher
+    let lift_t = ctx.animate_bool_with_time_and_easing(
+        anim_id.with("lift"),
+        focused,
+        if reduce_motion() { 0.0 } else { 0.26 },
+        egui::emath::easing::back_out,
+    );
+    let image_rect = image_rect.expand(FOCUS_LIFT * lift_t + 8.0 * (1.0 - back_t));
     let label_rect = egui::Rect::from_min_max(
         egui::pos2(rect.left(), image_rect.bottom() + TILE_LABEL_GAP),
         egui::pos2(rect.right(), rect.bottom() - detail_height(detail)),

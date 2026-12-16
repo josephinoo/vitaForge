@@ -268,12 +268,10 @@ pub(crate) fn sidebar_row(
     } else {
         egui::Color32::TRANSPARENT
     };
-    let active_t = ui
-        .ctx()
-        .animate_bool_with_time(ui.id().with(("side", label)), active, 0.12);
-    if active_t > 0.01 {
+    if active {
+        // slides from the previously active category instead of fading in place
         ui.painter()
-            .rect_filled(rect, RADIUS_SM, wash().gamma_multiply(active_t));
+            .rect_filled(glide_rect(ui.ctx(), egui::Id::new("sidebar_active"), rect), RADIUS_SM, wash());
     } else if !matches!(fill, egui::Color32::TRANSPARENT) {
         ui.painter().rect_filled(rect, RADIUS_SM, fill);
     }
@@ -285,7 +283,7 @@ pub(crate) fn sidebar_row(
             egui::StrokeKind::Outside,
         );
     }
-    let color = if active_t > 0.5 || focused {
+    let color = if active || focused {
         pal().text
     } else {
         pal().text_dim

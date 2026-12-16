@@ -1,7 +1,7 @@
 use crate::app::i18n::Language;
 use crate::app::ui::chrome_icons::ChromeIcon;
 use crate::app::ui::theme::*;
-use crate::app::ui::widgets::{search_chip_sized, search_field, top_nav_button};
+use crate::app::ui::widgets::{search_chip_sized, search_field, top_nav_button, NAV_PILL};
 use crate::input::{AppCommand, ContentTypeGroup, StoreTab};
 
 pub(crate) fn catalog_header(
@@ -26,6 +26,9 @@ pub(crate) fn catalog_header(
 
             // One glass pill holds the tabs; its size is only known after they are laid out.
             let tray = ui.painter().add(egui::Shape::Noop);
+            // reserved under the tabs: the active pill slides here once every tab is laid out
+            let pill = ui.painter().add(egui::Shape::Noop);
+            ui.ctx().data_mut(|d| d.remove::<(egui::Rect, bool)>(egui::Id::new(NAV_PILL)));
             ui.add_space(4.0);
             let tabs_left = ui.cursor().left() - 4.0;
 
@@ -59,6 +62,11 @@ pub(crate) fn catalog_header(
                 tray,
                 egui::Shape::rect_filled(tray_rect, tray_rect.height() / 2.0, glass(pal().bg_card)),
             );
+            if let Some((active, home)) = ui.ctx().data(|d| d.get_temp::<(egui::Rect, bool)>(egui::Id::new(NAV_PILL))) {
+                let rect = glide_rect(ui.ctx(), egui::Id::new("nav_pill_glide"), active);
+                let fill = if home { pal().bg_card_hover } else { pal().primary };
+                ui.painter().set(pill, egui::Shape::rect_filled(rect, rect.height() / 2.0, fill));
+            }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);

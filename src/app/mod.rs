@@ -1464,8 +1464,10 @@ impl App {
     pub fn install_busy(&self) -> bool {
         self.install.as_ref().is_some_and(|job| !job.progress.is_finished())
     }
+    /// Idle this long with an install running and the OLED saver takes over the screen.
+    pub const DIM_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
     pub fn is_dimmed(&self) -> bool {
-        self.install_busy() && self.last_input_at.elapsed() >= std::time::Duration::from_secs(120)
+        self.install_busy() && self.last_input_at.elapsed() >= Self::DIM_AFTER
     }
     pub fn tick(&mut self, ctx: &egui::Context) -> Result<()> {
         if self.restart_at.is_some_and(|at| std::time::Instant::now() >= at) {
@@ -2340,6 +2342,9 @@ impl App {
         self.audio.play(crate::audio::Sfx::Activation);
     }
 
+    fn settings_moving(&self) -> bool {
+        matches!(&self.state, AppState::Settings { nav, .. } if nav.moving)
+    }
     fn leave_settings(&mut self) {
         self.purge_armed = false;
         self.reboot_armed = false;
@@ -2691,7 +2696,7 @@ impl App {
                                 if matches!(self.state, AppState::Detail { .. }) {
                                     self.back_to_catalog();
                                 } else if matches!(self.state, AppState::Settings { .. }) {
-                                    self.handle_command(AppCommand::CloseSettings)?;
+                                    self.leave_settings();
                                 }
                                 if matches!(self.state, AppState::Catalog(_)) {
                                     self.open_entry(entry, None);
@@ -2781,7 +2786,11 @@ impl App {
             AppCommand::OpenChat if matches!(self.state, AppState::Detail { .. }) => {
                 return self.handle_command(AppCommand::RequestReport);
             }
+            // Logged out: chat needs an account, so show where to sign in (Account is section 0).
             AppCommand::OpenChat if data::auth::username().is_none() => {
+                if matches!(self.state, AppState::Settings { .. }) {
+                    return self.handle_command(AppCommand::SettingsSection(0));
+                }
                 return self.handle_command(AppCommand::OpenSettings);
             }
             AppCommand::OpenChat => {
@@ -2802,6 +2811,18 @@ impl App {
                 }
                 if let AppState::Detail { lightbox: Some(_), .. } = &self.state {
                     return self.handle_command(AppCommand::CloseScreenshot);
+                }
+                // ○ steps back one screen of the data prompt before closing it
+                if let AppState::Detail { data_prompt: true, data_step, app, .. } = &mut self.state
+                    && *data_step != DataStep::Choice
+                {
+                    *data_step = if *data_step == DataStep::Method && !app.game_data_languages.is_empty() {
+                        DataStep::Language
+                    } else {
+                        DataStep::Choice
+                    };
+                    self.audio.play(crate::audio::Sfx::Navigate);
+                    return Ok(());
                 }
                 if matches!(self.state, AppState::Detail { data_prompt: true, .. }) {
                     return self.handle_command(AppCommand::CancelDataPrompt);
@@ -2946,7 +2967,9 @@ impl App {
                 self.tai_profile_delete();
                 return Ok(());
             }
-            AppCommand::FlipSortDirection if self.in_plugin_list() => return self.tai_start_move(),
+            // already carrying one: a second □ would re-base the move and lose it on save
+            AppCommand::FlipSortDirection if self.in_plugin_list() && !self.settings_moving() => return self.tai_start_move(),
+            AppCommand::FlipSortDirection if self.in_plugin_list() => {}
             AppCommand::CycleCategoryFilter if matches!(&self.state, AppState::Catalog(c) if c.tab == StoreTab::Roms) => {
                 self.open_filter_picker(PickerTarget::RomGenre);
             }
@@ -3034,8 +3057,9 @@ impl App {
                 }
             }
             AppCommand::TertiaryAction if matches!(self.state, AppState::Detail { data_prompt: true, .. }) => {}
+            // A prompt owns the buttons: △ must not reinstall or launch the app behind "Uninstall?".
             AppCommand::SecondaryAction | AppCommand::TertiaryAction
-                if matches!(self.state, AppState::Detail { clash_prompt: Some(_), .. }) => {}
+                if matches!(self.state, AppState::Detail { clash_prompt: Some(_), .. } | AppState::Detail { uninstall_prompt: true, .. }) => {}
             AppCommand::SecondaryAction => {
                 if let AppState::Detail { app, lightbox: None, .. } = &self.state
                     && self.install.is_none()
@@ -3053,7 +3077,7 @@ impl App {
             }
             AppCommand::TertiaryAction => {
                 if let AppState::Detail { app, lightbox: None, .. } = &self.state {
-                    if let Some(job) = &self.install {
+                    if let Some(job) = self.install.as_ref().filter(|job| job.app_id == app.id) {
                         if matches!(job.progress, crate::install::Progress::Failed(_))
                             && job.progress.is_finished()
                         {
@@ -3144,6 +3168,7 @@ impl App {
             }
             AppCommand::ReportError => {
                 if let (AppState::Detail { app, .. }, Some(job)) = (&self.state, &self.install)
+                    && job.app_id == app.id
                     && let crate::install::Progress::Failed(reason) = &job.progress
                 {
                     self.report_notice = Some(match crate::install::write_report(app, reason) {
@@ -3382,15 +3407,20 @@ impl App {
                         }
                         DetailFocus::Primary => {
                             let primary = detail_actions::primary(app, self.installed.state(app));
-                            return match &self.install {
-                                None if primary == detail_actions::DetailAction::Open => {
-                                    self.handle_command(AppCommand::LaunchCurrent)
-                                }
-                                None => self.handle_command(AppCommand::InstallCurrent),
+                            // Only this page's own job holds the button; another app's install
+                            // running elsewhere must not make ✕ dead here (it asks to queue instead).
+                            let own = self.install.as_ref().filter(|job| job.app_id == app.id);
+                            return match own {
                                 Some(job) if job.progress.is_finished() => {
                                     self.handle_command(AppCommand::DismissInstall)
                                 }
                                 Some(_) => Ok(()),
+                                None if self.is_queued(app) => Ok(()),
+                                // launching quits VitaForge, which would kill the running download
+                                None if primary == detail_actions::DetailAction::Open => {
+                                    if self.install_busy() { Ok(()) } else { self.handle_command(AppCommand::LaunchCurrent) }
+                                }
+                                None => self.handle_command(AppCommand::InstallCurrent),
                             };
                         }
                     }
@@ -3438,6 +3468,8 @@ impl App {
                     return self.settings_confirm();
                 }
             }
+            // L/R would drop a plugin move half-done: finish it (✕) or cancel it (○) first
+            AppCommand::Input(InputCommand::CategoryPrev | InputCommand::CategoryNext) if self.settings_moving() => {}
             AppCommand::Input(step @ (InputCommand::CategoryPrev | InputCommand::CategoryNext))
                 if matches!(self.state, AppState::Settings { .. }) =>
             {
@@ -3693,6 +3725,10 @@ impl App {
                         comment_entry_requested: false,
                         ..
                     } => {
+                        // Its own install modal is on top: the page behind must not move (or ✕ would hit it).
+                        if self.install.as_ref().is_some_and(|job| job.app_id == app.id && !job.progress.is_finished()) {
+                            return Ok(());
+                        }
                         // Only move to things that are actually on screen.
                         let has_shots = !app.screenshot_urls.is_empty();
                         // The "Get" button is only drawn for an installed app.
@@ -4054,7 +4090,8 @@ impl App {
                 self.audio.play(crate::audio::Sfx::MenuFlyIn);
             }
             AppCommand::CloseSettings => {
-                // ○ backs out one level: a reorder in progress, an open choice list, then Settings itself.
+                // ○ backs out one level: a reorder in progress, an open choice list, the rows back to the
+        // section list, then Settings itself.
                 self.purge_armed = false;
                 self.reboot_armed = false;
                 self.tai_armed = None;
@@ -4067,6 +4104,11 @@ impl App {
                     }
                     if nav.sub.is_some() {
                         close_settings_sub(nav);
+                        return Ok(());
+                    }
+                    if !nav.rail {
+                        nav.rail = true;
+                        self.audio.play(crate::audio::Sfx::Navigate);
                         return Ok(());
                     }
                 }

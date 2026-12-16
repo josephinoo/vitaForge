@@ -435,6 +435,9 @@ pub(crate) fn pill_button_focused(ui: &mut egui::Ui, label: &str, active: bool, 
     response.clicked()
 }
 
+/// Where the active top tab is this frame: (rect, is Home), written by `top_nav_button`.
+pub(crate) const NAV_PILL: &str = "nav_active_pill";
+
 pub(crate) fn top_nav_button(
     ui: &mut egui::Ui,
     icon: crate::app::ui::chrome_icons::ChromeIcon,
@@ -451,14 +454,11 @@ pub(crate) fn top_nav_button(
         egui::Sense::click(),
     );
     let radius = height / 2.0;
-    let active_t = ui
-        .ctx()
-        .animate_bool_with_time(ui.id().with(("nav", label)), active, 0.14);
-    if active_t > 0.01 {
+    if active {
+        // The header paints the active pill itself, sliding it from the last tab (header.rs).
         // Home rests over game art, so its pill stays neutral.
-        let base = if icon == chrome_icons::ChromeIcon::Home { pal().bg_card_hover } else { pal().primary };
-        let fill = base.gamma_multiply(0.62 + 0.38 * active_t);
-        ui.painter().rect_filled(rect, radius, fill);
+        let home = icon == chrome_icons::ChromeIcon::Home;
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(NAV_PILL), (rect, home)));
     } else if response.hovered() {
         ui.painter().rect_filled(rect, radius, pal().bg_card_hover);
     }
