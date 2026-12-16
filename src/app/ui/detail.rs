@@ -19,7 +19,6 @@ pub(crate) fn detail_screen(
     install: Option<&crate::install::Progress>,
     // false for a background (plugin/BGDL) job: it shows on the button only, never as the blocking modal
     install_modal: bool,
-    busy: bool,
     cancel_armed: bool,
     scroll_delta: f32,
     comments: &[crate::data::api::Comment],
@@ -54,13 +53,8 @@ pub(crate) fn detail_screen(
         )
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                if busy {
-                    ui.label(
-                        egui::RichText::new(lang.install_in_progress())
-                            .size(FONT_BODY)
-                            .color(pal().warning),
-                    );
-                } else if back_button(ui, lang.back()) {
+                // An install never pins the page: it keeps running (and others queue) while the user browses.
+                if back_button(ui, lang.back()) {
                     commands.push(AppCommand::BackToCatalog);
                 }
             });
@@ -69,12 +63,11 @@ pub(crate) fn detail_screen(
     let primary = detail_actions::primary(entry, state);
     let failed = install.is_some_and(|job| matches!(job, crate::install::Progress::Failed(_)));
     if other_modal {
-    } else if busy || (install_modal && cancellable) {
-        // ✕ cancels (twice), ○ leaves: the install keeps running while the user browses
+    } else if install_modal && cancellable {
+        // ○ leaves (the install keeps going); □ cancels it on the second press.
         let cancel = if cancel_armed { lang.cancel_confirm() } else { lang.cancel_btn() };
-        let with_cancel = [(Glyph::Cross, cancel), (Glyph::Circle, lang.back())];
-        let hints: &[(Glyph, &str)] = if cancellable { &with_cancel } else { &[] };
-        commands.extend(button_hints(ctx, lang, hints, None));
+        let hints = [(Glyph::Circle, lang.btn_back()), (Glyph::Square, cancel)];
+        commands.extend(button_hints(ctx, lang, &hints, None));
     } else if install.is_some() {
         let mut hints = vec![(Glyph::Circle, lang.btn_back())];
         if failed {
@@ -1034,8 +1027,9 @@ pub(crate) fn install_progress_modal_opt(
                                 );
                                 ui.add_space(6.0);
                             }
+                            // Two presses, like ○, so a stray tap can't throw a download away.
                             if cancel_button(ui, lang.cancel_btn()) {
-                                commands.push(AppCommand::CancelInstall);
+                                commands.push(AppCommand::RequestCancelInstall);
                             }
                         } else if finished {
                             ui.add_space(14.0);
@@ -1256,7 +1250,8 @@ fn version_info_block(
 fn cancel_button(ui: &mut egui::Ui, label: &str) -> bool {
     let galley = ui.fonts(|f| f.layout_no_wrap(label.to_owned(), font(FONT_SMALL), pal().text));
     let desired = egui::vec2(galley.size().x + 24.0, 30.0);
-    let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    let response = touch_target(ui, rect, response.id.with("touch"));
     let (fill, stroke) = if response.hovered() {
         (
             pal().danger_bg,
@@ -2124,7 +2119,8 @@ pub(crate) fn prompt_chip(ui: &mut egui::Ui, glyph: Glyph, label: &str, primary:
     let icon = 16.0;
     // 14 left + icon + 6 gap + text + 14 right, so the content sits centred.
     let size = egui::vec2(galley.size().x + icon + 34.0, 28.0);
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let response = touch_target(ui, rect, response.id.with("touch"));
     let t = if response.hovered() { 1.0_f32 } else { 0.0_f32 };
     let (fill, stroke) = if primary {
         (pal().primary.lerp_to_gamma(pal().primary_hover, t), egui::Stroke::NONE)
@@ -2168,7 +2164,6 @@ pub(crate) fn clash_modal(
     ctx: &egui::Context,
     lang: Language,
     installed: &str,
-    _confirm_focused: bool,
     commands: &mut Vec<AppCommand>,
 ) {
     paint_modal_scrim(ctx);
@@ -2270,7 +2265,6 @@ mod tests {
                 None,
                 false,
                 false,
-                false,
                 0.0,
                 &[],
                 true,
@@ -2332,7 +2326,7 @@ mod tests {
             };
             let _ = ctx.run(input, |ctx| {
                 for command in super::detail_screen(
-                    ctx, &icons, &installed, super::Language::English, &entry, None, false, false, false, offset, &[], true, None,
+                    ctx, &icons, &installed, super::Language::English, &entry, None, false, false, offset, &[], true, None,
                     false, None, false, 0, crate::input::DataStep::Choice, false, false, None, &[], None,
                     super::DetailFocus::Primary, false, None, 0, None, false,
                 ) {
@@ -2377,7 +2371,6 @@ mod tests {
                     super::Language::English,
                     &entry,
                     None,
-                    false,
                     false,
                     false,
                     0.0,

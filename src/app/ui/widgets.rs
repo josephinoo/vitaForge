@@ -48,10 +48,9 @@ pub(crate) fn button_texture(ctx: &egui::Context, glyph: Glyph) -> Option<egui::
             ),
         ]
     });
-    let swapped = crate::input::circle_confirms();
     match glyph {
-        Glyph::Cross => Some(textures[if swapped { 1 } else { 0 }].clone()),
-        Glyph::Circle => Some(textures[if swapped { 0 } else { 1 }].clone()),
+        Glyph::Cross => Some(textures[0].clone()),
+        Glyph::Circle => Some(textures[1].clone()),
         Glyph::Triangle => Some(textures[2].clone()),
         Glyph::Square => Some(textures[3].clone()),
         Glyph::Shoulders | Glyph::Start => None,

@@ -236,10 +236,12 @@ fn banner(
     commands: &mut Vec<AppCommand>,
 ) {
     let count = filtered.len().min(SLIDES);
-    let (index, fade, progress) = if focused {
+    // "Reduce motion" holds the banner still, like focus does.
+    let (index, fade, progress) = if focused || reduce_motion() {
         let locked = CURRENT_HOME_SLIDE.load(Ordering::Relaxed).min(count.saturating_sub(1));
         (locked, 1.0, 0.0)
     } else {
+        keep_alive(ui.ctx());
         let state = slide_at(ui.input(|i| i.time), count);
         CURRENT_HOME_SLIDE.store(state.0, Ordering::Relaxed);
         state
@@ -312,7 +314,7 @@ fn banner(
 
 /// A soft wash of the current slide's category color behind the whole page.
 pub(crate) fn home_glow(ui: &egui::Ui, apps: &[AppEntry], filtered: &[usize]) {
-    let (index, ..) = slide_at(ui.input(|i| i.time), filtered.len().min(SLIDES));
+    let index = if reduce_motion() { current_slide() } else { slide_at(ui.input(|i| i.time), filtered.len().min(SLIDES)).0 };
     let Some(entry) = filtered.get(index).and_then(|&i| apps.get(i)) else {
         return;
     };

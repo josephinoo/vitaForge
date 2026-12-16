@@ -137,7 +137,8 @@ fn paint_cover_placeholder(
         ),
         egui::Align2::CENTER_TOP,
         letter,
-        font((rect.width().min(rect.height()) * if is_plugin { 0.16 } else { 0.18 }).clamp(11.0, 18.0)),
+        // Whole sizes only: the rect animates with focus, and each new size is a new font in epaint.
+        font((rect.width().min(rect.height()) * if is_plugin { 0.16 } else { 0.18 }).clamp(FONT_MICRO, 18.0).round()),
         pal().text.gamma_multiply(if loading {
             0.55
         } else if is_plugin {
@@ -181,8 +182,9 @@ pub(crate) fn tile_label_below(ui: &mut egui::Ui, rect: egui::Rect, name: &str, 
     job.wrap.break_anywhere = false;
     job.wrap.overflow_character = Some('…');
     let galley = ui.fonts(|f| f.layout_job(job));
-    let painter = ui.painter().with_clip_rect(clip);
-    if focused && galley.elided {
+    if focused && galley.elided && !reduce_motion() {
+        // Only the marquee needs its own clip: a clip per label would split every tile into another draw call.
+        let painter = ui.painter().with_clip_rect(clip);
         // A long title on the focused tile scrolls past instead of ending in "…".
         let line = ui.fonts(|f| f.layout_no_wrap(name.to_owned(), font(FONT_SMALL), pal().text));
         let gap = 28.0;
@@ -200,7 +202,7 @@ pub(crate) fn tile_label_below(ui: &mut egui::Ui, rect: egui::Rect, name: &str, 
         return;
     }
     let y = label_rect.top() + (label_rect.height() - galley.size().y) / 2.0;
-    painter.galley(egui::pos2(label_rect.left(), y), galley, pal().text);
+    ui.painter().galley(egui::pos2(label_rect.left(), y), galley, pal().text);
 }
 
 pub(crate) fn tile_platform_badge(
@@ -318,8 +320,8 @@ pub(crate) fn cover_card(
         egui::pos2(rect.right(), rect.bottom() - detail_height(detail)),
     );
     if focus_t > 0.01 {
-        // The halo breathes so the cursor is easy to find.
-        let breath = 0.5 + 0.5 * (ui.input(|i| i.time) * 3.0).sin() as f32;
+        // The halo breathes (keep_alive is false with "reduce motion") so the cursor is easy to find.
+        let breath = if keep_alive(ui.ctx()) { 0.5 + 0.5 * (ui.input(|i| i.time) * 3.0).sin() as f32 } else { 1.0 };
         let glow = focus_ink().gamma_multiply((0.14 + 0.16 * breath) * focus_t);
         ui.painter().rect_stroke(
             image_rect.expand(2.0 * focus_t),
@@ -476,7 +478,7 @@ pub(crate) fn catalog_grid(
                         }
                         // Covers rise into place one after another, top left first.
                         let delay = ((grid_row - min_row) * 2 + column) as f32 * ENTER_STAGGER;
-                        let t = ((age - delay) / ENTER_SECS).clamp(0.0, 1.0);
+                        let t = if reduce_motion() { 1.0 } else { ((age - delay) / ENTER_SECS).clamp(0.0, 1.0) };
                         let eased = 1.0 - (1.0 - t).powi(3);
                         let card = ui
                             .push_id((entry.platform.label(), entry.id.as_str()), |ui| {

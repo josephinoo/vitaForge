@@ -91,6 +91,8 @@ pub struct Settings {
     #[serde(default = "default_sound_effects")]
     pub sound_effects: bool,
     #[serde(default)]
+    pub reduce_motion: bool,
+    #[serde(default)]
     pub theme: crate::app::ui::theme::ThemeId,
     #[serde(default = "default_roms_3ds_dir")]
     pub roms_3ds_dir: String,
@@ -131,6 +133,7 @@ impl Default for Settings {
             language: None,
             install_notifications: true,
             sound_effects: true,
+            reduce_motion: false,
             theme: Default::default(),
             roms_3ds_dir: default_roms_3ds_dir(),
             roms_dirs: Default::default(),
@@ -206,6 +209,12 @@ pub fn set_install_notifications(enabled: bool) {
 pub fn set_sound_effects(enabled: bool) {
     let mut settings = load();
     settings.sound_effects = enabled;
+    save(&settings);
+}
+
+pub fn set_reduce_motion(enabled: bool) {
+    let mut settings = load();
+    settings.reduce_motion = enabled;
     save(&settings);
 }
 

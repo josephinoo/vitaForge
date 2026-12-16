@@ -138,7 +138,7 @@ fn aside(
                 ui.painter().rect_filled(bar, 1.5, pal().accent);
             }
             if is_focused {
-                ui.painter().rect_filled(rect, RADIUS_MD, WASH);
+                ui.painter().rect_filled(rect, RADIUS_MD, wash());
                 ui.painter().rect_stroke(rect, RADIUS_MD, egui::Stroke::new(FOCUS_STROKE, pal().focus), egui::StrokeKind::Inside);
                 follow_focus(ui, &response, (row, list.len()));
             }

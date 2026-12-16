@@ -3,6 +3,7 @@ pub mod detail_actions;
 pub mod disk_lru;
 pub mod i18n;
 pub mod icons;
+mod install_queue;
 pub mod sysinfo;
 pub mod text;
 pub mod ui;
@@ -41,6 +42,42 @@ fn precache_catalog_urls(catalog: &CatalogState) -> Vec<String> {
         .map(str::to_owned)
         .take(MAX_PRECACHE_PER_LAUNCH)
         .collect()
+}
+
+/// A taiHEN action that runs on its second press.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaiArm {
+    Remove,
+    Restore,
+    ProfileApply,
+    ProfileDelete,
+}
+
+/// True on the second press of the same action; a different action re-arms instead of confirming.
+fn arm_twice(armed: &mut Option<TaiArm>, action: TaiArm) -> bool {
+    if *armed == Some(action) {
+        *armed = None;
+        true
+    } else {
+        *armed = Some(action);
+        false
+    }
+}
+
+#[cfg(test)]
+mod tai_arm_tests {
+    use super::{TaiArm, arm_twice};
+
+    #[test]
+    fn only_the_same_action_confirms() {
+        let mut armed = None;
+        assert!(!arm_twice(&mut armed, TaiArm::ProfileApply));
+        // △ after ✕ must not delete: it arms delete instead.
+        assert!(!arm_twice(&mut armed, TaiArm::ProfileDelete));
+        assert_eq!(armed, Some(TaiArm::ProfileDelete));
+        assert!(arm_twice(&mut armed, TaiArm::ProfileDelete));
+        assert_eq!(armed, None);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -792,8 +829,6 @@ pub enum AppState {
         uninstall_prompt: bool,
         /// Name of the installed app this install would overwrite.
         clash_prompt: Option<String>,
-        /// Focus inside destructive confirmation modals: `false` = Cancel (safe default), `true` = Confirm.
-        prompt_confirm_focused: bool,
         detail_focus: DetailFocus,
         verified_tab: bool,
     },
@@ -885,7 +920,14 @@ pub struct App {
     psp_install_target: data::settings::PspInstallTarget,
     psp_storage: data::settings::PspStorage,
     pub roms_dirs: Vec<String>,
-    update_queue: std::collections::VecDeque<AppEntry>,
+    /// Installs waiting for the running one, first in first out ("Update all" and ones added
+    /// from a detail page share it). Saved to disk so a closed app can offer them again.
+    install_queue: std::collections::VecDeque<AppEntry>,
+    /// The queue was left from last time: it waits for ✕ in Downloads instead of starting alone.
+    pub queue_held: bool,
+    /// Ids last written to disk, so the file is only rewritten when the queue changes.
+    queue_saved: Vec<String>,
+    /// An "Update all" batch is running: counts its results and reports them at the end.
     pub update_active: bool,
     /// Last look for PSP/PS1 PKGs the plugin finished (a few file reads: not every frame).
     bg_pkg_check: std::time::Instant,
@@ -926,7 +968,8 @@ pub struct App {
     pub pending_reboot: bool,
     pub reboot_armed: bool,
     /// △ remove in the plugin list / ✕ restore in the backups: the first press arms.
-    pub tai_armed: bool,
+    /// The taiHEN action waiting for its second press; another action (or row) starts over.
+    pub tai_armed: Option<TaiArm>,
     pub tai_notice: Option<String>,
     pub tai_notice_error: bool,
     /// config.txt as it was when □ picked a line up; the reorder is saved on ✕.
@@ -1112,6 +1155,9 @@ pub struct InstallJob {
     pub progress: crate::install::Progress,
     rx: watch::Receiver<crate::install::Progress>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// What to offer again if the app closes mid-install; `None` for the store's own update
+    /// and for PKGs the plugin already downloaded (those come back on their own).
+    queued_entry: Option<AppEntry>,
 }
 
 impl App {
@@ -1147,6 +1193,7 @@ impl App {
 
         let settings = data::settings::load();
         ui::theme::set_theme(settings.theme);
+        ui::theme::set_reduce_motion(settings.reduce_motion);
         crate::install::log_file(&format!("boot: applied theme {:?} from settings", settings.theme));
         // So catalog outdated scans compare semver against this build, not missing SFO APP_VER.
         crate::install::installed::stamp_running_self();
@@ -1192,7 +1239,16 @@ impl App {
             psp_install_target: settings.psp_install_target,
             psp_storage: settings.psp_storage,
             roms_dirs: data::settings::all_roms_dirs(&settings),
-            update_queue: std::collections::VecDeque::new(),
+            install_queue: {
+                let left = install_queue::load();
+                if !left.is_empty() {
+                    let lang = settings.language.unwrap_or_else(Language::detect);
+                    crate::install::notify::send(&lang.tr_args("queue-left", &[("count", &left.len().to_string())]));
+                }
+                left.into()
+            },
+            queue_held: true,
+            queue_saved: Vec::new(),
             update_active: false,
             bg_pkg_check: std::time::Instant::now(),
             update_total: 0,
@@ -1222,7 +1278,7 @@ impl App {
             tai_outdated: Vec::new(),
             pending_reboot: false,
             reboot_armed: false,
-            tai_armed: false,
+            tai_armed: None,
             tai_notice: None,
             tai_notice_error: false,
             tai_move_base: None,
@@ -1348,11 +1404,6 @@ impl App {
     }
     pub fn cancel_armed(&self) -> bool {
         self.cancel_armed_at.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(3))
-    }
-    /// A running install pins the user to the page that started it, except
-    /// during "update all", where the queue runs on its own and they can browse.
-    pub fn navigation_locked(&self) -> bool {
-        self.install_busy() && !self.update_active
     }
     /// What "update all" would install: homebrew and plugins with a newer
     /// version, no extra data to pick, never the store itself.
@@ -1495,7 +1546,8 @@ impl App {
                 }
             }
         }
-        self.advance_update_queue();
+        self.advance_install_queue();
+        self.save_install_queue();
         self.install_finished_bg_pkgs();
         if let Some(rx) = &mut self.uninstall_rx
             && let Ok((key, name, result)) = rx.try_recv()
@@ -1788,9 +1840,6 @@ impl App {
                     Ok(())
                 }
                 SubPage::Config => Ok(()),
-                SubPage::Downloads => {
-                    return Ok(());
-                }
                 SubPage::Backups => {
                     self.tai_restore(index);
                     Ok(())
@@ -1830,7 +1879,7 @@ impl App {
                 };
                 nav.sub = Some(sub);
                 nav.sub_index = 0;
-                self.tai_armed = false;
+                self.tai_armed = None;
                 self.tai_notice = None;
                 self.refresh_tai();
                 return Ok(());
@@ -1882,11 +1931,8 @@ impl App {
                 }
                 return Ok(());
             }
-            Some(Row::BgDownloadsManager) => {
-                nav.sub = Some(SubPage::Downloads);
-                nav.sub_index = 0;
-                return Ok(());
-            }
+            // The downloads modal already works with the pad; a second, touch-only copy here did not.
+            Some(Row::BgDownloadsManager) => return self.handle_command(AppCommand::OpenDownloads),
             Some(Row::Reboot) => {
                 // Destructive: the first press only arms it, the second one reboots.
                 self.reboot_armed = !self.reboot_armed;
@@ -1900,6 +1946,7 @@ impl App {
             }
             Some(Row::Notifications) => AppCommand::ToggleInstallNotifications,
             Some(Row::SoundEffects) => AppCommand::ToggleSoundEffects,
+            Some(Row::ReduceMotion) => AppCommand::ToggleReduceMotion,
             Some(Row::PspTarget) => AppCommand::TogglePspInstallTarget,
             Some(Row::PspStorage) => AppCommand::TogglePspStorage,
             Some(Row::ClearIcons) => AppCommand::ClearIconCache,
@@ -1990,6 +2037,7 @@ impl App {
                 progress,
                 rx,
                 cancel,
+                queued_entry: None,
             });
             self.audio.play(crate::audio::Sfx::Launch);
             if self.install_notifications {
@@ -2057,7 +2105,7 @@ impl App {
     }
 
     fn tai_toggle(&mut self, index: usize) {
-        self.tai_armed = false;
+        self.tai_armed = None;
         let Some(entry) = self.tai_entry(index) else { return };
         let store = crate::install::tai::store::Store::system();
         let result = crate::install::tai::set_enabled(&store, entry.line, !entry.enabled);
@@ -2084,8 +2132,7 @@ impl App {
         if entry.protected || nav.moving {
             return Ok(());
         }
-        self.tai_armed = !self.tai_armed;
-        if self.tai_armed {
+        if !self.tai_arm(TaiArm::Remove) {
             return Ok(());
         }
         let store = crate::install::tai::store::Store::system();
@@ -2104,7 +2151,7 @@ impl App {
             return Ok(());
         }
         self.tai_move_base = Some(tai.config.render());
-        self.tai_armed = false;
+        self.tai_armed = None;
         if let AppState::Settings { nav, .. } = &mut self.state {
             nav.moving = true;
         }
@@ -2154,7 +2201,7 @@ impl App {
         use crate::install::tai::profile;
         let dir = std::path::Path::new(profile::PROFILE_DIR);
         if index == 0 {
-            self.tai_armed = false;
+            self.tai_armed = None;
             let Some(tai) = &self.tai else { return };
             let mut n = tai.profiles.len() + 1;
             while tai.profiles.iter().any(|p| p.name == format!("Profile {n}")) {
@@ -2172,7 +2219,7 @@ impl App {
         }
         let saved = self.tai.as_ref().map_or(0, |t| t.profiles.len());
         if index > saved {
-            self.tai_armed = false;
+            self.tai_armed = None;
             let Some((path, _)) = self.tai.as_ref().and_then(|t| t.importable.get(index - saved - 1).cloned()) else { return };
             let result = profile::import(&path, dir);
             let notice = self.lang.tr("tai-profile-imported");
@@ -2185,8 +2232,7 @@ impl App {
             return;
         }
         let Some(profile) = self.tai.as_ref().and_then(|t| t.profiles.get(index - 1).cloned()) else { return };
-        self.tai_armed = !self.tai_armed;
-        if self.tai_armed {
+        if !self.tai_arm(TaiArm::ProfileApply) {
             return;
         }
         let store = crate::install::tai::store::Store::system();
@@ -2206,8 +2252,7 @@ impl App {
         let AppState::Settings { nav, .. } = &self.state else { return };
         let index = nav.sub_index;
         let Some(name) = index.checked_sub(1).and_then(|i| self.tai.as_ref()?.profiles.get(i)).map(|p| p.name.clone()) else { return };
-        self.tai_armed = !self.tai_armed;
-        if self.tai_armed {
+        if !self.tai_arm(TaiArm::ProfileDelete) {
             return;
         }
         let result = crate::install::tai::profile::delete(std::path::Path::new(crate::install::tai::profile::PROFILE_DIR), &name);
@@ -2226,7 +2271,7 @@ impl App {
 
     /// □ on a saved profile: opens the keyboard with its current name.
     fn tai_profile_start_rename(&mut self) {
-        self.tai_armed = false;
+        self.tai_armed = None;
         self.profile_rename = self.focused_profile_name();
     }
 
@@ -2257,14 +2302,19 @@ impl App {
         self.refresh_tai();
     }
 
+    /// First press arms `action`; the same action again confirms (true). Any other action re-arms instead,
+    /// so "apply" armed by ✕ can never be confirmed by △ (delete), nor the other way round.
+    fn tai_arm(&mut self, action: TaiArm) -> bool {
+        arm_twice(&mut self.tai_armed, action)
+    }
+
     fn in_profiles(&self) -> bool {
         matches!(&self.state, AppState::Settings { nav, .. } if nav.sub == Some(ui::settings::SubPage::Profiles))
     }
 
     fn tai_restore(&mut self, index: usize) {
         let Some(backup) = self.tai.as_ref().and_then(|t| t.backups.get(index).cloned()) else { return };
-        self.tai_armed = !self.tai_armed;
-        if self.tai_armed {
+        if !self.tai_arm(TaiArm::Restore) {
             return;
         }
         let result = crate::install::tai::store::Store::system().restore(&backup);
@@ -2279,7 +2329,7 @@ impl App {
     fn leave_settings(&mut self) {
         self.purge_armed = false;
         self.reboot_armed = false;
-        self.tai_armed = false;
+        self.tai_armed = None;
         if let AppState::Settings { previous, nav } = &mut self.state {
             close_settings_sub(nav);
             let previous = std::mem::replace(previous.as_mut(), CatalogState::empty());
@@ -2562,6 +2612,11 @@ impl App {
             return Ok(());
         }
         if self.downloads_modal {
+            // Rows move between sections and drop out on their own: keep the cursor on a real row.
+            let rows = self.download_rows();
+            let last = rows.len().saturating_sub(1);
+            self.downloads_cursor = self.downloads_cursor.min(last);
+            let row = rows.get(self.downloads_cursor);
             match command {
                 AppCommand::CloseDownloads
                 | AppCommand::Input(InputCommand::Back) => {
@@ -2570,20 +2625,31 @@ impl App {
                 }
                 AppCommand::Input(InputCommand::MoveUp) => {
                     self.downloads_cursor = self.downloads_cursor.saturating_sub(1);
+                    self.cancel_armed_at = None;
                     self.audio.play(crate::audio::Sfx::Navigate);
                 }
                 AppCommand::Input(InputCommand::MoveDown) => {
-                    let last = crate::app::ui::downloads::grouped().len().saturating_sub(1);
                     self.downloads_cursor = (self.downloads_cursor + 1).min(last);
+                    self.cancel_armed_at = None;
                     self.audio.play(crate::audio::Sfx::Navigate);
                 }
-                AppCommand::DownloadsFocus(i) => self.downloads_cursor = i,
+                AppCommand::DownloadsFocus(i) => {
+                    self.downloads_cursor = i.min(last);
+                    self.cancel_armed_at = None;
+                }
                 AppCommand::Input(InputCommand::Confirm) | AppCommand::DownloadsAct(false) => {
                     use crate::app::ui::downloads::{self, Primary};
-                    match downloads::primary_at(self.downloads_cursor) {
+                    match row.map_or(Primary::Nothing, downloads::primary) {
                         Primary::Toggle => {
-                            downloads::act(self.downloads_cursor, false);
+                            if let Some(row) = row {
+                                downloads::act(row, false);
+                            }
                             self.audio.play(crate::audio::Sfx::Navigate);
+                        }
+                        Primary::ResumeQueue => {
+                            self.queue_held = false;
+                            self.advance_install_queue();
+                            self.audio.play(crate::audio::Sfx::Activation);
                         }
                         Primary::Launch(tid) => match crate::install::lifecycle::launch(&tid) {
                             Ok(()) => std::process::exit(0),
@@ -2607,14 +2673,29 @@ impl App {
                     }
                 }
                 AppCommand::FlipSortDirection | AppCommand::DownloadsAct(true) => {
-                    use crate::app::ui::downloads;
-                    // □ cancels a running row and removes a finished/failed one
-                    if downloads::grouped().get(self.downloads_cursor).is_some_and(|r| r.active) {
-                        downloads::act(self.downloads_cursor, true);
+                    use crate::app::ui::downloads::{self, AppJob};
+                    let Some(row) = row else { return Ok(()) };
+                    // □ cancels a running row (on the second press) and removes a finished/failed or queued one
+                    if row.active || row.app_job == Some(AppJob::Running) {
+                        if !self.cancel_armed() {
+                            self.cancel_armed_at = Some(std::time::Instant::now());
+                            return Ok(());
+                        }
+                        self.cancel_armed_at = None;
+                        if row.app_job.is_some() {
+                            return self.handle_command(AppCommand::CancelInstall);
+                        }
+                        downloads::act(row, true);
+                    } else if let Some(AppJob::Queued(i)) = row.app_job {
+                        self.install_queue.remove(i);
+                        if self.update_active {
+                            self.update_total = self.update_total.saturating_sub(1);
+                        }
+                        self.save_install_queue();
+                        self.downloads_cursor = self.downloads_cursor.min(last.saturating_sub(1));
                     } else {
-                        downloads::remove(self.downloads_cursor);
-                        let last = downloads::grouped().len().saturating_sub(1);
-                        self.downloads_cursor = self.downloads_cursor.min(last);
+                        downloads::remove(row);
+                        self.downloads_cursor = self.downloads_cursor.min(last.saturating_sub(1));
                     }
                     self.audio.play(crate::audio::Sfx::HideModal);
                 }
@@ -2677,21 +2758,6 @@ impl App {
                 }
                 if matches!(self.state, AppState::Detail { clash_prompt: Some(_), .. }) {
                     return self.handle_command(AppCommand::CancelClash);
-                }
-                if matches!(self.state, AppState::Detail { .. })
-                    && !self.update_active
-                    && self.install.as_ref().is_some_and(|job| job.progress.is_cancellable())
-                {
-                    if self.install.as_ref().is_some_and(|job| job.cancel.load(std::sync::atomic::Ordering::Relaxed)) {
-                        return Ok(());
-                    }
-                    // ○ means "back" everywhere else, so one press must not throw away a download.
-                    if !self.cancel_armed() {
-                        self.cancel_armed_at = Some(std::time::Instant::now());
-                        return Ok(());
-                    }
-                    self.cancel_armed_at = None;
-                    return self.handle_command(AppCommand::CancelInstall);
                 }
                 if let AppState::Detail { detail_focus, .. } = &mut self.state {
                     if *detail_focus != DetailFocus::Primary {
@@ -2888,6 +2954,17 @@ impl App {
                 }
             }
             AppCommand::FlipSortDirection if matches!(self.state, AppState::Detail { .. }) => {
+                // □ cancels this page's own running install (on the second press); ○ just leaves it running.
+                if let AppState::Detail { app, .. } = &self.state
+                    && let Some(job) = &self.install
+                    && job.app_id == app.id
+                    && job.progress.is_cancellable()
+                {
+                    if !job.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        return self.handle_command(AppCommand::RequestCancelInstall);
+                    }
+                    return Ok(());
+                }
                 return self.handle_command(AppCommand::TertiaryAction);
             }
             AppCommand::SecondaryAction
@@ -2952,12 +3029,11 @@ impl App {
             AppCommand::UninstallCurrent => {
                 let busy = self.install_busy() || self.uninstall_rx.is_some();
                 let installed = &self.installed;
-                if let AppState::Detail { app, uninstall_prompt, prompt_confirm_focused, lightbox: None, .. } = &mut self.state
+                if let AppState::Detail { app, uninstall_prompt, lightbox: None, .. } = &mut self.state
                     && !busy
                     && detail_actions::tertiary(app, installed.state(app)).is_some()
                 {
                     *uninstall_prompt = true;
-                    *prompt_confirm_focused = false;
                     self.audio.play(crate::audio::Sfx::ShowModal);
                 }
             }
@@ -3053,7 +3129,7 @@ impl App {
                 }
             }
             AppCommand::UpdateAll => {
-                if self.update_active || self.install_busy() {
+                if self.update_active {
                     return Ok(());
                 }
                 let AppState::Catalog(catalog) = &self.state else {
@@ -3074,12 +3150,18 @@ impl App {
                 if queue.is_empty() {
                     return Ok(());
                 }
-                self.update_total = queue.len();
+                // A finished job still on screen is not part of this batch.
+                if self.install.as_ref().is_some_and(|job| job.progress.is_finished()) {
+                    self.install = None;
+                }
+                for entry in queue {
+                    self.start_install(entry);
+                }
+                // The batch counts everything ahead of it in the queue too: "3/7" means 7 installs to go.
+                self.update_total = self.install_queue.len() + usize::from(self.install_busy());
                 self.update_done = 0;
                 self.update_failed = 0;
-                self.update_queue = queue;
                 self.update_active = true;
-                self.advance_update_queue();
             }
             AppCommand::ScreenshotStep(step) => {
                 if let AppState::Detail { lightbox: Some(index), app, .. } = &mut self.state {
@@ -3122,20 +3204,14 @@ impl App {
                     self.audio.play(crate::audio::Sfx::Activation);
                 }
             }
-            AppCommand::Input(direction @ (InputCommand::MoveLeft | InputCommand::MoveRight))
+            AppCommand::Input(InputCommand::MoveLeft | InputCommand::MoveRight)
                 if matches!(
                     &self.state,
                     AppState::Detail { uninstall_prompt: true, .. }
                         | AppState::Detail { clash_prompt: Some(_), .. }
                 ) =>
             {
-                if let AppState::Detail { prompt_confirm_focused, .. } = &mut self.state {
-                    let next = direction == InputCommand::MoveLeft;
-                    if *prompt_confirm_focused != next {
-                        *prompt_confirm_focused = next;
-                        self.audio.play(crate::audio::Sfx::Navigate);
-                    }
-                }
+                // ✕ confirms and ○ cancels: no cursor, so arrows must not move the page behind the prompt.
             }
             AppCommand::Input(direction @ (InputCommand::MoveUp | InputCommand::MoveDown))
                 if matches!(
@@ -3205,19 +3281,11 @@ impl App {
                         DataStep::Method => AppCommand::InstallAppOnly,
                     });
                 }
-                if let AppState::Detail { uninstall_prompt: true, prompt_confirm_focused, .. } = &self.state {
-                    return self.handle_command(if *prompt_confirm_focused {
-                        AppCommand::ConfirmUninstall
-                    } else {
-                        AppCommand::CancelUninstall
-                    });
+                if matches!(self.state, AppState::Detail { uninstall_prompt: true, .. }) {
+                    return self.handle_command(AppCommand::ConfirmUninstall);
                 }
-                if let AppState::Detail { clash_prompt: Some(_), prompt_confirm_focused, .. } = &self.state {
-                    return self.handle_command(if *prompt_confirm_focused {
-                        AppCommand::ConfirmClash
-                    } else {
-                        AppCommand::CancelClash
-                    });
+                if matches!(self.state, AppState::Detail { clash_prompt: Some(_), .. }) {
+                    return self.handle_command(AppCommand::ConfirmClash);
                 }
                 if let AppState::Detail { lightbox: None, app, detail_focus, previous, comments, verified_tab, .. } = &self.state {
                     match *detail_focus {
@@ -3338,6 +3406,10 @@ impl App {
                 if let AppState::Settings { nav, .. } = &mut self.state {
                     // Inside a list sub-page (plugins, backups) the index is the list item.
                     if nav.sub.is_some() {
+                        // A tap on another row must not confirm what was armed on the previous one.
+                        if nav.sub_index != row {
+                            self.tai_armed = None;
+                        }
                         nav.sub_index = row;
                     } else {
                         nav.rail = false;
@@ -3659,7 +3731,7 @@ impl App {
                     AppState::Settings { nav, .. } => {
                         self.purge_armed = false;
                         self.reboot_armed = false;
-                        self.tai_armed = false;
+                        self.tai_armed = None;
                         self.cache_notice = None;
                         let before = (nav.section, nav.row, nav.rail, nav.sub_index);
                         if nav.moving {
@@ -3746,9 +3818,6 @@ impl App {
                     catalog.apply_store_tab(tab, &self.installed);
                     self.audio.play(crate::audio::Sfx::TabTransition);
                 } else if matches!(self.state, AppState::Detail { .. }) {
-                    if self.navigation_locked() {
-                        return Ok(());
-                    }
                     let AppState::Detail { app, previous, .. } =
                         std::mem::replace(&mut self.state, AppState::Loading)
                     else {
@@ -3769,9 +3838,6 @@ impl App {
                 }
             }
             AppCommand::MoreByAuthor(author) => {
-                if self.navigation_locked() {
-                    return Ok(());
-                }
                 if let AppState::Detail { app, previous, .. } = &mut self.state {
                     if let Some(original) = previous.apps.iter_mut().find(|other| other.id == app.id) {
                         original.user_liked = app.user_liked;
@@ -3829,12 +3895,10 @@ impl App {
                 }
             }
             AppCommand::InstallCurrent => {
-                if let AppState::Detail { app, previous, data_prompt: false, clash_prompt, prompt_confirm_focused, .. } = &mut self.state
-                    && !self.install.as_ref().is_some_and(|job| !job.progress.is_finished())
+                if let AppState::Detail { app, previous, data_prompt: false, clash_prompt, .. } = &mut self.state
                     && let Some(other) = self.installed.title_clash(app, &previous.apps)
                 {
                     *clash_prompt = Some(other);
-                    *prompt_confirm_focused = false;
                     self.audio.play(crate::audio::Sfx::ShowModal);
                     return Ok(());
                 }
@@ -3867,10 +3931,7 @@ impl App {
                 }
             }
             AppCommand::InstallAppOnly => {
-                let busy = self.install.as_ref().is_some_and(|job| !job.progress.is_finished());
-                if let AppState::Detail { app, data_prompt, .. } = &mut self.state
-                    && !busy
-                {
+                if let AppState::Detail { app, data_prompt, .. } = &mut self.state {
                     *data_prompt = false;
                     let mut entry = app.clone();
                     entry.data_url = None;
@@ -3892,11 +3953,17 @@ impl App {
             AppCommand::SelfUpdate => {
                 return self.run_self_update();
             }
-            AppCommand::CancelInstall => {
-                if self.update_active {
-                    self.update_queue.clear();
-                    self.update_active = false;
+            AppCommand::RequestCancelInstall => {
+                // One press must not throw away a download: the first arms, the second cancels.
+                if !self.cancel_armed() {
+                    self.cancel_armed_at = Some(std::time::Instant::now());
+                    return Ok(());
                 }
+                self.cancel_armed_at = None;
+                return self.handle_command(AppCommand::CancelInstall);
+            }
+            // Only the running install: the queue moves on to the next one (Downloads removes queued ones).
+            AppCommand::CancelInstall => {
                 if let Some(job) = &self.install
                     && job.progress.is_cancellable()
                 {
@@ -3904,9 +3971,6 @@ impl App {
                 }
             }
             AppCommand::OpenDownloads => {
-                if self.navigation_locked() {
-                    return Ok(());
-                }
                 self.downloads_modal = true;
                 self.downloads_cursor = 0;
                 crate::app::ui::downloads::refresh();
@@ -3917,9 +3981,6 @@ impl App {
                 self.audio.play(crate::audio::Sfx::HideModal);
             }
             AppCommand::OpenSettings => {
-                if self.navigation_locked() {
-                    return Ok(());
-                }
                 let previous = match std::mem::replace(&mut self.state, AppState::Loading) {
                     AppState::Catalog(catalog) => Box::new(catalog),
                     AppState::Detail { previous, .. } => previous,
@@ -3943,7 +4004,7 @@ impl App {
                 // ○ backs out one level: a reorder in progress, an open choice list, then Settings itself.
                 self.purge_armed = false;
                 self.reboot_armed = false;
-                self.tai_armed = false;
+                self.tai_armed = None;
                 if let AppState::Settings { nav, .. } = &mut self.state {
                     if nav.moving {
                         nav.moving = false;
@@ -3969,6 +4030,11 @@ impl App {
             AppCommand::ToggleInstallNotifications => {
                 self.install_notifications = !self.install_notifications;
                 data::settings::set_install_notifications(self.install_notifications);
+            }
+            AppCommand::ToggleReduceMotion => {
+                let enabled = !ui::theme::reduce_motion();
+                ui::theme::set_reduce_motion(enabled);
+                data::settings::set_reduce_motion(enabled);
             }
             AppCommand::ToggleSoundEffects => {
                 let enabled = !self.audio.is_enabled();
@@ -4242,11 +4308,10 @@ impl App {
         }
         self.handle_command(AppCommand::InstallCurrent)
     }
+    /// Installs the open page's app, or queues it behind the running install.
     fn install_current(&mut self) {
-        let busy = self.install.as_ref().is_some_and(|job| !job.progress.is_finished());
         if let AppState::Detail { app, data_prompt, data_language, data_step, .. } =
             &mut self.state
-            && !busy
             && app.data_url.is_some()
             && !*data_prompt
         {
@@ -4256,16 +4321,28 @@ impl App {
             self.audio.play(crate::audio::Sfx::ShowModal);
             return;
         }
-        if let AppState::Detail { app, data_language, .. } = &self.state
-            && !busy
-        {
+        if let AppState::Detail { app, data_language, .. } = &self.state {
             let entry = data::with_data_language(app, *data_language);
             if crate::install::space_shortfall(&entry).is_none() {
                 self.start_install(entry);
             }
         }
     }
+    /// Starts `entry` now, or queues it while another install runs (once: a second press is a no-op).
     fn start_install(&mut self, entry: AppEntry) {
+        if self.install_busy() {
+            let key = crate::install::installed::index_key(&entry);
+            let running = self.install.as_ref().is_some_and(|job| job.app_id_title == key);
+            if !running && !self.install_queue.iter().any(|q| crate::install::installed::index_key(q) == key) {
+                self.install_queue.push_back(entry);
+                self.audio.play(crate::audio::Sfx::Activation);
+            }
+            if let AppState::Detail { data_prompt, .. } = &mut self.state {
+                *data_prompt = false;
+            }
+            return;
+        }
+        let queued_entry = Some(entry.clone());
         let app_id = entry.id.clone();
         let app_id_title = crate::install::installed::index_key(&entry);
         let title = entry.name.clone();
@@ -4282,6 +4359,7 @@ impl App {
             progress,
             rx,
             cancel,
+            queued_entry,
         });
         self.report_notice = None;
         self.audio.play(crate::audio::Sfx::Launch);
@@ -4307,25 +4385,55 @@ impl App {
                 self.open_entry(entry.clone(), None);
             }
             self.start_install(entry);
+            if let Some(job) = &mut self.install {
+                job.queued_entry = None;
+            }
         }
     }
-    fn advance_update_queue(&mut self) {
-        if !self.update_active {
+    /// What is left to do (the running install first), written only when it changed.
+    fn save_install_queue(&mut self) {
+        let running = self.install.as_ref().filter(|job| !job.progress.is_finished()).and_then(|job| job.queued_entry.as_ref());
+        let pending: Vec<&AppEntry> = running.into_iter().chain(&self.install_queue).collect();
+        let ids: Vec<String> = pending.iter().map(|e| e.id.clone()).collect();
+        if ids != self.queue_saved {
+            install_queue::save(&pending.into_iter().cloned().collect::<Vec<_>>());
+            self.queue_saved = ids;
+        }
+    }
+    /// Rows for the Downloads modal: the app's own installs, then the plugin's.
+    pub fn download_rows(&self) -> Vec<crate::app::ui::downloads::BgDownloadRow> {
+        use crate::app::ui::downloads::{self, AppJob};
+        let running = self.install.as_ref().filter(|job| !job.progress.is_finished());
+        running
+            .map(|job| downloads::app_row(AppJob::Running, &job.title, Some(&job.progress), false))
+            .into_iter()
+            .chain(self.install_queue.iter().enumerate().map(|(i, e)| {
+                downloads::app_row(AppJob::Queued(i), &e.name, None, self.queue_held)
+            }))
+            .chain(downloads::grouped())
+            .collect()
+    }
+    /// The page's app is waiting in the install queue.
+    pub fn is_queued(&self, entry: &AppEntry) -> bool {
+        self.install_queue.iter().any(|q| q.id == entry.id)
+    }
+    /// Starts the next queued install once the running one has finished.
+    fn advance_install_queue(&mut self) {
+        if self.install_busy() || (self.queue_held && !self.install_queue.is_empty()) {
             return;
         }
-        if let Some(job) = &self.install {
-            if !job.progress.is_finished() {
-                return;
-            }
+        self.queue_held = false;
+        if self.update_active
+            && let Some(job) = self.install.take()
+        {
             match &job.progress {
                 crate::install::Progress::Failed(_) => self.update_failed += 1,
                 _ => self.update_done += 1,
             }
-            self.install = None;
         }
-        if let Some(next) = self.update_queue.pop_front() {
+        if let Some(next) = self.install_queue.pop_front() {
             self.start_install(next);
-        } else {
+        } else if self.update_active {
             self.update_active = false;
             self.needs_installed_rescan = true;
             crate::install::notify::updates_finished(
@@ -4385,7 +4493,6 @@ impl App {
             data_step: DataStep::Choice,
             uninstall_prompt: false,
             clash_prompt: None,
-            prompt_confirm_focused: false,
             lightbox: None,
             detail_focus: DetailFocus::Primary,
             verified_tab: false,
@@ -4443,7 +4550,6 @@ impl App {
             data_step: DataStep::Choice,
             uninstall_prompt: false,
             clash_prompt: None,
-            prompt_confirm_focused: false,
             lightbox: None,
             detail_focus: DetailFocus::Primary,
             verified_tab: false,
@@ -4463,9 +4569,6 @@ impl App {
         }
     }
     fn back_to_catalog(&mut self) {
-        if self.navigation_locked() {
-            return;
-        }
         if let AppState::Detail { lightbox: Some(_), .. } = &self.state {
             if let AppState::Detail { lightbox, .. } = &mut self.state {
                 *lightbox = None;

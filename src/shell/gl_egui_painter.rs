@@ -418,13 +418,18 @@ impl GlEguiPainter {
                     GL_DYNAMIC_DRAW,
                 );
             }
+            // Covers switch texture under the same clip: vitaGL redoes its scissor pass on every glScissor.
+            let mut last_clip = None;
             for range in &draw_ranges {
                 let gl_texture = range
                     .texture_id
                     .and_then(|id| self.textures.get(&id))
                     .map(|t| t.texture)
                     .unwrap_or(self.white_texture);
-                self.apply_scissor(range.clip);
+                if last_clip != Some(range.clip) {
+                    self.apply_scissor(range.clip);
+                    last_clip = Some(range.clip);
+                }
                 unsafe {
                     glBindTexture(GL_TEXTURE_2D, gl_texture);
                     glDrawElements(
@@ -1028,8 +1033,11 @@ impl GlEguiPainter {
                 out.extend_from_slice(bytes);
             }
             egui::ImageData::Font(image) => {
-                for pixel in image.srgba_pixels(None) {
-                    out.extend_from_slice(&pixel.to_array());
+                // srgba_pixels does a powf per texel; the A9 feels that each time the atlas grows.
+                let lut = font_coverage_lut();
+                for &coverage in &image.pixels {
+                    let value = lut[(coverage.clamp(0.0, 1.0) * (FONT_LUT_STEPS - 1) as f32).round() as usize];
+                    out.extend_from_slice(&[value; 4]);
                 }
             }
         }
@@ -1216,6 +1224,23 @@ fn create_empty_texture(width: u32, height: u32) -> Result<GLuint> {
         }
         Ok(id)
     }
+}
+
+/// Fine enough that the steep low end of egui's coverage gamma (0.55) stays within a level or two.
+const FONT_LUT_STEPS: usize = 4096;
+
+/// egui's coverage → premultiplied white texel, the same math as `FontImage::srgba_pixels(None)`.
+fn font_coverage_lut() -> &'static [u8; FONT_LUT_STEPS] {
+    static LUT: std::sync::OnceLock<[u8; FONT_LUT_STEPS]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let last = (FONT_LUT_STEPS - 1) as f32;
+        let image = egui::FontImage { size: [FONT_LUT_STEPS, 1], pixels: (0..FONT_LUT_STEPS).map(|i| i as f32 / last).collect() };
+        let mut lut = [0u8; FONT_LUT_STEPS];
+        for (slot, pixel) in lut.iter_mut().zip(image.srgba_pixels(None)) {
+            *slot = pixel.a();
+        }
+        lut
+    })
 }
 
 fn upload_texture_region(

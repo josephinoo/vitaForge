@@ -193,9 +193,6 @@ impl Language {
     pub fn installed_version(self) -> &'static str {
         self.strings(|s| s.installed_version)
     }
-    pub fn install_in_progress(self) -> &'static str {
-        self.strings(|s| s.install_in_progress)
-    }
     pub fn plugin_manual_note(self) -> &'static str {
         self.strings(|s| s.plugin_manual_note)
     }
@@ -846,7 +843,6 @@ struct LocalizedStrings {
     installed: &'static str,
     update_available: &'static str,
     installed_version: &'static str,
-    install_in_progress: &'static str,
     plugin_manual_note: &'static str,
     notify_restart_manual: &'static str,
     open_btn: &'static str,
@@ -1042,7 +1038,6 @@ impl LocalizedStrings {
             installed: r("installed-label"),
             update_available: r("update-available"),
             installed_version: r("installed-version-label"),
-            install_in_progress: r("install-in-progress"),
             plugin_manual_note: r("plugin-manual-note"),
             notify_restart_manual: r("notify-restart-manual"),
             open_btn: r("open-btn"),

@@ -116,6 +116,48 @@ pub struct BgDownloadRow {
     pub tone: Tone,
     /// Bytes per second, smoothed; only while bytes are moving.
     pub speed: Option<u64>,
+    /// An install VitaForge runs itself (not the plugin): the running one or a queued one.
+    pub app_job: Option<AppJob>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AppJob {
+    Running,
+    /// Index in the app's install queue.
+    Queued(usize),
+}
+
+/// A row for an install VitaForge runs itself; `held` = left from last time, waiting for ✕.
+pub fn app_row(job: AppJob, title: &str, progress: Option<&crate::install::Progress>, held: bool) -> BgDownloadRow {
+    use crate::install::Progress;
+    let (phase, section, tone) = match (job, progress) {
+        (AppJob::Queued(_), _) if held => ("dl-phase-paused", Section::Queued, Tone::Paused),
+        (AppJob::Queued(_), _) => ("dl-phase-queued", Section::Queued, Tone::Busy),
+        (AppJob::Running, Some(Progress::Downloading { .. } | Progress::DownloadingData { .. } | Progress::Resolving)) => {
+            ("dl-phase-downloading", Section::Active, Tone::Busy)
+        }
+        (AppJob::Running, Some(Progress::Finishing { .. })) => ("dl-phase-finishing", Section::Active, Tone::Busy),
+        (AppJob::Running, _) => ("dl-phase-installing", Section::Active, Tone::Busy),
+    };
+    BgDownloadRow {
+        key: format!("app:{title}"),
+        id: None,
+        title: title.to_owned(),
+        phase,
+        fraction: progress.and_then(|p| p.fraction()),
+        done_bytes: 0,
+        total_bytes: 0,
+        detail: String::new(),
+        active: false,
+        paused: held,
+        ready_vpk: None,
+        launch: None,
+        folder: None,
+        section,
+        tone,
+        speed: None,
+        app_job: Some(job),
+    }
 }
 
 /// Collects a snapshot of the plugin queue (`ux0:data/vitaforge/bg`) joined with live native
@@ -231,6 +273,7 @@ pub fn snapshot() -> Vec<BgDownloadRow> {
             section,
             tone,
             speed: None,
+            app_job: None,
         });
     }
 
@@ -264,6 +307,7 @@ pub fn snapshot() -> Vec<BgDownloadRow> {
             section,
             tone,
             speed: None,
+            app_job: None,
         });
     }
     let rank = |s: Section| s as u8;
@@ -382,6 +426,8 @@ pub fn refresh() {
 pub enum Primary {
     /// Pause or resume (handled by `act`).
     Toggle,
+    /// Start the install queue left from last time.
+    ResumeQueue,
     Launch(String),
     Retry(String),
     Nothing,
@@ -389,6 +435,7 @@ pub enum Primary {
 
 pub fn primary(row: &BgDownloadRow) -> Primary {
     match (&row.id, &row.launch) {
+        _ if row.app_job.is_some() => if row.paused { Primary::ResumeQueue } else { Primary::Nothing },
         _ if row.active => Primary::Toggle,
         (_, Some(tid)) => Primary::Launch(tid.clone()),
         (Some(id), None) if row.tone == Tone::Bad || row.phase == "dl-phase-cancelled" => Primary::Retry(id.clone()),
@@ -396,15 +443,8 @@ pub fn primary(row: &BgDownloadRow) -> Primary {
     }
 }
 
-/// ✕ on the row at `cursor`.
-pub fn primary_at(cursor: usize) -> Primary {
-    grouped().get(cursor).map_or(Primary::Nothing, primary)
-}
-
-/// Pause/resume (✕) or cancel (□) the row at `cursor`.
-pub fn act(cursor: usize, cancel: bool) {
-    let rows = grouped();
-    let Some(row) = rows.get(cursor) else { return };
+/// Pause/resume (✕) or cancel (□) a plugin row.
+pub fn act(row: &BgDownloadRow, cancel: bool) {
     let (Some(id), true) = (row.id.as_deref(), row.active) else { return };
     let act = if cancel {
         Control::Cancel
@@ -432,10 +472,8 @@ fn remove_row(row: &BgDownloadRow) {
 }
 
 /// □ on a finished/failed row.
-pub fn remove(cursor: usize) {
-    if let Some(row) = grouped().get(cursor) {
-        remove_row(row);
-    }
+pub fn remove(row: &BgDownloadRow) {
+    remove_row(row);
     refresh();
 }
 
@@ -615,26 +653,9 @@ fn plugin_badge(ui: &mut egui::Ui, lang: Language) {
     ui.painter().galley(egui::pos2(rect.left() + 19.0, rect.center().y - galley.size().y / 2.0), galley, color);
 }
 
-/// Renders the Background Downloads Manager inside a Settings subpage.
-pub fn render(ui: &mut egui::Ui, lang: Language) {
-    ui.horizontal(|ui| {
-        plugin_badge(ui, lang);
-        ui.add_space(8.0);
-        if ui.button(lang.tr("dl-clear")).clicked() {
-            clear_finished();
-        }
-    });
-    ui.add_space(8.0);
-    let rows = grouped();
-    if rows.is_empty() {
-        empty_state(ui, lang);
-    } else {
-        render_list(ui, lang, &rows, None, &mut Vec::new());
-    }
-}
-
 /// Centered glass modal: active downloads, what's up next, and recent results.
-pub fn modal(ctx: &egui::Context, lang: Language, cursor: usize, commands: &mut Vec<crate::input::AppCommand>) {
+/// `rows`: the app's own installs first, then `grouped()`.
+pub fn modal(ctx: &egui::Context, lang: Language, rows: &[BgDownloadRow], cursor: usize, cancel_armed: bool, commands: &mut Vec<crate::input::AppCommand>) {
     use crate::app::ui::detail::prompt_chip;
     use crate::input::AppCommand;
     ctx.request_repaint_after(Duration::from_secs(1));
@@ -649,7 +670,6 @@ pub fn modal(ctx: &egui::Context, lang: Language, cursor: usize, commands: &mut 
                 commands.push(AppCommand::CloseDownloads);
             }
         });
-    let rows = grouped();
     let cursor = cursor.min(rows.len().saturating_sub(1));
     egui::Area::new(egui::Id::new("downloads_modal"))
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
@@ -696,7 +716,7 @@ pub fn modal(ctx: &egui::Context, lang: Language, cursor: usize, commands: &mut 
                             if rows.is_empty() {
                                 empty_state(ui, lang);
                             } else {
-                                render_list(ui, lang, &rows, Some(cursor), commands);
+                                render_list(ui, lang, rows, Some(cursor), commands);
                             }
                         });
                     ui.add_space(8.0);
@@ -707,6 +727,7 @@ pub fn modal(ctx: &egui::Context, lang: Language, cursor: usize, commands: &mut 
                             let cross = match primary(row) {
                                 Primary::Toggle if row.paused => Some("dl-resume"),
                                 Primary::Toggle => Some("dl-pause"),
+                                Primary::ResumeQueue => Some("dl-resume"),
                                 Primary::Launch(_) => Some("dl-open"),
                                 Primary::Retry(_) => Some("dl-retry"),
                                 Primary::Nothing => None,
@@ -716,10 +737,14 @@ pub fn modal(ctx: &egui::Context, lang: Language, cursor: usize, commands: &mut 
                             {
                                 commands.push(AppCommand::DownloadsAct(false));
                             }
-                            let square = if row.active { "dl-cancel" } else { "dl-remove" };
+                            let square = match (row.active || row.app_job == Some(AppJob::Running), cancel_armed) {
+                                (true, true) => lang.cancel_confirm().to_owned(),
+                                (true, false) => lang.tr("dl-cancel"),
+                                (false, _) => lang.tr("dl-remove"),
+                            };
                             // another app's LiveArea card: nothing of ours to remove unless it failed
-                            let foreign = row.id.is_none() && row.tone != Tone::Bad;
-                            if !foreign && prompt_chip(ui, Glyph::Square, &lang.tr(square), false) {
+                            let foreign = row.id.is_none() && row.app_job.is_none() && row.tone != Tone::Bad;
+                            if !foreign && prompt_chip(ui, Glyph::Square, &square, false) {
                                 commands.push(AppCommand::DownloadsAct(true));
                             }
                         }
@@ -760,6 +785,7 @@ mod tests {
             section: Section::Recent,
             tone,
             speed: None,
+            app_job: None,
         }
     }
 
@@ -800,6 +826,7 @@ mod tests {
             section: Section::Active,
             tone: Tone::Busy,
             speed: None,
+            app_job: None,
         }
     }
 

@@ -743,8 +743,45 @@ pub fn sync_visuals(ctx: &egui::Context) {
     if APPLIED.swap(active, Ordering::Relaxed) != active {
         apply_visuals(ctx);
     }
+    let reduce = reduce_motion();
+    if MOTION_APPLIED.swap(u8::from(reduce), Ordering::Relaxed) != u8::from(reduce) {
+        ctx.style_mut(|style| style.animation_time = if reduce { 0.0 } else { ANIMATION_TIME });
+    }
 }
 
+static REDUCE_MOTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `reduce_motion` value egui's style was last built for (`u8::MAX`: never).
+static MOTION_APPLIED: AtomicU8 = AtomicU8::new(u8::MAX);
+
+/// "Reduce motion" setting: no looping effects, no entrance animations.
+pub fn reduce_motion() -> bool {
+    REDUCE_MOTION.load(Ordering::Relaxed)
+}
+
+pub fn set_reduce_motion(on: bool) {
+    REDUCE_MOTION.store(on, Ordering::Relaxed);
+}
+
+/// Time-driven effects (focus halo, Home carousel) run for this long after the last input.
+pub const LIVELY_AFTER_INPUT: std::time::Duration = std::time::Duration::from_secs(10);
+const LIVELY_FRAME_TIME: std::time::Duration = std::time::Duration::from_millis(33);
+const LIVELY_KEY: &str = "lively";
+
+pub fn set_lively(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(LIVELY_KEY), on));
+}
+
+/// Whether a time-driven effect may move this frame; if so, asks for the next frame (~30 fps).
+/// Only screens that show such an effect pay for those frames.
+pub fn keep_alive(ctx: &egui::Context) -> bool {
+    let on = !reduce_motion() && ctx.data(|d| d.get_temp::<bool>(egui::Id::new(LIVELY_KEY))).unwrap_or(false);
+    if on {
+        ctx.request_repaint_after(LIVELY_FRAME_TIME);
+    }
+    on
+}
+
+const ANIMATION_TIME: f32 = 0.12;
 pub const GLASS_ALPHA: f32 = 0.88;
 pub const FONT_MICRO: f32 = 12.0;
 pub const FONT_SMALL: f32 = 13.0;
@@ -803,14 +840,28 @@ pub fn dim(color: egui::Color32, focused: bool) -> egui::Color32 {
     if focused { color } else { color.gamma_multiply(0.45) }
 }
 
-/// Faint white wash behind an unfocused button or the active list item.
-pub const WASH: egui::Color32 = glow(0xffffff, 0x1a);
+/// Faint wash behind an unfocused button or the focused list item: white on dark themes,
+/// the text color on light ones (a white wash vanishes on a light background).
+pub fn wash() -> egui::Color32 {
+    if active_theme().is_light() { pal().text.gamma_multiply(0.12) } else { glow(0xffffff, 0x1a) }
+}
 
-/// PS5 button: solid white when focused, a faint wash otherwise. Returns the text color to use.
+/// PS5 button: solid when focused, a faint wash otherwise. Returns the text color to use.
+/// Dark themes: a white pill; light themes: a text-colored one, so it still stands out.
 pub fn focus_pill(painter: &egui::Painter, rect: egui::Rect, focused: bool) -> egui::Color32 {
-    let (fill, text) = if focused { (egui::Color32::WHITE, rgb(0x121314)) } else { (WASH, pal().text) };
+    let (fill, text) = match (focused, active_theme().is_light()) {
+        (true, false) => (egui::Color32::WHITE, rgb(0x121314)),
+        (true, true) => (pal().text, pal().bg_deep),
+        (false, _) => (wash(), pal().text),
+    };
     painter.rect_filled(rect, rect.height() / 2.0, fill);
     text
+}
+
+/// Click response for a drawn control whose visible `rect` is shorter than a finger.
+pub fn touch_target(ui: &egui::Ui, rect: egui::Rect, id: egui::Id) -> egui::Response {
+    let grow = ((TOUCH_MIN - rect.height()) / 2.0).max(0.0);
+    ui.interact(rect.expand2(egui::vec2(0.0, grow)), id, egui::Sense::click())
 }
 
 pub fn glass(color: egui::Color32) -> egui::Color32 {
@@ -845,6 +896,8 @@ pub const SIDEBAR_ROW_HEIGHT: f32 = 34.0;
 pub const HEADER_HEIGHT: f32 = 44.0;
 pub const TAB_PILL_HEIGHT: f32 = 34.0;
 pub const FOCUS_STROKE: f32 = 2.5;
+/// Shortest a tap target may be; smaller chips keep their look and only grow the area that takes the touch.
+pub const TOUCH_MIN: f32 = 40.0;
 pub const SCROLLBAR_RESERVE: f32 = 6.0;
 pub const PRESS_SHRINK: f32 = 1.5;
 pub const SELECT_SCALE: f32 = 1.02;
@@ -884,7 +937,7 @@ pub fn apply_theme(ctx: &egui::Context) {
     style.interaction.interact_radius = 8.0;
     // A finger drag must scroll, not highlight text.
     style.interaction.selectable_labels = false;
-    style.animation_time = 0.12;
+    style.animation_time = ANIMATION_TIME;
     style.scroll_animation = egui::style::ScrollAnimation::duration(0.08);
     ctx.set_style(style);
     apply_visuals(ctx);

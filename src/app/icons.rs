@@ -312,7 +312,8 @@ impl IconCache {
     pub fn repaint_delay(&self, url: &str, max_side: u32) -> Option<Duration> {
         let entries = lock(&self.entries);
         match entries.get(&max_side).and_then(|bucket| bucket.get(url)) {
-            Some(IconState::Loading) => Some(Duration::ZERO),
+            // The load task asks for a frame itself when it lands (see get_sized).
+            Some(IconState::Loading) => None,
             Some(IconState::Throttled { until, .. }) => {
                 Some(until.saturating_duration_since(Instant::now()))
             }

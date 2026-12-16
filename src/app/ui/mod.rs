@@ -40,6 +40,7 @@ pub(crate) enum UpdateAllUi {
 
 pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
     theme::sync_visuals(ctx);
+    theme::set_lively(ctx, app.last_input_at.elapsed() < theme::LIVELY_AFTER_INPUT);
     if let (Some(screen), Some(client)) = (&app.chat, &app.chat_client)
         && !app.self_update_prompt
     {
@@ -75,7 +76,6 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
             data_step,
             uninstall_prompt,
             clash_prompt,
-            prompt_confirm_focused,
             detail_focus,
             verified_tab,
             previous,
@@ -86,6 +86,7 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
                 .as_ref()
                 .filter(|job| job.app_id == entry.id)
                 .map(|job| shown_progress(job).clone())
+                .or_else(|| app.is_queued(entry).then_some(crate::install::Progress::Queued))
                 // a background job for this title shows on the same button, so it no longer reads "Install"
                 .or_else(|| {
                     downloads::in_flight(&entry.name).map(|row| {
@@ -126,7 +127,6 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
                 entry,
                 progress.as_ref(),
                 foreground,
-                app.navigation_locked(),
                 app.cancel_armed(),
                 *scroll_delta,
                 comments,
@@ -153,7 +153,7 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
                 app.is_dimmed(),
             );
             if let Some(other) = clash_prompt {
-                detail::clash_modal(ctx, app.lang, other, *prompt_confirm_focused, &mut commands);
+                detail::clash_modal(ctx, app.lang, other, &mut commands);
             }
             commands
         }
@@ -197,7 +197,7 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
         filter_picker_modal(ctx, app, picker, &mut commands);
     }
     if app.downloads_modal {
-        downloads::modal(ctx, app.lang, app.downloads_cursor, &mut commands);
+        downloads::modal(ctx, app.lang, &app.download_rows(), app.downloads_cursor, app.cancel_armed(), &mut commands);
     }
     if app.bg_plugin_prompt.is_some() {
         bg_plugin_modal(ctx, app.lang, crate::install::bg_plugin::status(), &mut commands);
@@ -577,7 +577,11 @@ fn catalog_screen(
         ]
     };
     if !picking && !self_update_prompt && !settings_open && home {
-        hints.retain(|(glyph, _)| !matches!(glyph, Glyph::Triangle | Glyph::Square));
+        // Home has no filters or sorting: △ does nothing and □ opens Search (app/mod.rs).
+        hints.retain(|(glyph, _)| *glyph != Glyph::Triangle);
+        for hint in hints.iter_mut().filter(|(glyph, _)| *glyph == Glyph::Square) {
+            hint.1 = lang.tab_search();
+        }
     }
     if !picking && !self_update_prompt && !settings_open && !can_go_back {
         hints.retain(|(glyph, _)| *glyph != Glyph::Circle);

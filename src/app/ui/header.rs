@@ -145,7 +145,7 @@ fn status_bar(ctx: &egui::Context, lang: Language, update_all: &crate::app::ui::
             egui::pos2(left + 10.0, middle),
             egui::Align2::LEFT_CENTER,
             format!("{} {label}", lang.update()),
-            font(11.0),
+            font(FONT_MICRO),
             pal().warning,
         );
     }
@@ -169,7 +169,7 @@ fn status_bar(ctx: &egui::Context, lang: Language, update_all: &crate::app::ui::
             egui::pos2(body.left() - 4.0, middle),
             egui::Align2::RIGHT_CENTER,
             format!("{percent}%"),
-            font(11.0),
+            font(FONT_MICRO),
             color,
         );
         right = pct_rect.left() - 8.0;
@@ -184,5 +184,5 @@ fn status_bar(ctx: &egui::Context, lang: Language, update_all: &crate::app::ui::
             stamp = format!("{weekday}, {day} {month}  {stamp}");
         }
     }
-    painter.text(egui::pos2(right, middle), egui::Align2::RIGHT_CENTER, stamp, font(11.0), pal().text);
+    painter.text(egui::pos2(right, middle), egui::Align2::RIGHT_CENTER, stamp, font(FONT_MICRO), pal().text);
 }
