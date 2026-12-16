@@ -249,6 +249,7 @@ pub struct App {
     pub news_view: Option<NewsView>,
     /// Which urgent item the pop-up shows; ✕ closes it until the app opens again.
     pub urgent_cursor: usize,
+    pub urgent_scroll: f32,
     urgent_closed: bool,
     /// Log out is the one account action you can't undo from the console: ✕ twice.
     pub logout_armed: bool,
@@ -376,6 +377,7 @@ impl App {
             news_seen: data::news::Seen::load(),
             news_view: None,
             urgent_cursor: 0,
+            urgent_scroll: 0.0,
             urgent_closed: false,
             logout_armed: false,
             settings_return: None,
@@ -1953,37 +1955,20 @@ impl App {
                     }
                     AppState::Catalog(catalog) => {
                         if let FocusPane::HomeLead(lead) = catalog.focus_pane {
-                            let has_updates = self.installed.counts().1 > 0;
-                            let has_news = !self.news.is_empty();
+                            use HomeLeadFocus::*;
+                            // the side cards are a fixed 2x2: Library Downloads / Updates News
                             let next = match (lead, direction) {
-                                (HomeLeadFocus::Banner, InputCommand::MoveRight) => Some(FocusPane::HomeLead(
-                                    if has_updates { HomeLeadFocus::Updates } else { HomeLeadFocus::Library },
-                                )),
-                                (HomeLeadFocus::Updates, InputCommand::MoveLeft)
-                                | (HomeLeadFocus::Library, InputCommand::MoveLeft)
-                                | (HomeLeadFocus::Downloads, InputCommand::MoveLeft)
-                                | (HomeLeadFocus::News, InputCommand::MoveLeft) => {
-                                    Some(FocusPane::HomeLead(HomeLeadFocus::Banner))
-                                }
-                                (HomeLeadFocus::Updates, InputCommand::MoveDown) => {
-                                    Some(FocusPane::HomeLead(HomeLeadFocus::Library))
-                                }
-                                (HomeLeadFocus::Library, InputCommand::MoveUp) if has_updates => {
-                                    Some(FocusPane::HomeLead(HomeLeadFocus::Updates))
-                                }
-                                (HomeLeadFocus::Library, InputCommand::MoveDown) => {
-                                    Some(FocusPane::HomeLead(HomeLeadFocus::Downloads))
-                                }
-                                (HomeLeadFocus::Downloads, InputCommand::MoveUp) => {
-                                    Some(FocusPane::HomeLead(HomeLeadFocus::Library))
-                                }
-                                (HomeLeadFocus::Downloads, InputCommand::MoveDown) if has_news => {
-                                    Some(FocusPane::HomeLead(HomeLeadFocus::News))
-                                }
-                                (HomeLeadFocus::News, InputCommand::MoveUp) => {
-                                    Some(FocusPane::HomeLead(HomeLeadFocus::Downloads))
-                                }
-                                (HomeLeadFocus::Banner | HomeLeadFocus::Downloads | HomeLeadFocus::News, InputCommand::MoveDown)
+                                (Banner, InputCommand::MoveRight) => Some(FocusPane::HomeLead(Library)),
+                                (Library | Updates, InputCommand::MoveLeft) => Some(FocusPane::HomeLead(Banner)),
+                                (Library, InputCommand::MoveRight) => Some(FocusPane::HomeLead(Downloads)),
+                                (Downloads, InputCommand::MoveLeft) => Some(FocusPane::HomeLead(Library)),
+                                (Updates, InputCommand::MoveRight) => Some(FocusPane::HomeLead(News)),
+                                (News, InputCommand::MoveLeft) => Some(FocusPane::HomeLead(Updates)),
+                                (Library, InputCommand::MoveDown) => Some(FocusPane::HomeLead(Updates)),
+                                (Downloads, InputCommand::MoveDown) => Some(FocusPane::HomeLead(News)),
+                                (Updates, InputCommand::MoveUp) => Some(FocusPane::HomeLead(Library)),
+                                (News, InputCommand::MoveUp) => Some(FocusPane::HomeLead(Downloads)),
+                                (Banner | Updates | News, InputCommand::MoveDown)
                                     if !catalog.filtered_indices.is_empty() =>
                                 {
                                     catalog.selection_active = true;
@@ -2033,7 +2018,7 @@ impl App {
                             let col = catalog.selected % grid_columns;
                             let lead = if col + 1 == grid_columns {
                                 // the column's bottom tile
-                                if self.news.is_empty() { HomeLeadFocus::Downloads } else { HomeLeadFocus::News }
+                                HomeLeadFocus::News
                             } else {
                                 HomeLeadFocus::Banner
                             };

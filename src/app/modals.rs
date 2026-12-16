@@ -77,11 +77,16 @@ impl App {
                 self.news_seen.save(&self.news);
                 self.audio.play(crate::audio::Sfx::HideModal);
             }
+            AppCommand::Input(direction @ (InputCommand::MoveUp | InputCommand::MoveDown)) => {
+                let step = if direction == InputCommand::MoveUp { -NEWS_SCROLL_STEP } else { NEWS_SCROLL_STEP };
+                self.urgent_scroll = (self.urgent_scroll + step).clamp(0.0, crate::app::ui::news::max_scroll());
+            }
             AppCommand::Input(step @ (InputCommand::MoveLeft | InputCommand::MoveRight | InputCommand::CategoryPrev | InputCommand::CategoryNext))
                 if urgent.len() > 1 =>
             {
                 let forward = matches!(step, InputCommand::MoveRight | InputCommand::CategoryNext);
                 self.urgent_cursor = ring_step(self.urgent_cursor, urgent.len(), forward);
+                self.urgent_scroll = 0.0;
                 self.audio.play(crate::audio::Sfx::Navigate);
             }
             _ => {}

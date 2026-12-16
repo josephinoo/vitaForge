@@ -204,7 +204,7 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
         news::news_modal(ctx, app.lang, &app.news, &app.news_seen.read, view, &mut commands);
     }
     if app.urgent_open() {
-        news::urgent_modal(ctx, app.lang, &app.urgent_items(), app.urgent_cursor, &mut commands);
+        news::urgent_modal(ctx, app.lang, &app.urgent_items(), app.urgent_cursor, app.urgent_scroll, &mut commands);
     }
     if app.news_loading() {
         // the answer is polled in tick: keep a slow frame coming until it lands

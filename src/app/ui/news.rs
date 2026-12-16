@@ -78,15 +78,22 @@ fn heading(ui: &mut egui::Ui, item: &Shown, lang: Language) {
 }
 
 /// Urgent pop-up: ✕ close (back next time the app opens), △ never again, ←/→ between several.
-pub fn urgent_modal(ctx: &egui::Context, lang: Language, items: &[&Shown], cursor: usize, commands: &mut Vec<AppCommand>) {
+pub fn urgent_modal(ctx: &egui::Context, lang: Language, items: &[&Shown], cursor: usize, scroll: f32, commands: &mut Vec<AppCommand>) {
     let Some(item) = items.get(cursor.min(items.len().saturating_sub(1))) else { return };
     scrim(ctx, "urgent_news_scrim", commands);
     card(ctx, "urgent_news", pal().danger, 520.0, |ui| {
         heading(ui, item, lang);
         ui.add_space(8.0);
-        egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
-            ui.label(egui::RichText::new(&item.body).size(FONT_BODY).color(pal().text_dim));
-        });
+        let output = egui::ScrollArea::vertical()
+            .id_salt(("urgent_body", cursor))
+            .max_height(200.0)
+            .vertical_scroll_offset(scroll)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(egui::RichText::new(&item.body).size(FONT_BODY).color(pal().text_dim));
+            });
+        let max = (output.content_size.y - output.inner_rect.height()).max(0.0);
+        MAX_SCROLL.store(max.to_bits(), Ordering::Relaxed);
         ui.add_space(14.0);
         ui.horizontal(|ui| {
             if prompt_chip(ui, Glyph::Cross, &lang.tr("news-close"), true) {
