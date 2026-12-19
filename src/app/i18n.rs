@@ -814,13 +814,14 @@ fn build_bundle(locale: &str, source: &str) -> FluentBundle<FluentResource> {
     bundle
 }
 fn format_message(bundle: &FluentBundle<FluentResource>, id: &str, args: Option<&FluentArgs>) -> String {
-    let msg = bundle.get_message(id).unwrap_or_else(|| panic!("missing ftl id: {id}"));
-    let pattern = msg.value().unwrap_or_else(|| panic!("ftl id {id} has no value"));
+    // Missing keys fail loudly in debug/tests, but fall back to the key in release so a UI label never crashes Vita.
+    let Some(pattern) = bundle.get_message(id).and_then(|msg| msg.value()) else {
+        debug_assert!(false, "missing ftl id: {id}");
+        return id.to_owned();
+    };
     let mut errors = vec![];
     let formatted = bundle.format_pattern(pattern, args, &mut errors);
-    if !errors.is_empty() {
-        panic!("fluent format errors for {id}: {errors:?}");
-    }
+    debug_assert!(errors.is_empty(), "fluent format errors for {id}: {errors:?}");
     formatted.into_owned()
 }
 struct LocalizedStrings {
@@ -1216,7 +1217,7 @@ mod tests {
         ftl.lines()
             .filter_map(|line| line.split_once(" ="))
             .map(|(id, _)| id)
-            .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'))
+            .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_'))
             .collect()
     }
     #[test]
@@ -1262,6 +1263,11 @@ mod tests {
         for lang in Language::ALL {
             assert!(!lang.tr("progress-extracting").is_empty());
             assert!(lang.tr_args("notify-install-failed", &[("title", "X"), ("reason", "y")]).contains('X'));
+            for (code, _) in crate::data::api::REPORT_CATEGORIES {
+                let id = format!("report-cat-{code}");
+                let text = lang.tr(&id);
+                assert!(!text.is_empty() && text != id, "{lang:?} missing {id}");
+            }
         }
     }
     #[test]
