@@ -460,14 +460,16 @@ impl App {
             let end = match data::api::post_report(code, &message, app_id, &version, &title_id).await {
                 Ok(Some(id)) => {
                     state.step.store(1, Ordering::Relaxed);
-                    // The logs ride along on the same report; the report counts as sent either way.
+                    // The logs ride along on the same report; the report counts as sent either way,
+                    // but the step only gets its check when the logs really went with it.
                     if id > 0 {
                         let logs = tokio::task::spawn_blocking(crate::install::logs_for_upload).await.unwrap_or_default();
-                        if let Err(err) = data::api::post_logs(logs, Some(id)).await {
-                            crate::install::log_file(&format!("attaching logs to report {id} failed: {err:#}"));
+                        match data::api::post_logs(logs, Some(id)).await {
+                            Ok(true) => state.step.store(2, Ordering::Relaxed),
+                            Ok(false) => crate::install::log_file(&format!("the server refused the logs for report {id}")),
+                            Err(err) => crate::install::log_file(&format!("attaching logs to report {id} failed: {err:#}")),
                         }
                     }
-                    state.step.store(2, Ordering::Relaxed);
                     SEND_DONE
                 }
                 Ok(None) => SEND_RATE_LIMITED,
@@ -476,7 +478,7 @@ impl App {
                     SEND_FAILED
                 }
             };
-            state.outcome.store(end, Ordering::Relaxed);
+            state.outcome.store(end, Ordering::Release);
         });
     }
 
@@ -497,7 +499,7 @@ impl App {
                     SEND_FAILED
                 }
             };
-            state.outcome.store(end, Ordering::Relaxed);
+            state.outcome.store(end, Ordering::Release);
         });
     }
 
@@ -566,8 +568,9 @@ impl SendJob {
     pub fn step(&self) -> u8 {
         self.state.step.load(Ordering::Relaxed)
     }
+    /// Read before `step`: Acquire pairs with the task's Release, so a finished job's step is final.
     pub fn outcome(&self) -> u8 {
-        self.state.outcome.load(Ordering::Relaxed)
+        self.state.outcome.load(Ordering::Acquire)
     }
     pub fn finished(&self) -> bool {
         self.outcome() != 0

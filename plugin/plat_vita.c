@@ -67,7 +67,7 @@ int plat_mkdir_p(const char *path)
 			if (t[i - 1] != ':') { /* skip the "ux0:" device prefix */
 				SceUID d = sceIoDopen(t);
 				if (d >= 0) sceIoDclose(d);
-				else if (sceIoMkdir(t, 0777) < 0) return -1;
+				else if ((r = sceIoMkdir(t, 0777)) < 0) return r;
 			}
 			t[i] = c;
 		}

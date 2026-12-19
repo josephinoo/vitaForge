@@ -42,6 +42,18 @@ static int w_next;
 
 static int raw_read_at(int fd, int64_t off, void *buf, uint32_t n);
 
+/* "extract: disk error" was any of ~15 failures: worker.log now says which, with the SCE code
+ * and the end of the path (plat_log keeps 40 characters of a tag). */
+static int io_fail(const char *what, int64_t code, const char *path)
+{
+	plat_log(what, code);
+	if (path) {
+		size_t n = strlen(path);
+		plat_log(path + (n > 40 ? n - 40 : 0), 0);
+	}
+	return ZIPX_E_IO;
+}
+
 static int read_at(int fd, int64_t off, void *buf, uint32_t n)
 {
 	if (!W[0].buf || !W[1].buf || n > WIN_MAX_REQ) return raw_read_at(fd, off, buf, n);
@@ -102,11 +114,11 @@ static int read_entry(int fd, int64_t off, entry_t *e)
 	e->lho = u32(h + 42);
 	e->name_len = nlen;
 	e->next_off_delta = 46 + nlen + elen + clen;
-	if (read_at(fd, off + 46, name_buf, nlen)) return ZIPX_E_IO;
+	if (read_at(fd, off + 46, name_buf, nlen)) return io_fail("zipx: read index failed", off, NULL);
 	name_buf[nlen] = 0;
 	if (e->csize == 0xFFFFFFFFu || e->usize == 0xFFFFFFFFu || e->lho == 0xFFFFFFFFu) {
 		static unsigned char ex[4096];
-		if (read_at(fd, off + 46 + nlen, ex, elen)) return ZIPX_E_IO;
+		if (read_at(fd, off + 46 + nlen, ex, elen)) return io_fail("zipx: read index failed", off, NULL);
 		for (uint32_t p = 0; p + 4 <= elen;) {
 			uint32_t id = u16(ex + p), sz = u16(ex + p + 2), q = p + 4;
 			if (q + sz > elen) return ZIPX_E_FORMAT;
@@ -126,7 +138,7 @@ static int find_cd(int fd, int64_t fsize, int64_t *cd_off, uint64_t *count)
 {
 	enum { TAIL_CAP = 65536 + 22 + 64 };
 	unsigned char *tail = (unsigned char *)plat_alloc(TAIL_CAP);
-	if (!tail) return ZIPX_E_IO;
+	if (!tail) return io_fail("zipx: out of memory", TAIL_CAP, NULL);
 	int64_t span = fsize < (int64_t)TAIL_CAP ? fsize : (int64_t)TAIL_CAP;
 	if (span < 22 || read_at(fd, fsize - span, tail, (uint32_t)span)) {
 		plat_free(tail);
@@ -180,7 +192,8 @@ static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
 {
 	if (name_buf[e->name_len - 1] == '/') { /* directory entry */
 		if (join(dir, name_buf, "")) return ZIPX_E_PATH;
-		return plat_mkdir_p(path_buf) ? ZIPX_E_IO : ZIPX_OK;
+		int r = plat_mkdir_p(path_buf);
+		return r ? io_fail("zipx: mkdir failed", r, path_buf) : ZIPX_OK;
 	}
 	if (join(dir, name_buf, "")) return ZIPX_E_PATH;
 	/* make the parent directory */
@@ -197,7 +210,7 @@ static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
 			if (!r && strlen(path_buf) < sizeof(made_dirs[0])) strcpy(made_dirs[made_next++ & 7], path_buf);
 		}
 		path_buf[last - 1] = '/';
-		if (r) return ZIPX_E_IO;
+		if (r) return io_fail("zipx: mkdir failed", r, path_buf);
 	}
 	char final_path[sizeof(path_buf)];
 	strcpy(final_path, path_buf);
@@ -228,7 +241,7 @@ static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
 		}
 	} else out = plat_open(part_path, PLAT_W);
 	ACC(meta, plat_us() - m0);
-	if (out < 0) return ZIPX_E_IO;
+	if (out < 0) return io_fail("zipx: create failed", out, part_path);
 	unsigned char *in_buf = X.in, *out_buf = X.out;
 	int rc = ZIPX_OK;
 	uint32_t crc = (uint32_t)crc32(0L, Z_NULL, 0);
@@ -241,9 +254,9 @@ static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
 			memset(&X.zs, 0, sizeof(X.zs));
 			X.zs.zalloc = zalloc_cb;
 			X.zs.zfree = zfree_cb;
-			if (inflateInit2(&X.zs, -15) != Z_OK) { plat_close(out); plat_remove(part_path); return ZIPX_E_IO; }
+			if (inflateInit2(&X.zs, -15) != Z_OK) { plat_close(out); plat_remove(part_path); return io_fail("zipx: inflate init failed", 0, NULL); }
 			X.zready = 1;
-		} else if (inflateReset(&X.zs) != Z_OK) { plat_close(out); plat_remove(part_path); return ZIPX_E_IO; }
+		} else if (inflateReset(&X.zs) != Z_OK) { plat_close(out); plat_remove(part_path); return io_fail("zipx: inflate reset failed", 0, NULL); }
 		zsp = &X.zs;
 	} else memset(&zs_dummy, 0, sizeof(zs_dummy));
 #define zs (*zsp)
@@ -265,7 +278,7 @@ static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
 			int w = plat_write(out, in_buf, n);
 			uint64_t t1 = plat_us();
 			ACC(io, t1 - t0);
-			if (w != (int)n) { rc = ZIPX_E_IO; break; }
+			if (w != (int)n) { rc = io_fail("zipx: write failed", w, part_path); break; }
 			crc = (uint32_t)crc32(crc, in_buf, n);
 			ACC(inflate, plat_us() - t1);
 			wrote += n;
@@ -286,7 +299,7 @@ static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
 					int w = plat_write(out, out_buf, have);
 					uint64_t t2 = plat_us();
 					ACC(io, t2 - t1);
-					if (w != (int)have) { rc = ZIPX_E_IO; break; }
+					if (w != (int)have) { rc = io_fail("zipx: write failed", w, part_path); break; }
 					crc = (uint32_t)crc32(crc, out_buf, have);
 					ACC(inflate, plat_us() - t2); /* crc counts as CPU: libdeflate replaces both */
 					wrote += have;
@@ -311,7 +324,7 @@ static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
 	/* rename first: most data files are new, and a remove per file was one more ux0 op */
 	if (plat_rename(part_path, final_path)) {
 		if (overwrite) plat_remove(final_path);
-		if (!overwrite || plat_rename(part_path, final_path)) { plat_remove(part_path); return ZIPX_E_IO; }
+		if (!overwrite || plat_rename(part_path, final_path)) { plat_remove(part_path); return io_fail("zipx: rename failed", 0, final_path); }
 	}
 	ACC(meta, plat_us() - m0);
 	*done += wrote;
@@ -321,10 +334,10 @@ static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
 int zipx_extract(const char *zip_path, const char *dest_dir, int overwrite, zipx_progress cb, void *user)
 {
 	int64_t fsize = plat_file_size(zip_path);
-	if (fsize < 0) return ZIPX_E_IO;
+	if (fsize < 0) return io_fail("zipx: zip missing", fsize, zip_path);
 	if (fsize < 22) return ZIPX_E_FORMAT;
 	int fd = plat_open(zip_path, PLAT_R);
-	if (fd < 0) return ZIPX_E_IO;
+	if (fd < 0) return io_fail("zipx: open zip failed", fd, zip_path);
 	int64_t cd;
 	uint64_t count;
 	int rc = find_cd(fd, fsize, &cd, &count);
@@ -348,7 +361,8 @@ int zipx_extract(const char *zip_path, const char *dest_dir, int overwrite, zipx
 	}
 	int64_t free_b = -1;
 	if (rc == ZIPX_OK) {
-		if (plat_mkdir_p(dest_dir)) rc = ZIPX_E_IO;
+		int r = plat_mkdir_p(dest_dir);
+		if (r) rc = io_fail("zipx: mkdir failed", r, dest_dir);
 		else free_b = plat_free_space(dest_dir);
 		if (free_b < 0) plat_log("zipx free space unknown", free_b);
 	}
@@ -380,7 +394,7 @@ int zipx_extract(const char *zip_path, const char *dest_dir, int overwrite, zipx
 	if (rc == ZIPX_OK) {
 		X.in = (unsigned char *)plat_alloc(CHUNK);
 		X.out = (unsigned char *)plat_alloc(CHUNK);
-		if (!X.in || !X.out) rc = ZIPX_E_IO;
+		if (!X.in || !X.out) rc = io_fail("zipx: out of memory", CHUNK, NULL);
 	}
 	uint64_t done = 0;
 	for (uint64_t i = 0, off = (uint64_t)cd; rc == ZIPX_OK && i < count; i++) {

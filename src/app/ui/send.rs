@@ -10,8 +10,11 @@ use crate::app::modals::{SEND_DONE, SEND_RATE_LIMITED, SendJob};
 use crate::input::AppCommand;
 
 pub fn modal(ctx: &egui::Context, lang: Language, job: &SendJob, commands: &mut Vec<AppCommand>) {
-    let (current, outcome) = (job.step(), job.outcome());
-    let finished = job.finished();
+    // Outcome first: read the other way round, a frame could catch the old step with the end
+    // already set, and no frame follows a finished dialog to fix it.
+    let outcome = job.outcome();
+    let current = job.step();
+    let finished = outcome != 0;
     scrim(ctx, "send_scrim", commands);
     card(ctx, "send_modal", pal().accent_soft, 360.0, |ui| {
         ui.label(egui::RichText::new(lang.tr(job.kind.title())).size(FONT_LARGE).strong().color(pal().text));

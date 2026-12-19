@@ -471,36 +471,44 @@ fn preserve_for_manual(entry: &AppEntry) -> Option<String> {
     }
     moved.then_some(dir)
 }
-/// vitaforge.log and panic.log, gzipped, for Settings → Send logs. The server takes up to 2 MB
-/// compressed (16 MB unpacked); a 5 MB log is ~360 KB, so the caps below only bite on runaway logs.
+/// vitaforge.log, panic.log and the plugin's worker.log (where background download and extract
+/// failures are told), gzipped, for Settings → Send logs and Report problem. The server takes
+/// 2 MB compressed; logs gzip 8-15x, so 10 MB of logs always fits (a 5 MB one is ~360 KB).
 pub fn logs_for_upload() -> Vec<u8> {
-    use std::io::Write;
-    let text = logs_for_upload_from(Path::new("ux0:data/vitaforge/vitaforge.log"), Path::new("ux0:data/vitaforge/panic.log"));
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    let _ = gz.write_all(text.as_bytes());
+    write_logs(
+        &mut gz,
+        Path::new("ux0:data/vitaforge/vitaforge.log"),
+        &[("panic.log", Path::new("ux0:data/vitaforge/panic.log")), ("worker.log", Path::new("ux0:data/vitaforge/bg/worker.log"))],
+    );
     gz.finish().unwrap_or_default()
 }
 
-fn logs_for_upload_from(log: &Path, panic: &Path) -> String {
-    let mut out = format!("== vitaforge.log ==\n{}", file_tail(log, 12 * 1024 * 1024).unwrap_or_else(|| "(missing)\n".into()));
-    if let Some(panics) = file_tail(panic, 1024 * 1024) {
-        out.push_str(&format!("\n== panic.log ==\n{panics}"));
+/// Streamed from the card into `out`: a whole log never sits in memory (a 12 MB one took ~50 MB
+/// of copies, and a failed allocation aborts the app). `extra` logs are added when present.
+fn write_logs(out: &mut impl std::io::Write, log: &Path, extra: &[(&str, &Path)]) {
+    let _ = out.write_all(b"== vitaforge.log ==\n");
+    if copy_tail(log, 8 * 1024 * 1024, out).is_err() {
+        let _ = out.write_all(b"(missing)\n");
     }
-    out
+    for (name, path) in extra.iter().filter(|(_, path)| path.exists()) {
+        let _ = write!(out, "\n== {name} ==\n");
+        let _ = copy_tail(path, 1024 * 1024, out);
+    }
 }
 
-/// The last `max` bytes of a file, starting at a whole line.
-fn file_tail(path: &Path, max: u64) -> Option<String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    let start = len.saturating_sub(max);
-    file.seek(SeekFrom::Start(start)).ok()?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).ok()?;
-    let text = String::from_utf8_lossy(&bytes);
-    let text = if start > 0 { text.split_once('\n').map_or("", |(_, rest)| rest) } else { &text };
-    Some(text.to_owned())
+/// The last `max` bytes of a file into `out`, starting at a whole line.
+fn copy_tail(path: &Path, max: u64, out: &mut impl std::io::Write) -> std::io::Result<()> {
+    use std::io::{BufRead, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let start = file.metadata()?.len().saturating_sub(max);
+    file.seek(SeekFrom::Start(start))?;
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    if start > 0 {
+        reader.skip_until(b'\n')?;
+    }
+    std::io::copy(&mut reader, out)?;
+    Ok(())
 }
 
 /// A plain-text report of a failed install, saved where it can be sent along.
@@ -2501,12 +2509,28 @@ mod tests {
         let (log, panic) = (root.join("vitaforge.log"), root.join("panic.log"));
         let line = "2026-12-19 00:00:00 [LOG] something happened while installing\n";
         std::fs::write(&log, line.repeat(5000)).unwrap();
-        let text = crate::install::logs_for_upload_from(&log, &panic);
-        assert_eq!(text, format!("== vitaforge.log ==\n{}", line.repeat(5000)));
+        let worker = root.join("worker.log");
+        let written = |log: &std::path::Path| {
+            let mut out = Vec::new();
+            crate::install::write_logs(&mut out, log, &[("panic.log", &panic), ("worker.log", &worker)]);
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(written(&log), format!("== vitaforge.log ==\n{}", line.repeat(5000)));
         std::fs::write(&panic, "boom\n").unwrap();
-        assert!(crate::install::logs_for_upload_from(&log, &panic).ends_with("== panic.log ==\nboom\n"));
-        let tail = crate::install::file_tail(&log, 100).unwrap();
-        assert!(tail.starts_with("2026-12-19") && tail.len() < 100);
+        assert!(written(&log).ends_with("== panic.log ==\nboom\n"));
+        std::fs::write(&worker, "t=1 zipx: create failed 0x80010024\n").unwrap();
+        assert!(written(&log).ends_with("== panic.log ==\nboom\n\n== worker.log ==\nt=1 zipx: create failed 0x80010024\n"));
+        assert!(written(&root.join("absent.log")).starts_with("== vitaforge.log ==\n(missing)\n"));
+        let mut tail = Vec::new();
+        crate::install::copy_tail(&log, 100, &mut tail).unwrap();
+        assert!(tail.starts_with(b"2026-12-19") && tail.len() < 100);
+        // what goes on the wire is gzip of the same text
+        use std::io::Read;
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        crate::install::write_logs(&mut gz, &log, &[("panic.log", &panic), ("worker.log", &worker)]);
+        let mut unpacked = String::new();
+        flate2::read::GzDecoder::new(&gz.finish().unwrap()[..]).read_to_string(&mut unpacked).unwrap();
+        assert_eq!(unpacked, written(&log));
         let _ = std::fs::remove_dir_all(&root);
     }
 
