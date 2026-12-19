@@ -1518,13 +1518,14 @@ async fn run_vita(
     let _ = tx.send(Progress::Resolving);
     let resolving = std::time::Instant::now();
     let url = match entry.source.as_deref() {
-        Some(repo) => match download::or_cancelled(cancel, async { Ok(github::latest_release(repo).await) }).await? {
-            Some(release) => {
-                println!("using github release {} for {}", release.tag, entry.name);
-                release.vpk_url
+        Some(repo) => {
+            let release = download::or_cancelled(cancel, async { Ok(github::latest_release(repo).await) }).await?;
+            let url = release_url(&entry.download_url, &entry.version, release);
+            if url != entry.download_url {
+                log_file(&format!("using a newer github release for '{}': {url}", entry.name));
             }
-            None => entry.download_url.clone(),
-        },
+            url
+        }
         None => entry.download_url.clone(),
     };
     log_file(&format!("resolved the download link in {:.1}s", resolving.elapsed().as_secs_f32()));
@@ -1633,6 +1634,15 @@ async fn run_vita(
         return Ok(Progress::Done);
     }
     Ok(Progress::Done)
+}
+/// GitHub's latest release only when it is newer than the catalog's version: /releases/latest skips
+/// pre-releases, so a catalog on a beta got the older stable build, recorded as the beta
+/// (GreenVita 0.3.10-beta.8 installed 0.3.9, 2026-12-17).
+fn release_url(catalog_url: &str, catalog_version: &str, release: Option<github::LatestRelease>) -> String {
+    match release {
+        Some(release) if catalog_url.is_empty() || github::is_remote_newer(&release.tag, catalog_version) => release.vpk_url,
+        _ => catalog_url.to_owned(),
+    }
 }
 /// Moves every file under `from` into `to`, replacing same-named files. Whole
 /// folders are renamed when absent at the target; copy is the cross-device fallback.
@@ -2546,6 +2556,17 @@ mod tests {
         assert!(!trash.exists());
         assert!(crate::install::discard_dir_into(&dir, &trash).is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_github_release_never_replaces_a_newer_catalog_build() {
+        let release = |tag: &str| Some(crate::install::github::LatestRelease { vpk_url: format!("gh/{tag}"), vpk_size: 0, tag: tag.into() });
+        // the GreenVita case: the catalog is on a beta, GitHub's "latest" skips it
+        assert_eq!(crate::install::release_url("cat/beta8", "0.3.10-beta.8", release("v0.3.9")), "cat/beta8");
+        assert_eq!(crate::install::release_url("cat/1.0", "1.0", release("v1.0")), "cat/1.0");
+        assert_eq!(crate::install::release_url("cat/1.0", "1.0", release("v1.1")), "gh/v1.1");
+        assert_eq!(crate::install::release_url("", "1.0", release("v0.9")), "gh/v0.9");
+        assert_eq!(crate::install::release_url("cat/1.0", "1.0", None), "cat/1.0");
     }
 
     #[test]
