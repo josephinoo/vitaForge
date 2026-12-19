@@ -114,6 +114,9 @@ pub struct Settings {
     /// Times the Home offer of the background plugin was declined; it stops asking at BG_OFFER_MAX_DECLINES.
     #[serde(default)]
     pub bg_offer_declines: u8,
+    /// Set once the 0.1.21 switch to in-app installs ran, so a later opt-in in Settings stays on.
+    #[serde(default)]
+    pub bg_mode_reset_done: bool,
 }
 
 pub const BG_OFFER_MAX_DECLINES: u8 = 2;
@@ -146,6 +149,7 @@ impl Default for Settings {
             bg_download_mode: BackgroundDownloadMode::default(),
             bg_native_bar: false,
             bg_offer_declines: 0,
+            bg_mode_reset_done: false,
         }
     }
 }
@@ -167,6 +171,19 @@ pub fn set_bg_download_mode(mode: BackgroundDownloadMode) {
     settings.bg_download_mode = mode;
     save(&settings);
     BG_MODE.store(mode as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 0.1.21: everyone already on background downloads moves to in-app installs once (the plugin's
+/// data extract failed with "disk error"); they can turn it back on in Settings.
+pub fn reset_bg_mode_once() {
+    let mut settings = load();
+    if settings.bg_mode_reset_done {
+        return;
+    }
+    settings.bg_mode_reset_done = true;
+    settings.bg_download_mode = BackgroundDownloadMode::Off;
+    save(&settings);
+    BG_MODE.store(BackgroundDownloadMode::Off as u8, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// u8::MAX = not read yet.

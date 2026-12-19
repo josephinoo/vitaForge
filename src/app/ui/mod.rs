@@ -8,6 +8,7 @@ pub mod home;
 pub mod loading;
 pub mod news;
 pub mod roms;
+pub mod send;
 pub mod settings;
 pub mod sidebar;
 pub mod theme;
@@ -212,6 +213,9 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
     }
     if app.bg_plugin_prompt.is_some() {
         bg_plugin_modal(ctx, app.lang, crate::install::bg_plugin::status(), &mut commands);
+    }
+    if let Some(job) = &app.send_job {
+        send::modal(ctx, app.lang, job, &mut commands);
     }
     app.icons.maintain(ctx);
     if app.icons.rate_limited_for().is_some() {

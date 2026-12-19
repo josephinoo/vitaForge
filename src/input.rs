@@ -219,6 +219,8 @@ pub enum AppCommand {
     TogglePspStorage,
     ClearIconCache,
     ClearCatalogCache,
+    /// Settings → About: upload vitaforge.log / panic.log tails for support.
+    SendLogs,
     PurgeAllCache,
     ToggleLike,
     RateCurrent(u8),
@@ -237,6 +239,8 @@ pub enum AppCommand {
     ReportSubmit,
     CloseReportEntry,
     SubmitReport(String),
+    /// ✕ on the finished Send logs / Report problem progress dialog.
+    CloseSendModal,
     CloseProfileEntry,
     SubmitProfileName(String),
     CloseCommentEntry,

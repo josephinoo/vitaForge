@@ -209,6 +209,8 @@ pub struct App {
     pub report_modal: Option<usize>,
     pub downloads_modal: bool,
     pub bg_plugin_prompt: Option<crate::data::settings::BackgroundDownloadMode>,
+    /// Send logs / Report problem going out, shown step by step until closed.
+    pub send_job: Option<modals::SendJob>,
     /// When to offer the beta background plugin on Home: set once per launch, cleared when shown.
     bg_plugin_offer_at: Option<std::time::Instant>,
     pub downloads_cursor: usize,
@@ -412,6 +414,7 @@ impl App {
             report_modal: None,
             downloads_modal: false,
             bg_plugin_prompt: None,
+            send_job: None,
             bg_plugin_offer_at: None,
             downloads_cursor: 0,
             filter_picker: None,
@@ -1078,6 +1081,19 @@ impl App {
                 _ => return Ok(()),
             }
         }
+        if let Some(job) = &self.send_job {
+            // Nothing else until the upload has ended; then ✕, ○ or a tap outside closes it.
+            if job.finished()
+                && matches!(
+                    command,
+                    AppCommand::CloseSendModal | AppCommand::Input(InputCommand::Confirm | InputCommand::Back)
+                )
+            {
+                self.send_job = None;
+                self.audio.play(crate::audio::Sfx::HideModal);
+            }
+            return Ok(());
+        }
         if self.verify_modal.is_some() {
             self.handle_verify_modal(command);
             return Ok(());
@@ -1260,7 +1276,8 @@ impl App {
             | AppCommand::CloseReport
             | AppCommand::ReportSubmit
             | AppCommand::CloseReportEntry
-            | AppCommand::SubmitReport(_) => {}
+            | AppCommand::SubmitReport(_)
+            | AppCommand::CloseSendModal => {}
             AppCommand::CloseProfileEntry => self.profile_rename = None,
             AppCommand::SubmitProfileName(name) => {
                 if let Some(old) = self.profile_rename.take() {
@@ -2504,6 +2521,7 @@ impl App {
                 self.psp_storage = self.psp_storage.toggle();
                 data::settings::set_psp_storage(self.psp_storage);
             }
+            AppCommand::SendLogs => self.send_logs(),
             AppCommand::ClearIconCache => {
                 let freed = data::cache_manager::clear_icon_cache();
                 self.icons.clear_disk_index();

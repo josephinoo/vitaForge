@@ -51,6 +51,7 @@ pub enum Row {
     SafeMode,
     MigrateConfig,
     Reboot,
+    SendLogs,
 }
 
 /// A choice list that replaces the section's rows until confirmed or backed out of.
@@ -89,7 +90,7 @@ pub const SECTIONS: [(Section, &[Row]); 6] = [
         &[Row::BgDownloadPlugin, Row::BgDownloadsManager, Row::PluginManager, Row::ConfigViewer, Row::ConfigBackups, Row::Profiles, Row::SafeMode, Row::MigrateConfig, Row::Reboot],
     ),
     (Section::Storage, &[Row::PspStorage, Row::RomsDir(0), Row::RomsDir(1), Row::RomsDir(2), Row::RomsDir(3), Row::RomsDir(4), Row::RomsDir(5), Row::RomsDir(6), Row::RomsDir(7), Row::ClearIcons, Row::ClearCatalog, Row::PurgeAll]),
-    (Section::About, &[]),
+    (Section::About, &[Row::SendLogs]),
 ];
 
 /// Where the d-pad is inside Settings.
@@ -457,7 +458,7 @@ fn content(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCommand
     }
     if section == Section::About {
         about_card(ui, lang, view.catalog_count);
-        return;
+        ui.add_space(4.0);
     }
     if section == Section::Account {
         account_section(ui, view, commands);
@@ -632,6 +633,9 @@ fn content(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCommand
                     },
                 )
             }
+            Row::SendLogs => setting_row(ui, ChromeIcon::Info, &lang.tr("settings-send-logs"), &lang.tr("settings-send-logs-hint"), focused, false, |ui| {
+                chevron(ui);
+            }),
             Row::Reboot => {
                 let plugins = &view.plugins;
                 setting_row(ui, ChromeIcon::Recent, &lang.tr("settings-reboot"), &lang.tr("settings-reboot-hint"), focused, true, |ui| {
@@ -649,6 +653,9 @@ fn content(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCommand
         if clicked {
             commands.push(AppCommand::SettingsRow(index));
         }
+    }
+    if section == Section::About {
+        credits(ui, lang);
     }
 }
 
@@ -1507,6 +1514,9 @@ fn about_card(ui: &mut egui::Ui, lang: Language, catalog_count: usize) {
                 });
             });
         });
+}
+
+fn credits(ui: &mut egui::Ui, lang: Language) {
     ui.add_space(4.0);
     ui.label(egui::RichText::new(lang.settings_credits()).size(FONT_SMALL).strong().color(pal().text_dim));
     ui.label(egui::RichText::new(lang.credits_body()).size(FONT_SMALL).color(pal().text_faint));
@@ -1663,6 +1673,7 @@ mod tests {
             Row::SafeMode,
             Row::MigrateConfig,
             Row::Reboot,
+            Row::SendLogs,
             Row::AccountVerifier,
         ] {
             let homes = SECTIONS.iter().filter(|(_, rows)| rows.contains(&row)).count();

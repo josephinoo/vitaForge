@@ -143,6 +143,7 @@ impl App {
             Some(Row::ClearIcons) => AppCommand::ClearIconCache,
             Some(Row::ClearCatalog) => AppCommand::ClearCatalogCache,
             Some(Row::PurgeAll) => AppCommand::PurgeAllCache,
+            Some(Row::SendLogs) => AppCommand::SendLogs,
             Some(Row::AccountUsername) => AppCommand::RequestAuthInput(crate::input::TextTarget::AuthUsername),
             Some(Row::AccountPassword) => AppCommand::RequestAuthInput(crate::input::TextTarget::AuthPassword),
             Some(Row::AccountEmail) => AppCommand::RequestAuthInput(crate::input::TextTarget::AuthEmail),

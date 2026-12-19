@@ -291,7 +291,17 @@ bugreport-title = Qu'est-ce qui ne va pas ?
 bugreport-sent = Signalement envoyé. Merci !
 bugreport-rate-limited = Trop de signalements, réessayez plus tard
 bugreport-failed = Impossible d'envoyer le signalement
-bugreport-hint = Choisissez le problème rencontré.
+settings-send-logs = Envoyer les journaux
+settings-send-logs-hint = Envoie vitaforge.log et panic.log à l'équipe VitaForge pour corriger votre problème
+logs-sent = Journaux envoyés. Merci !
+logs-failed = Impossible d'envoyer les journaux
+send-step-collect = Préparation des journaux
+send-step-upload = Envoi
+send-step-report = Envoi du signalement
+send-step-attach = Ajout des journaux
+send-keep-open = Gardez VitaForge ouvert jusqu'à la fin.
+send-ok = OK
+bugreport-hint = Choisissez le problème rencontré. Votre journal VitaForge est envoyé avec.
 bugreport-submit = ENVOYER
 
 # Settings › Plugins

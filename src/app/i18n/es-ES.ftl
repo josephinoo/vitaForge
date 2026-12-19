@@ -296,7 +296,17 @@ bugreport-title = ¿Qué salió mal?
 bugreport-sent = Reporte enviado. ¡Gracias!
 bugreport-rate-limited = Demasiados reportes, inténtalo más tarde
 bugreport-failed = No se pudo enviar el reporte
-bugreport-hint = Elige el problema que tuviste.
+settings-send-logs = Enviar logs
+settings-send-logs-hint = Envía vitaforge.log y panic.log al equipo de VitaForge para que puedan arreglar tu problema
+logs-sent = Logs enviados. ¡Gracias!
+logs-failed = No se pudieron enviar los logs
+send-step-collect = Preparando los logs
+send-step-upload = Enviando
+send-step-report = Enviando el reporte
+send-step-attach = Adjuntando los logs
+send-keep-open = Mantén VitaForge abierto hasta que termine.
+send-ok = Aceptar
+bugreport-hint = Elige el problema que tuviste. Se envía también tu log de VitaForge.
 bugreport-submit = ENVIAR
 
 # Settings › Plugins

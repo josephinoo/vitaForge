@@ -2,6 +2,8 @@
 //! pop-up, verify, filter picker and report.
 
 use super::*;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
 
 impl App {
     /// Install pressed while another runs: ✕ queue, △ install next, ○ drop it.
@@ -453,18 +455,121 @@ impl App {
         let text: String = text.trim().chars().take(1900).collect();
         let message = if text.is_empty() { format!("{label} (reported from VitaForge)") } else { text };
         let (app_id, version, title_id) = (app.id.parse::<i64>().ok(), app.version.clone(), app.titleid.clone());
-        let lang = self.lang;
-        self.audio.play(crate::audio::Sfx::Activation);
+        let Some(state) = self.open_send_job(SendKind::Report) else { return };
         tokio::spawn(async move {
-            let key = match data::api::post_report(code, &message, app_id, &version, &title_id).await {
-                Ok(true) => "bugreport-sent",
-                Ok(false) => "bugreport-rate-limited",
+            let end = match data::api::post_report(code, &message, app_id, &version, &title_id).await {
+                Ok(Some(id)) => {
+                    state.step.store(1, Ordering::Relaxed);
+                    // The logs ride along on the same report; the report counts as sent either way.
+                    if id > 0 {
+                        let logs = tokio::task::spawn_blocking(crate::install::logs_for_upload).await.unwrap_or_default();
+                        if let Err(err) = data::api::post_logs(logs, Some(id)).await {
+                            crate::install::log_file(&format!("attaching logs to report {id} failed: {err:#}"));
+                        }
+                    }
+                    state.step.store(2, Ordering::Relaxed);
+                    SEND_DONE
+                }
+                Ok(None) => SEND_RATE_LIMITED,
                 Err(err) => {
                     crate::install::log_file(&format!("report failed: {err:#}"));
-                    "bugreport-failed"
+                    SEND_FAILED
                 }
             };
-            crate::install::notify::send(&lang.tr(key));
+            state.outcome.store(end, Ordering::Relaxed);
         });
+    }
+
+    /// Settings → About → Send logs.
+    pub(super) fn send_logs(&mut self) {
+        let Some(state) = self.open_send_job(SendKind::Logs) else { return };
+        tokio::spawn(async move {
+            let logs = tokio::task::spawn_blocking(crate::install::logs_for_upload).await.unwrap_or_default();
+            state.step.store(1, Ordering::Relaxed);
+            let end = match data::api::post_logs(logs, None).await {
+                Ok(true) => {
+                    state.step.store(2, Ordering::Relaxed);
+                    SEND_DONE
+                }
+                Ok(false) => SEND_RATE_LIMITED,
+                Err(err) => {
+                    crate::install::log_file(&format!("sending logs failed: {err:#}"));
+                    SEND_FAILED
+                }
+            };
+            state.outcome.store(end, Ordering::Relaxed);
+        });
+    }
+
+    /// Opens the progress dialog; None while another upload is still on screen.
+    fn open_send_job(&mut self, kind: SendKind) -> Option<Arc<SendState>> {
+        if self.send_job.is_some() {
+            return None;
+        }
+        let state = Arc::new(SendState::default());
+        self.send_job = Some(SendJob { kind, state: state.clone() });
+        self.audio.play(crate::audio::Sfx::ShowModal);
+        Some(state)
+    }
+}
+
+/// How a Send logs / Report problem upload ended; 0 while it runs.
+pub const SEND_DONE: u8 = 1;
+pub const SEND_RATE_LIMITED: u8 = 2;
+pub const SEND_FAILED: u8 = 3;
+
+/// Written by the upload task, read by every frame of the dialog.
+#[derive(Default)]
+pub struct SendState {
+    /// The step running now: the ones before it are done, and it is the one that failed.
+    pub step: AtomicU8,
+    pub outcome: AtomicU8,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SendKind {
+    Logs,
+    Report,
+}
+
+impl SendKind {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Logs => "settings-send-logs",
+            Self::Report => "bugreport-btn",
+        }
+    }
+    pub fn steps(self) -> [&'static str; 2] {
+        match self {
+            Self::Logs => ["send-step-collect", "send-step-upload"],
+            Self::Report => ["send-step-report", "send-step-attach"],
+        }
+    }
+    /// The closing line for a finished upload.
+    pub fn outcome(self, state: u8) -> &'static str {
+        match (self, state) {
+            (_, SEND_RATE_LIMITED) => "bugreport-rate-limited",
+            (Self::Logs, SEND_DONE) => "logs-sent",
+            (Self::Logs, _) => "logs-failed",
+            (Self::Report, SEND_DONE) => "bugreport-sent",
+            (Self::Report, _) => "bugreport-failed",
+        }
+    }
+}
+
+pub struct SendJob {
+    pub kind: SendKind,
+    pub state: Arc<SendState>,
+}
+
+impl SendJob {
+    pub fn step(&self) -> u8 {
+        self.state.step.load(Ordering::Relaxed)
+    }
+    pub fn outcome(&self) -> u8 {
+        self.state.outcome.load(Ordering::Relaxed)
+    }
+    pub fn finished(&self) -> bool {
+        self.outcome() != 0
     }
 }

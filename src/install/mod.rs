@@ -37,6 +37,7 @@ fn temp_data_path(entry: &AppEntry) -> PathBuf {
 }
 const TEMP_PKG: &str = "ux0:data/vitaforge/tmp.pkg";
 const DATA_STAGE_DIR: &str = "ux0:data/vitaforge/data_stage";
+const TRASH_DIR: &str = "ux0:data/vitaforge/trash";
 const DATA_ROOT: &str = "ux0:data";
 const PSP_GAME_DIR: &str = "ux0:pspemu/PSP/GAME";
 const PLUGIN_DIR: &str = "ux0:data/vitaforge/plugins";
@@ -470,6 +471,38 @@ fn preserve_for_manual(entry: &AppEntry) -> Option<String> {
     }
     moved.then_some(dir)
 }
+/// vitaforge.log and panic.log, gzipped, for Settings → Send logs. The server takes up to 2 MB
+/// compressed (16 MB unpacked); a 5 MB log is ~360 KB, so the caps below only bite on runaway logs.
+pub fn logs_for_upload() -> Vec<u8> {
+    use std::io::Write;
+    let text = logs_for_upload_from(Path::new("ux0:data/vitaforge/vitaforge.log"), Path::new("ux0:data/vitaforge/panic.log"));
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let _ = gz.write_all(text.as_bytes());
+    gz.finish().unwrap_or_default()
+}
+
+fn logs_for_upload_from(log: &Path, panic: &Path) -> String {
+    let mut out = format!("== vitaforge.log ==\n{}", file_tail(log, 12 * 1024 * 1024).unwrap_or_else(|| "(missing)\n".into()));
+    if let Some(panics) = file_tail(panic, 1024 * 1024) {
+        out.push_str(&format!("\n== panic.log ==\n{panics}"));
+    }
+    out
+}
+
+/// The last `max` bytes of a file, starting at a whole line.
+fn file_tail(path: &Path, max: u64) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(max);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let text = if start > 0 { text.split_once('\n').map_or("", |(_, rest)| rest) } else { &text };
+    Some(text.to_owned())
+}
+
 /// A plain-text report of a failed install, saved where it can be sent along.
 pub fn write_report(entry: &AppEntry, reason: &str) -> Result<String> {
     let label = if entry.titleid.trim().is_empty() {
@@ -500,6 +533,51 @@ pub fn write_report(entry: &AppEntry, reason: &str) -> Result<String> {
     log_file(&format!("Report written to {path} for '{}'", entry.name));
     Ok(path)
 }
+/// Moves a leftover folder aside at once and deletes it on its own thread: deleting a
+/// killed 1.4 GB data extract in place held installs at "Resolving" for up to 30 min.
+fn discard_dir(path: &str) {
+    discard_dir_into(Path::new(path), Path::new(TRASH_DIR));
+}
+
+fn discard_dir_into(path: &Path, trash: &Path) -> Option<std::thread::JoinHandle<()>> {
+    if !path.exists() {
+        return None;
+    }
+    let name = path.file_name().map_or_else(|| "dir".into(), |n| n.to_string_lossy().into_owned());
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let moved = std::fs::create_dir_all(trash).is_ok()
+        && std::fs::rename(path, trash.join(format!("{name}-{nanos}"))).is_ok();
+    if !moved {
+        let _ = std::fs::remove_dir_all(path);
+        return None;
+    }
+    empty_trash(trash)
+}
+
+fn empty_trash(trash: &Path) -> Option<std::thread::JoinHandle<()>> {
+    let trash = trash.to_path_buf();
+    std::thread::Builder::new()
+        .name("trash".into())
+        .spawn(move || {
+            let started = std::time::Instant::now();
+            let _ = std::fs::remove_dir_all(&trash);
+            #[cfg(not(test))]
+            log_file(&format!("cleared leftovers in {:.1}s", started.elapsed().as_secs_f32()));
+            #[cfg(test)]
+            let _ = started;
+        })
+        .ok()
+}
+
+/// Boot: finishes a cleanup a kill interrupted, and drops 0.1.20's data_stage (no longer written).
+pub fn purge_leftovers() {
+    if discard_dir_into(Path::new(DATA_STAGE_DIR), Path::new(TRASH_DIR)).is_none() && Path::new(TRASH_DIR).exists() {
+        empty_trash(Path::new(TRASH_DIR));
+    }
+}
+
 pub fn start(entry: AppEntry) -> (watch::Receiver<Progress>, Arc<AtomicBool>) {
     log_file(&format!(
         "Install requested for '{}' (platform: {:?}, url: '{}')",
@@ -538,8 +616,8 @@ pub fn start(entry: AppEntry) -> (watch::Receiver<Progress>, Arc<AtomicBool>) {
                         | Progress::DownloadingData { .. }
                 );
                 let mut message = if cancelled { CANCELLED_MESSAGE.to_owned() } else { format!("{err}") };
-                let _ = std::fs::remove_dir_all(EXTRACT_DIR);
-                let _ = std::fs::remove_dir_all(DATA_STAGE_DIR);
+                discard_dir(EXTRACT_DIR);
+                discard_dir(DATA_STAGE_DIR);
                 if mid_download && !cancelled {
                     // Keep the partial file: the next try resumes where this one stopped.
                 } else if matches!(last, Progress::Extracting { .. }) && !cancelled {
@@ -1451,8 +1529,8 @@ async fn run_vita(
         crate::app::sysinfo::storage_fresh("ux0:"),
     )?;
     std::fs::create_dir_all(WORK_DIR).context("couldn't create the work folder")?;
-    let _ = std::fs::remove_dir_all(EXTRACT_DIR);
-    let _ = std::fs::remove_dir_all(DATA_STAGE_DIR);
+    discard_dir(EXTRACT_DIR);
+    discard_dir(DATA_STAGE_DIR);
     let titleid = entry.titleid.trim().to_uppercase();
     let data_plan = match entry.data_url.as_deref() {
         Some(data_url) => {
@@ -2416,6 +2494,36 @@ mod progress_tests {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn uploaded_logs_hold_the_whole_file_and_cut_tails_at_a_line() {
+        let root = std::env::temp_dir().join(format!("vf-logs-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (log, panic) = (root.join("vitaforge.log"), root.join("panic.log"));
+        let line = "2026-12-19 00:00:00 [LOG] something happened while installing\n";
+        std::fs::write(&log, line.repeat(5000)).unwrap();
+        let text = crate::install::logs_for_upload_from(&log, &panic);
+        assert_eq!(text, format!("== vitaforge.log ==\n{}", line.repeat(5000)));
+        std::fs::write(&panic, "boom\n").unwrap();
+        assert!(crate::install::logs_for_upload_from(&log, &panic).ends_with("== panic.log ==\nboom\n"));
+        let tail = crate::install::file_tail(&log, 100).unwrap();
+        assert!(tail.starts_with("2026-12-19") && tail.len() < 100);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_discarded_dir_is_gone_at_once_and_trashed_in_the_background() {
+        let root = std::env::temp_dir().join(format!("vf-discard-{}", std::process::id()));
+        let (dir, trash) = (root.join("data_stage"), root.join("trash"));
+        std::fs::create_dir_all(dir.join("a/b")).unwrap();
+        std::fs::write(dir.join("a/b/f.bin"), b"x").unwrap();
+        let worker = crate::install::discard_dir_into(&dir, &trash).expect("trash thread");
+        assert!(!dir.exists());
+        worker.join().unwrap();
+        assert!(!trash.exists());
+        assert!(crate::install::discard_dir_into(&dir, &trash).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn vpk_links_are_told_from_pkgs() {
         assert!(crate::install::is_vpk_url("https://cdn.x/a/PCSF00092.vpk"));

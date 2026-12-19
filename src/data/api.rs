@@ -1010,14 +1010,15 @@ pub const REPORT_CATEGORIES: [(&str, &str); 11] = [
     ("network", "Network"),
     ("other", "Other"),
 ];
-/// `Ok(false)` when the server refused for rate limiting (400), `Ok(true)` when stored.
+/// `Ok(None)` when the server refused for rate limiting (400), else the stored report's id
+/// (0 if the server didn't say, so no logs get attached).
 pub async fn post_report(
     category: &str,
     message: &str,
     app_id: Option<i64>,
     app_version: &str,
     title_id: &str,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Option<i64>> {
     let response = send_authed(|| request(reqwest::Method::POST, "/reports")
         .json(&serde_json::json!({
             "category": category,
@@ -1026,6 +1027,24 @@ pub async fn post_report(
             "app_version": app_version,
             "title_id": title_id,
         })))
+        .await?;
+    if response.status() == reqwest::StatusCode::BAD_REQUEST {
+        return Ok(None);
+    }
+    let body: serde_json::Value = response.error_for_status()?.json().await.unwrap_or_default();
+    Ok(Some(body["id"].as_i64().unwrap_or(0)))
+}
+/// `gzip` is the logs, compressed: a report of their own (Settings → Send logs), or attached to
+/// `report_id` (Report problem on a game's page). `Ok(false)` when rate limited.
+pub async fn post_logs(gzip: Vec<u8>, report_id: Option<i64>) -> anyhow::Result<bool> {
+    let mut path = concat!("/reports/logs?app_version=", env!("CARGO_PKG_VERSION")).to_owned();
+    if let Some(id) = report_id {
+        path.push_str(&format!("&report_id={id}"));
+    }
+    let path = path.as_str();
+    let response = send_authed(|| request(reqwest::Method::POST, path)
+        .header(reqwest::header::CONTENT_TYPE, "application/gzip")
+        .body(gzip.clone()))
         .await?;
     if response.status() == reqwest::StatusCode::BAD_REQUEST {
         return Ok(false);

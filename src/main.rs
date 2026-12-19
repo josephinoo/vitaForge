@@ -116,7 +116,9 @@ fn run() -> anyhow::Result<()> {
         for console in &roms::ROM_CONSOLES {
             let _ = std::fs::create_dir_all(roms::storage_dir_for(console.code));
         }
+        install::purge_leftovers();
     });
+    data::settings::reset_bg_mode_once();
     install::log_file("boot: creating app");
     let app = App::new()?;
     install::log_file("boot: entering shell");

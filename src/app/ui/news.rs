@@ -38,7 +38,7 @@ fn badge(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
         });
 }
 
-fn scrim(ctx: &egui::Context, id: &str, commands: &mut Vec<AppCommand>) {
+pub(super) fn scrim(ctx: &egui::Context, id: &str, commands: &mut Vec<AppCommand>) {
     egui::Area::new(egui::Id::new(id)).fixed_pos(egui::Pos2::ZERO).order(egui::Order::Middle).show(ctx, |ui| {
         let (bg, response) = ui.allocate_exact_size(ui.ctx().screen_rect().size(), egui::Sense::click());
         ui.painter().rect_filled(bg, 0.0, egui::Color32::from_black_alpha(175));
@@ -48,7 +48,7 @@ fn scrim(ctx: &egui::Context, id: &str, commands: &mut Vec<AppCommand>) {
     });
 }
 
-fn card(ctx: &egui::Context, id: &str, stroke: egui::Color32, width: f32, body: impl FnOnce(&mut egui::Ui)) {
+pub(super) fn card(ctx: &egui::Context, id: &str, stroke: egui::Color32, width: f32, body: impl FnOnce(&mut egui::Ui)) {
     egui::Area::new(egui::Id::new(id))
         .anchor(egui::Align2::CENTER_CENTER, theme::rise(ctx, egui::Id::new(id)))
         .order(egui::Order::Foreground)
