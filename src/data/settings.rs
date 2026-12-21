@@ -278,7 +278,7 @@ fn dir_in(settings: &Settings, rom_type: &str) -> String {
         .unwrap_or_else(|| crate::roms::default_dir(rom_type))
 }
 
-static SETTINGS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static SETTINGS_CACHE: std::sync::Mutex<Option<Settings>> = std::sync::Mutex::new(None);
 
 fn settings_path() -> std::path::PathBuf {
     #[cfg(test)]
@@ -292,9 +292,12 @@ fn settings_path() -> std::path::PathBuf {
 }
 
 pub fn load() -> Settings {
-    let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = SETTINGS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cached) = guard.as_ref() {
+        return cached.clone();
+    }
     let path = settings_path();
-    match std::fs::read(&path) {
+    let loaded = match std::fs::read(&path) {
         Ok(bytes) => match serde_json::from_slice::<Settings>(&bytes) {
             Ok(settings) => settings,
             Err(err) => {
@@ -302,17 +305,21 @@ pub fn load() -> Settings {
                 Settings::default()
             }
         },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Settings::default(),
         Err(err) => {
             crate::install::log_file(&format!("settings read failed from {}: {err}", path.display()));
             Settings::default()
         }
-    }
+    };
+    *guard = Some(loaded.clone());
+    loaded
 }
 
 pub fn save(settings: &Settings) {
-    let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = SETTINGS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let path = settings_path();
     save_to(&path, settings);
+    *guard = Some(settings.clone());
 }
 
 fn save_to(path: &std::path::Path, settings: &Settings) {
@@ -382,6 +389,19 @@ mod tests {
         assert!(!loaded.install_notifications);
         assert!(!path.with_extension("json.tmp").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_caches_in_memory_and_save_updates_cache() {
+        let mut s = Settings::default();
+        s.install_notifications = false;
+        save(&s);
+        let _ = std::fs::remove_file(settings_path());
+        assert!(!load().install_notifications);
+        s.install_notifications = true;
+        save(&s);
+        assert!(load().install_notifications);
+        let _ = std::fs::remove_file(settings_path());
     }
 
     #[test]
