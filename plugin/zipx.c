@@ -116,6 +116,7 @@ static int read_entry(int fd, int64_t off, entry_t *e)
 	e->next_off_delta = 46 + nlen + elen + clen;
 	if (read_at(fd, off + 46, name_buf, nlen)) return io_fail("zipx: read index failed", off, NULL);
 	name_buf[nlen] = 0;
+	for (uint32_t i = 0; i < nlen; i++) if (name_buf[i] == '\\') name_buf[i] = '/';
 	if (e->csize == 0xFFFFFFFFu || e->usize == 0xFFFFFFFFu || e->lho == 0xFFFFFFFFu) {
 		static unsigned char ex[4096];
 		if (read_at(fd, off + 46 + nlen, ex, elen)) return io_fail("zipx: read index failed", off, NULL);
@@ -295,6 +296,7 @@ static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
 				if (z != Z_OK && z != Z_STREAM_END && z != Z_BUF_ERROR) { rc = ZIPX_E_FORMAT; break; }
 				uint32_t have = CHUNK - zs.avail_out;
 				if (have) {
+					if (wrote > e->usize || have > e->usize - wrote) { rc = ZIPX_E_CRC; break; }
 					uint64_t t1 = plat_us();
 					int w = plat_write(out, out_buf, have);
 					uint64_t t2 = plat_us();
@@ -354,6 +356,7 @@ int zipx_extract(const char *zip_path, const char *dest_dir, int overwrite, zipx
 		rc = read_entry(fd, (int64_t)off, &e);
 		if (rc) break;
 		if (!zipx_name_ok(name_buf, e.name_len)) { rc = ZIPX_E_PATH; break; }
+		if (e.usize > UINT64_MAX - total) { rc = ZIPX_E_FORMAT; break; }
 		total += e.usize;
 		if (join(dest_dir, name_buf, "")) { rc = ZIPX_E_PATH; break; }
 		off += e.next_off_delta;

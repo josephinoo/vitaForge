@@ -113,10 +113,11 @@ static int wd_thread(SceSize a, void *p)
 		sceKernelLockMutex(wd_lock, 1, NULL);
 		if (wd_sock < 0) { wd_running = 0; sceKernelUnlockMutex(wd_lock, 1); break; }
 		uint64_t now = sceKernelGetProcessTimeWide();
-		if (now - wd_rx_us > STALL_US) {
-			plat_log("stall: aborting download socket", (int)((now - wd_rx_us) / 1000000));
+		uint64_t last_rx = __atomic_load_n(&wd_rx_us, __ATOMIC_RELAXED);
+		if (now - last_rx > STALL_US) {
+			plat_log("stall: aborting download socket", (int)((now - last_rx) / 1000000));
 			sceNetSocketAbort(wd_sock, 0);
-			wd_rx_us = now; /* once per stall */
+			__atomic_store_n(&wd_rx_us, now, __ATOMIC_RELAXED); /* once per stall */
 		}
 		sceKernelUnlockMutex(wd_lock, 1);
 	}
@@ -128,7 +129,7 @@ static void wd_watch(int sock)
 	if (wd_lock < 0) wd_lock = sceKernelCreateMutex("vitaforge_wd", 0, 0, NULL);
 	if (wd_lock < 0) return;
 	sceKernelLockMutex(wd_lock, 1, NULL);
-	wd_rx_us = sceKernelGetProcessTimeWide();
+	__atomic_store_n(&wd_rx_us, sceKernelGetProcessTimeWide(), __ATOMIC_RELAXED);
 	wd_sock = sock;
 	if (sock >= 0 && !wd_running) {
 		SceUID t = sceKernelCreateThread("vitaforge_wd", wd_thread, 0x80, 0x1000, 0, 0, NULL);
@@ -256,17 +257,19 @@ static int par_worker(SceSize args, void *argp)
 				}
 			}
 		}
+		DaemonHttpStream *close_st = NULL;
 		if (got != cur.len && st) {
-			daemon_http_close(st);
+			close_st = st;
 			st = NULL;
 		}
 
 		sceKernelLockMutex(ctx->lock, 1, NULL);
 		ctx->socks[id] = -1;
+		int do_abort = -1;
 		if (got == cur.len && !ctx->abort) {
-			int winner = 0, abort_w = -1;
-			dl_sched_done(&ctx->sched, id, cur.chunk_idx, cur.is_hedge, &winner, &abort_w);
-			if (abort_w >= 0 && ctx->socks[abort_w] >= 0) sceNetSocketAbort(ctx->socks[abort_w], 0);
+			int winner = 0;
+			dl_sched_done(&ctx->sched, id, cur.chunk_idx, cur.is_hedge, &winner, &do_abort);
+			if (do_abort >= 0 && ctx->socks[do_abort] >= 0) sceNetSocketAbort(ctx->socks[do_abort], 0);
 			if (winner) sceKernelSetEventFlag(ctx->write_evf, 1);
 		} else {
 			if (!ctx->logged_fail && !ctx->abort) {
@@ -283,16 +286,18 @@ static int par_worker(SceSize args, void *argp)
 			have_nxt = 0;
 		}
 		sceKernelUnlockMutex(ctx->lock, 1);
+		/* Close after clearing ctx->socks[id] so a reused FD can never be aborted as this worker. */
+		if (close_st) daemon_http_close(close_st);
 
 		have_cur = have_nxt;
 		piped = have_nxt;
 		if (have_nxt) cur = nxt;
 	}
 
-	if (st) daemon_http_close(st);
 	sceKernelLockMutex(ctx->lock, 1, NULL);
 	ctx->socks[id] = -1;
 	sceKernelUnlockMutex(ctx->lock, 1);
+	if (st) daemon_http_close(st);
 	return sceKernelExitThread(0);
 }
 
@@ -306,7 +311,7 @@ static int dl_get_parallel(const char *url, const char *part, int64_t have, dl_p
 	                                              final_url, sizeof(final_url));
 	if (probe) daemon_http_close(probe);
 	if (status && code) *status = code;
-	if (code == 416) return DL_OK;
+	if (code == 416) return DL_E_FALLBACK;
 	if (code != 206 || !final_url[0] || total < PAR_MIN_TOTAL || (uint64_t)have >= total)
 		return DL_E_FALLBACK;
 
@@ -506,7 +511,7 @@ int dl_get(const char *url, const char *part, dl_progress cb, void *user, int *s
 			read_us += t1 - t0;
 			if (n <= 0) break;
 			fill += n;
-			wd_rx_us = sceKernelGetProcessTimeWide();
+			__atomic_store_n(&wd_rx_us, sceKernelGetProcessTimeWide(), __ATOMIC_RELAXED);
 			if (t1 - gather_t0 >= 1000000u) break;
 		}
 		if (fill) {

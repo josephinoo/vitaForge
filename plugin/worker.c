@@ -348,13 +348,15 @@ static int verify_md5(const char *path)
 	int fd = plat_open(path, PLAT_R);
 	if (fd < 0) { plat_free(buf); return -1; }
 	md5_init(&m);
-	for (int n; (n = plat_read(fd, buf, MD5_BUF)) > 0;) {
+	int n;
+	while ((n = plat_read(fd, buf, MD5_BUF)) > 0) {
 		md5_update(&m, buf, (size_t)n);
 		plat_sleep_ms(4);
 		if (cancel_requested()) { plat_close(fd); plat_free(buf); return 2; }
 	}
 	plat_close(fd);
 	plat_free(buf);
+	if (n < 0) return -1;
 	md5_hex(&m, hex);
 	for (int i = 0; i < 32; i++) /* case-insensitive compare */
 		if ((hex[i] | 0x20) != (C.job.md5[i] | 0x20)) return 1;

@@ -66,7 +66,7 @@ static int build_head_bin(const char *stage, char *tid_out)
 	sceClibSnprintf(path, sizeof(path), "%s/sce_sys/param.sfo", stage);
 	SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
 	if (fd < 0) return -1;
-	uint8_t *sfo = (uint8_t *)plat_alloc(32 * 1024);
+	uint8_t *sfo = (uint8_t *)plat_alloc(32 * 1024 + 1);
 	if (!sfo) { sceIoClose(fd); return -1; }
 	int sfo_len = sceIoRead(fd, sfo, 32 * 1024);
 	sceIoClose(fd);
@@ -74,17 +74,19 @@ static int build_head_bin(const char *stage, char *tid_out)
 		plat_free(sfo);
 		return -1;
 	}
+	sfo[sfo_len] = 0;
 
 	uint32_t key_off = rd_le32(&sfo[8]);
 	uint32_t data_off = rd_le32(&sfo[12]);
 	uint32_t count = rd_le32(&sfo[16]);
 	char title_id[16] = { 0 }, content_id[48] = { 0 };
-	for (uint32_t i = 0; i < count && (0x14u + i * 16u + 16u) <= (uint32_t)sfo_len; i++) {
+	uint64_t sfo_sz = (uint64_t)sfo_len;
+	for (uint32_t i = 0; i < count && (0x14ull + (uint64_t)i * 16ull + 16ull) <= sfo_sz; i++) {
 		size_t e = 0x14u + i * 16u;
 		uint16_t k = rd_le16(&sfo[e]);
 		uint32_t dlen = rd_le32(&sfo[e + 4]);
 		uint32_t doff = rd_le32(&sfo[e + 12]);
-		if (key_off + k >= (uint32_t)sfo_len || data_off + doff + dlen > (uint32_t)sfo_len) continue;
+		if ((uint64_t)key_off + k >= sfo_sz || (uint64_t)data_off + doff + dlen > sfo_sz) continue;
 		const char *kn = (const char *)&sfo[key_off + k];
 		if (!strcmp(kn, "TITLE_ID") && dlen <= sizeof(title_id)) {
 			memcpy(title_id, &sfo[data_off + doff], dlen);
@@ -145,12 +147,17 @@ static void rm_tree(const char *dir, int depth)
 	SceUID dfd = sceIoDopen(dir);
 	if (dfd < 0) return;
 	SceIoDirent ent;
+	memset(&ent, 0, sizeof(ent));
 	while (sceIoDread(dfd, &ent) > 0) {
-		if (!strcmp(ent.d_name, ".") || !strcmp(ent.d_name, "..")) continue;
+		if (!strcmp(ent.d_name, ".") || !strcmp(ent.d_name, "..")) {
+			memset(&ent, 0, sizeof(ent));
+			continue;
+		}
 		char child[512];
 		sceClibSnprintf(child, sizeof(child), "%s/%s", dir, ent.d_name);
 		if (SCE_S_ISDIR(ent.d_stat.st_mode)) rm_tree(child, depth + 1);
 		else sceIoRemove(child);
+		memset(&ent, 0, sizeof(ent));
 	}
 	sceIoDclose(dfd);
 	sceIoRmdir(dir);
@@ -192,15 +199,18 @@ static int promote_dir(const char *stage)
 		}
 		plat_log("promoter start", res);
 		if (res >= 0) {
+			int finished = 0;
 			for (int polls = 0; polls < 6000; polls++) {
 				int state = 0;
-				if (scePromoterUtilityGetState(&state) < 0 || state == 0) break;
+				int sr = scePromoterUtilityGetState(&state);
+				if (sr < 0) break;
+				if (state == 0) { finished = 1; break; }
 				sceKernelDelayThread(250 * 1000); /* 15 ms polls woke SceShell's core 66x a second through the whole install */
 			}
-			int op_res = 0;
-			scePromoterUtilityGetResult(&op_res);
+			int op_res = -1;
+			int gr = finished ? scePromoterUtilityGetResult(&op_res) : -1;
 			plat_log("promoter res", op_res);
-			ok = (!path_exists(stage) || op_res == 0);
+			ok = (finished && gr >= 0 && op_res == 0);
 		}
 		scePromoterUtilityExit();
 	}
