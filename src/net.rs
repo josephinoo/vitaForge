@@ -6,23 +6,34 @@ mod runtime_tests;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 pub const USER_AGENT: &str = concat!("VitaForge/", env!("CARGO_PKG_VERSION"));
+fn build_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+        .pool_max_idle_per_host(8)
+        .tcp_keepalive(Duration::from_secs(60))
+        .dns_resolver(std::sync::Arc::new(dns::Dns))
+        .use_preconfigured_tls(tls_config())
+        .build()
+        .expect("failed to build the shared http client")
+}
+
+/// Separate pools for the main multi-thread runtime and bg_engine's parked current_thread
+/// runtime: idle hyper connections from a parked reactor hang when reused by the other.
 pub fn client() -> reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            reqwest::Client::builder()
-                .user_agent(USER_AGENT)
-                .redirect(reqwest::redirect::Policy::limited(10))
-                .connect_timeout(CONNECT_TIMEOUT)
-                .read_timeout(READ_TIMEOUT)
-                .pool_max_idle_per_host(8)
-                .tcp_keepalive(Duration::from_secs(60))
-                .dns_resolver(std::sync::Arc::new(dns::Dns))
-                .use_preconfigured_tls(tls_config())
-                .build()
-                .expect("failed to build the shared http client")
-        })
-        .clone()
+    static MAIN_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    static BG_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    let is_bg = matches!(
+        tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()),
+        Ok(tokio::runtime::RuntimeFlavor::CurrentThread)
+    );
+    if is_bg {
+        BG_CLIENT.get_or_init(build_client).clone()
+    } else {
+        MAIN_CLIENT.get_or_init(build_client).clone()
+    }
 }
 
 /// Brings SceNet up once, on the main thread, before any worker can race it: newlib's lazy

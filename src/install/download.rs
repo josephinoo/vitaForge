@@ -522,12 +522,9 @@ fn saved_segments(dest: &Path) -> Option<usize> {
 }
 pub fn remove_parts(dest: &Path) {
     let _ = std::fs::remove_file(layout_path(dest));
-    // pieces are started in order, so the first one that isn't there ends the run
+    // Scan every possible segment: dynamic piece assignment can leave sparse .part files.
     for i in 1..MAX_SEGMENTS {
-        let part = part_path(dest, i);
-        if std::fs::remove_file(&part).is_err() && !part.exists() {
-            break;
-        }
+        let _ = std::fs::remove_file(part_path(dest, i));
     }
 }
 /// Bytes on disk for `dest` across all its parts.
@@ -535,8 +532,7 @@ fn downloaded_len_of(dest: &Path, i: usize) -> u64 {
     std::fs::metadata(part_path(dest, i)).map(|m| m.len()).unwrap_or(0)
 }
 pub fn downloaded_len(dest: &Path) -> u64 {
-    downloaded_len_of(dest, 0)
-        + (1..MAX_SEGMENTS).map_while(|i| std::fs::metadata(part_path(dest, i)).ok().map(|m| m.len())).sum::<u64>()
+    (0..MAX_SEGMENTS).map(|i| downloaded_len_of(dest, i)).sum()
 }
 /// Streams `paths` in order through `sink`, reporting whole-percent progress.
 fn stream_files(
@@ -853,17 +849,8 @@ async fn fetch_file_from(
     join: bool,
 ) -> Result<()> {
     wait_for_network(tx, cancel, crate::net::is_online).await?;
-    // A probe lost to a network hiccup would cost the whole file its 4 connections: try it 3 times.
-    let mut probe = None;
-    for attempt in 0..3u64 {
-        if attempt > 0 {
-            tokio::time::sleep(Duration::from_secs(attempt)).await;
-        }
-        probe = or_cancelled(cancel, async { Ok(probe_parallel(url).await) }).await?;
-        if probe.is_some() {
-            break;
-        }
-    }
+    // probe_parallel already retries retryable failures internally (3 attempts).
+    let probe = or_cancelled(cancel, async { Ok(probe_parallel(url).await) }).await?;
     if probe.is_none() {
         crate::install::log_file("parallel: range probe failed, using one connection");
     }
@@ -1455,6 +1442,20 @@ mod pieces_tests {
         PartsReader::open(&dest).unwrap().read_to_end(&mut out).unwrap();
         assert!(out == *body, "the pieces don't make up the file");
         remove_parts(&dest);
+        let _ = std::fs::remove_file(&dest);
+    }
+
+    #[test]
+    fn sparse_parts_are_counted_and_removed() {
+        let dest = std::env::temp_dir().join(format!("vf_sparse_parts_{}", std::process::id()));
+        let _ = std::fs::remove_file(&dest);
+        remove_parts(&dest);
+        std::fs::write(&dest, b"123").unwrap();
+        // Deliberately skip part 1 to simulate a dynamic segment failing before creation.
+        std::fs::write(part_path(&dest, 2), b"4567").unwrap();
+        assert_eq!(downloaded_len(&dest), 7);
+        remove_parts(&dest);
+        assert!(!part_path(&dest, 2).exists());
         let _ = std::fs::remove_file(&dest);
     }
 }

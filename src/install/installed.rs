@@ -440,6 +440,7 @@ impl InstalledIndex {
         if key.is_empty() {
             return;
         }
+        self.version_cache.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         states.insert(key.to_owned(), InstallState::Installed);
         self.set_counts(&states);
@@ -1306,5 +1307,22 @@ mod clash_tests {
         assert_eq!(super::clash_name("Alpha", &a, &apps), None);
         assert_eq!(super::clash_name("Unknown", &b, &apps), None);
         assert_eq!(super::clash_name("", &b, &apps), None);
+    }
+
+    #[test]
+    fn mark_installed_evicts_cached_version() {
+        let idx = super::InstalledIndex::new();
+        idx.version_cache
+            .lock()
+            .unwrap()
+            .insert(
+                "TESTKEY01".into(),
+                super::InstalledVersionInfo {
+                    app_ver: Some("1.0.0".into()),
+                    installed_at: None,
+                },
+            );
+        idx.mark_installed("TESTKEY01");
+        assert!(!idx.version_cache.lock().unwrap().contains_key("TESTKEY01"));
     }
 }
