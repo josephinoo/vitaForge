@@ -169,6 +169,9 @@ impl CancelToken {
             return;
         }
         let notified = self.notify.notified();
+        tokio::pin!(notified);
+        // Register the waiter before re-checking so a concurrent cancel() cannot be missed.
+        notified.as_mut().enable();
         if self.is_cancelled() {
             return;
         }
@@ -526,8 +529,12 @@ impl Drop for BackgroundEngine {
 }
 
 fn worker_loop(state: Arc<Mutex<SharedState>>, signal: Arc<EventSignal>) {
+    crate::lower_background_priority();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
+        .max_blocking_threads(2)
+        .thread_stack_size(256 * 1024)
+        .on_thread_start(crate::lower_background_priority)
         .build()
         .expect("failed to build bg-engine current_thread runtime");
 
@@ -792,5 +799,28 @@ mod tests {
         let snap = engine.snapshot(id).unwrap();
         assert_eq!(snap.state, JobState::Failed);
         assert_eq!(snap.error.as_deref(), Some("checksum mismatch"));
+    }
+
+    #[test]
+    fn cancel_token_wakes_waiter_and_returns_immediately_when_already_cancelled() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let token = CancelToken::new();
+            token.cancel();
+            tokio::time::timeout(Duration::from_millis(200), token.cancelled())
+                .await
+                .expect("already-cancelled token must resolve immediately");
+
+            let token2 = CancelToken::new();
+            let trigger = token2.clone();
+            let handle = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(15));
+                trigger.cancel();
+            });
+            tokio::time::timeout(Duration::from_secs(2), token2.cancelled())
+                .await
+                .expect("waiter must wake on concurrent cancel");
+            handle.join().unwrap();
+        });
     }
 }

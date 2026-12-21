@@ -439,9 +439,10 @@ void unpack_psp_eboot(const char* path, const aes128_key* pkg_key, const uint8_t
                     size_t insize = ISO_SECTOR_SIZE;
                     size_t outsize = sizeof(output);
 
-                    tdefl_compressor c;
-                    tdefl_init(&c, cso_compress_flags);
-                    tdefl_status st = tdefl_compress(&c, data + n, &insize, output, &outsize, TDEFL_FINISH);
+                    tdefl_compressor* c = sys_realloc(NULL, sizeof(*c));
+                    tdefl_init(c, cso_compress_flags);
+                    tdefl_status st = tdefl_compress(c, data + n, &insize, output, &outsize, TDEFL_FINISH);
+                    sys_realloc(c, 0);
                     if (st == TDEFL_STATUS_DONE)
                     {
                         out_write(output, (uint32_t)outsize);
@@ -479,9 +480,10 @@ void unpack_psp_eboot(const char* path, const aes128_key* pkg_key, const uint8_t
                     size_t insize = ISO_SECTOR_SIZE;
                     size_t outsize = sizeof(output);
 
-                    tdefl_compressor c;
-                    tdefl_init(&c, cso_compress_flags);
-                    tdefl_status st = tdefl_compress(&c, uncompressed + n, &insize, output, &outsize, TDEFL_FINISH);
+                    tdefl_compressor* c = sys_realloc(NULL, sizeof(*c));
+                    tdefl_init(c, cso_compress_flags);
+                    tdefl_status st = tdefl_compress(c, uncompressed + n, &insize, output, &outsize, TDEFL_FINISH);
+                    sys_realloc(c, 0);
                     if (st == TDEFL_STATUS_DONE)
                     {
                         out_write(output, (uint32_t)outsize);
