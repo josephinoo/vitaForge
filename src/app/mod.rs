@@ -1128,7 +1128,6 @@ impl App {
                 AppCommand::Input(InputCommand::Back) => {
                     self.bg_plugin_prompt = None;
                     self.audio.play(crate::audio::Sfx::HideModal);
-                    crate::data::settings::note_bg_offer_declined();
                 }
                 _ => {}
             }
@@ -1595,7 +1594,10 @@ impl App {
                 if self.install.as_ref().is_some_and(|job| job.progress.is_finished()) {
                     self.install = None;
                 }
-                for entry in queue {
+                for mut entry in queue {
+                    if crate::install::update_skips_data(&entry) {
+                        entry.data_url = None;
+                    }
                     self.start_install(entry);
                 }
                 // The batch counts everything ahead of it in the queue too: "3/7" means 7 installs to go.

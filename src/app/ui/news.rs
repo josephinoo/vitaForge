@@ -174,7 +174,7 @@ pub fn news_modal(
                         let unread = !read.contains(&item.id);
                         let response = egui::Frame::NONE
                             .fill(if focused { pal().bg_card_hover } else { egui::Color32::TRANSPARENT })
-                            .stroke(egui::Stroke::new(if focused { 2.0 } else { 0.0 }, pal().accent))
+                            .stroke(egui::Stroke::new(if focused { 2.0_f32 } else { 0.0 }, pal().accent))
                             .corner_radius(RADIUS_SM)
                             .inner_margin(egui::vec2(10.0, 6.0))
                             .show(ui, |ui| {

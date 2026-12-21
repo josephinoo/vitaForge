@@ -210,10 +210,6 @@ impl InstalledIndex {
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
-    /// A full scan has finished since the last forced refresh (the loading screen waits on it).
-    pub fn scanned(&self) -> bool {
-        !self.scanning.load(Ordering::Acquire) && self.scanned_at.lock().unwrap_or_else(|e| e.into_inner()).is_some()
-    }
     fn set_counts(&self, states: &HashMap<String, InstallState>) {
         *self.counts.lock().unwrap_or_else(|e| e.into_inner()) = count_states(states);
         self.generation.fetch_add(1, Ordering::AcqRel);
@@ -1096,15 +1092,6 @@ mod tests {
         index.publish(HashMap::from([("b".to_owned(), InstallState::Outdated)]), true);
         assert_eq!(index.counts(), c1, "same totals");
         assert!(index.generation() > g1, "but a new generation");
-    }
-    #[test]
-    fn scanned_is_false_until_a_scan_finishes() {
-        let index = super::InstalledIndex::new();
-        assert!(!index.scanned());
-        *index.scanned_at.lock().unwrap() = Some(std::time::Instant::now());
-        assert!(index.scanned());
-        index.scanning.store(true, std::sync::atomic::Ordering::Release);
-        assert!(!index.scanned(), "a rescan in flight");
     }
     #[test]
     fn resolve_version_prefers_newer_sfo_in_same_format() {

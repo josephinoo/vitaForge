@@ -95,7 +95,6 @@ pub mod hash;
 #[doc(hidden)]
 pub mod imp;
 
-pub use hash::*;
 use imp::{get_imp, Adler32Imp};
 
 /// An adler32 hash generator type.

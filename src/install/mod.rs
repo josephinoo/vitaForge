@@ -1648,26 +1648,6 @@ fn release_url(catalog_url: &str, catalog_version: &str, release: Option<github:
         _ => catalog_url.to_owned(),
     }
 }
-/// Moves every file under `from` into `to`, replacing same-named files. Whole
-/// folders are renamed when absent at the target; copy is the cross-device fallback.
-fn move_tree(from: &Path, to: &Path) -> Result<()> {
-    std::fs::create_dir_all(to).with_context(|| format!("couldn't create {}", to.display()))?;
-    for item in std::fs::read_dir(from)? {
-        let item = item?;
-        let (src, dst) = (item.path(), to.join(item.file_name()));
-        if item.file_type()?.is_dir() {
-            if dst.is_dir() || std::fs::rename(&src, &dst).is_err() {
-                move_tree(&src, &dst)?;
-            }
-        } else {
-            let _ = std::fs::remove_file(&dst);
-            if std::fs::rename(&src, &dst).is_err() {
-                copy_over(&src, &dst)?;
-            }
-        }
-    }
-    Ok(())
-}
 /// Compares the unpacked eboot with the digest the catalog published, so a
 /// corrupt or swapped download is refused before it replaces a working app.
 async fn check_digest(entry: &AppEntry, dir: &Path) -> Result<()> {
@@ -2568,7 +2548,7 @@ mod tests {
 
     #[test]
     fn a_github_release_never_replaces_a_newer_catalog_build() {
-        let release = |tag: &str| Some(crate::install::github::LatestRelease { vpk_url: format!("gh/{tag}"), vpk_size: 0, tag: tag.into() });
+        let release = |tag: &str| Some(crate::install::github::LatestRelease { vpk_url: format!("gh/{tag}"), tag: tag.into() });
         // the GreenVita case: the catalog is on a beta, GitHub's "latest" skips it
         assert_eq!(crate::install::release_url("cat/beta8", "0.3.10-beta.8", release("v0.3.9")), "cat/beta8");
         assert_eq!(crate::install::release_url("cat/1.0", "1.0", release("v1.0")), "cat/1.0");
@@ -2598,22 +2578,6 @@ mod tests {
         check_free_space, parse_plugin_plan, required_bytes, separate_downloads, sanitize_data_dest, transfer_detail,
         validated_tai_path,
     };
-    #[test]
-    fn move_tree_merges_into_existing_data() {
-        let root = std::env::temp_dir().join(format!("vf_move_tree_{}", std::process::id()));
-        let (stage, dest) = (root.join("stage"), root.join("dest"));
-        std::fs::create_dir_all(stage.join("game/new")).unwrap();
-        std::fs::create_dir_all(dest.join("game")).unwrap();
-        std::fs::write(stage.join("game/a.bin"), "new").unwrap();
-        std::fs::write(stage.join("game/new/b.bin"), "b").unwrap();
-        std::fs::write(dest.join("game/a.bin"), "old").unwrap();
-        std::fs::write(dest.join("game/save.dat"), "keep").unwrap();
-        super::move_tree(&stage, &dest).unwrap();
-        assert_eq!(std::fs::read_to_string(dest.join("game/a.bin")).unwrap(), "new");
-        assert_eq!(std::fs::read_to_string(dest.join("game/new/b.bin")).unwrap(), "b");
-        assert_eq!(std::fs::read_to_string(dest.join("game/save.dat")).unwrap(), "keep");
-        let _ = std::fs::remove_dir_all(&root);
-    }
     #[test]
     fn shows_percent_and_eta_once_there_is_history() {
         assert_eq!(transfer_detail(5 * 1024 * 1024, Some(10 * 1024 * 1024), 10), "50% · 5.0/10.0 MiB · 0.50 MiB/s · ~0:10 left");
