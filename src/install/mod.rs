@@ -1628,8 +1628,10 @@ async fn run_vita(
         if try_queue_bg_data(entry, data_url, data_dest).await? {
             return Ok(Progress::DataQueued);
         }
+        crate::app::install_queue::record_pending_data(entry);
         let md5 = fetch_data(data_url, &temp_data_path(entry), tx, cancel).await?;
         extract_after_promote(&temp_data_path(entry), data_dest, md5, tx, cancel).await?;
+        crate::app::install_queue::clear_pending_data(&entry.id);
         if defer {
             installed::stamp_aux_hash(&Path::new("ux0:app").join(&titleid), &entry.hash2);
         }

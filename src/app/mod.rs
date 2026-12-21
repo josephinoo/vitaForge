@@ -4,7 +4,7 @@ pub mod i18n;
 pub mod icons;
 mod catalog_state;
 mod install_flow;
-mod install_queue;
+pub(crate) mod install_queue;
 mod modals;
 mod settings_flow;
 #[cfg(test)]
