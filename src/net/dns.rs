@@ -16,14 +16,20 @@ const ATTEMPTS: usize = 2;
 const TTL: Duration = Duration::from_secs(600);
 
 type Cache = Mutex<HashMap<String, (Ipv4Addr, Instant)>>;
+type InFlight = Mutex<HashMap<String, tokio::sync::watch::Receiver<Option<Result<Ipv4Addr, String>>>>>;
 
 fn cache() -> &'static Cache {
     static CACHE: OnceLock<Cache> = OnceLock::new();
     CACHE.get_or_init(Default::default)
 }
 
-/// Fresh cache hit, else up to ATTEMPTS lookups, else the stale address, else an error.
-async fn resolve_with<F, Fut>(cache: &Cache, host: &str, lookup: F) -> Result<Ipv4Addr, String>
+fn inflight() -> &'static InFlight {
+    static INFLIGHT: OnceLock<InFlight> = OnceLock::new();
+    INFLIGHT.get_or_init(Default::default)
+}
+
+/// Fresh cache hit, else singleflight lookup (up to ATTEMPTS), else stale address, else error.
+async fn resolve_with<F, Fut>(cache: &Cache, inflight: &InFlight, host: &str, lookup: F) -> Result<Ipv4Addr, String>
 where
     F: Fn(String) -> Fut,
     Fut: Future<Output = Result<Ipv4Addr, String>>,
@@ -34,20 +40,49 @@ where
     {
         return Ok(ip);
     }
+    let (tx, mut waiter) = {
+        let mut map = inflight.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rx) = map.get(host) {
+            (None, Some(rx.clone()))
+        } else {
+            let (tx, rx) = tokio::sync::watch::channel(None);
+            map.insert(host.to_owned(), rx);
+            (Some(tx), None)
+        }
+    };
+    if let Some(ref mut rx) = waiter {
+        while rx.borrow().is_none() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+        if let Some(res) = rx.borrow().clone() {
+            return res;
+        }
+        return Err(format!("dns lookup for {host} failed: leader dropped"));
+    }
+    let tx = tx.expect("leader always holds sender");
     let started = Instant::now();
     let mut why = String::new();
+    let mut outcome = None;
     for _ in 0..ATTEMPTS {
         match lookup(host.to_owned()).await {
             Ok(ip) => {
                 cache.lock().unwrap_or_else(|e| e.into_inner()).insert(host.to_owned(), (ip, Instant::now()));
-                return Ok(ip);
+                outcome = Some(Ok(ip));
+                break;
             }
             Err(e) => why = e,
         }
     }
-    let stale = if known.is_some() { ", using the last address" } else { "" };
-    crate::install::log_file(&format!("dns: {host} failed after {:.1}s ({why}){stale}", started.elapsed().as_secs_f32()));
-    known.map(|(ip, _)| ip).ok_or_else(|| format!("dns lookup for {host} failed: {why}"))
+    let final_res = outcome.unwrap_or_else(|| {
+        let stale = if known.is_some() { ", using the last address" } else { "" };
+        crate::install::log_file(&format!("dns: {host} failed after {:.1}s ({why}){stale}", started.elapsed().as_secs_f32()));
+        known.map(|(ip, _)| ip).ok_or_else(|| format!("dns lookup for {host} failed: {why}"))
+    });
+    inflight.lock().unwrap_or_else(|e| e.into_inner()).remove(host);
+    let _ = tx.send(Some(final_res.clone()));
+    final_res
 }
 
 pub struct Dns;
@@ -56,7 +91,7 @@ impl reqwest::dns::Resolve for Dns {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_owned();
         Box::pin(async move {
-            let ip = resolve_with(cache(), &host, lookup).await?;
+            let ip = resolve_with(cache(), inflight(), &host, lookup).await?;
             let addrs: reqwest::dns::Addrs = Box::new(std::iter::once(SocketAddr::from((ip, 0))));
             Ok(addrs)
         })
@@ -67,13 +102,12 @@ impl reqwest::dns::Resolve for Dns {
 #[cfg(target_os = "vita")]
 async fn lookup(host: String) -> Result<Ipv4Addr, String> {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicI32, Ordering};
     use vitasdk_sys::*;
-    // rid: -1 not created yet, >= 0 live resolver, -2 aborted, -3 finished
-    let rid = Arc::new(AtomicI32::new(-1));
+    // (live resolver id, aborted): holding the lock prevents aborting a destroyed id.
+    let state = Arc::new(Mutex::new((None::<i32>, false)));
     let name = std::ffi::CString::new(host).map_err(|_| "bad host name".to_owned())?;
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let cell = rid.clone();
+    let cell = state.clone();
     std::thread::Builder::new()
         .name("dns".into())
         .stack_size(64 * 1024)
@@ -82,18 +116,32 @@ async fn lookup(host: String) -> Result<Ipv4Addr, String> {
                 let id = sceNetResolverCreate(c"vitaforge_dns".as_ptr(), std::ptr::null_mut(), 0);
                 if id < 0 {
                     Err(format!("create 0x{:08x}", id as u32))
-                } else if cell.compare_exchange(-1, id, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-                    sceNetResolverDestroy(id);
-                    Err("aborted".to_owned())
                 } else {
-                    let mut addr = SceNetInAddr { s_addr: 0 };
-                    let r = sceNetResolverStartNtoa(id, name.as_ptr(), &mut addr, 0, 0, 0);
-                    cell.store(-3, Ordering::SeqCst);
-                    sceNetResolverDestroy(id);
-                    if r < 0 {
-                        Err(format!("0x{:08x}", r as u32))
+                    let aborted = {
+                        let mut st = cell.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.1 {
+                            true
+                        } else {
+                            st.0 = Some(id);
+                            false
+                        }
+                    };
+                    if aborted {
+                        sceNetResolverDestroy(id);
+                        Err("aborted".to_owned())
                     } else {
-                        Ok(Ipv4Addr::from(u32::from_be(addr.s_addr)))
+                        let mut addr = SceNetInAddr { s_addr: 0 };
+                        let r = sceNetResolverStartNtoa(id, name.as_ptr(), &mut addr, 0, 0, 0);
+                        {
+                            let mut st = cell.lock().unwrap_or_else(|e| e.into_inner());
+                            st.0 = None;
+                        }
+                        sceNetResolverDestroy(id);
+                        if r < 0 {
+                            Err(format!("0x{:08x}", r as u32))
+                        } else {
+                            Ok(Ipv4Addr::from(u32::from_be(addr.s_addr)))
+                        }
                     }
                 }
             };
@@ -104,8 +152,9 @@ async fn lookup(host: String) -> Result<Ipv4Addr, String> {
         Ok(Ok(result)) => result,
         Ok(Err(_)) => Err("lookup thread died".to_owned()),
         Err(_) => {
-            let id = rid.swap(-2, Ordering::SeqCst);
-            if id >= 0 {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            st.1 = true;
+            if let Some(id) = st.0 {
                 unsafe { sceNetResolverAbort(id, 0) };
             }
             Err(format!("no answer in {}s", DEADLINE.as_secs()))
@@ -133,14 +182,15 @@ mod tests {
     #[tokio::test]
     async fn caches_retries_and_falls_back_to_the_last_address() {
         let cache = Cache::default();
+        let inflight = InFlight::default();
         let ip = Ipv4Addr::new(1, 2, 3, 4);
         let calls = AtomicUsize::new(0);
         let ok = |_: String| {
             calls.fetch_add(1, Ordering::SeqCst);
             async move { Ok(ip) }
         };
-        assert_eq!(resolve_with(&cache, "h", ok).await, Ok(ip));
-        assert_eq!(resolve_with(&cache, "h", ok).await, Ok(ip)); // fresh: no second lookup
+        assert_eq!(resolve_with(&cache, &inflight, "h", ok).await, Ok(ip));
+        assert_eq!(resolve_with(&cache, &inflight, "h", ok).await, Ok(ip)); // fresh: no second lookup
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         let fail = |_: String| {
@@ -148,8 +198,30 @@ mod tests {
             async { Err::<Ipv4Addr, _>("timeout".to_owned()) }
         };
         cache.lock().unwrap().get_mut("h").unwrap().1 = Instant::now() - TTL;
-        assert_eq!(resolve_with(&cache, "h", fail).await, Ok(ip)); // stale beats nothing
+        assert_eq!(resolve_with(&cache, &inflight, "h", fail).await, Ok(ip)); // stale beats nothing
         assert_eq!(calls.load(Ordering::SeqCst), 1 + ATTEMPTS);
-        assert!(resolve_with(&cache, "other", fail).await.is_err());
+        assert!(resolve_with(&cache, &inflight, "other", fail).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn concurrent_lookups_for_same_host_share_one_resolve() {
+        let cache = Cache::default();
+        let inflight = InFlight::default();
+        let ip = Ipv4Addr::new(5, 6, 7, 8);
+        let calls = AtomicUsize::new(0);
+        let slow = |_: String| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                Ok(ip)
+            }
+        };
+        let (a, b, c) = tokio::join!(
+            resolve_with(&cache, &inflight, "same.example", slow),
+            resolve_with(&cache, &inflight, "same.example", slow),
+            resolve_with(&cache, &inflight, "same.example", slow),
+        );
+        assert_eq!((a, b, c), (Ok(ip), Ok(ip), Ok(ip)));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
