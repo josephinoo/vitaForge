@@ -53,42 +53,38 @@ int vita_decode_jpeg_hw(const uint8_t *jpeg_data, size_t size, uint8_t *out_rgba
     }
 
     if (!g_jpeg_inited) {
-        if (vita_hw_init_jpeg() < 0) {
-            return -3;
-        }
-    }
-
-    SceJpegOutputInfo info;
-    memset(&info, 0, sizeof(info));
-
-    int res = sceJpegGetOutputInfo(jpeg_data, (SceSize)size, 0, 0, &info);
-    if (res < 0) {
-        return res;
-    }
-
-    *out_w = (int)info.width;
-    *out_h = (int)info.height;
-
-    size_t required_bytes = (size_t)info.width * (size_t)info.height * 4;
-    if (out_max_bytes < required_bytes) {
-        return -4;
+        vita_hw_init_jpeg();
     }
 
 #if defined(__vita__) || defined(PSP2)
-    static uint8_t s_coef_buf[64 * 1024] __attribute__((aligned(64)));
+    if (g_jpeg_inited) {
+        SceJpegOutputInfo info;
+        memset(&info, 0, sizeof(info));
 
-    // Set sentinel bytes: valid RGBA decoded from JPEG always sets alpha channel (byte 3, 7, etc.) to 0xFF.
-    // In emulators like Vita3K, sceJpegArmDecodeMJpeg is an unimplemented stub that returns 0 without writing any pixels.
-    if (required_bytes >= 16) {
-        memset(out_rgba, 0x55, 16);
-    }
+        int res = sceJpegGetOutputInfo(jpeg_data, (SceSize)size, 0, 0, &info);
+        if (res >= 0) {
+            *out_w = (int)info.width;
+            *out_h = (int)info.height;
 
-    res = sceJpegArmDecodeMJpeg(jpeg_data, (SceSize)size, 0, out_rgba, (SceSize)out_max_bytes, s_coef_buf, sizeof(s_coef_buf));
-    if (res >= 0) {
-        // Verify that hardware decoder actually wrote pixels (not a no-op stub)
-        if (required_bytes >= 16 && (out_rgba[0] != 0x55 || out_rgba[1] != 0x55 || out_rgba[2] != 0x55 || out_rgba[3] != 0x55)) {
-            vita_jpeg_last_used_hw = 1;
-            return res;
+            size_t required_bytes = (size_t)info.width * (size_t)info.height * 4;
+            if (out_max_bytes >= required_bytes) {
+                static uint8_t s_coef_buf[64 * 1024] __attribute__((aligned(64)));
+
+                // Set sentinel bytes: valid RGBA decoded from JPEG always sets alpha channel (byte 3, 7, etc.) to 0xFF.
+                // In emulators like Vita3K, sceJpegArmDecodeMJpeg is an unimplemented stub that returns 0 without writing any pixels.
+                if (required_bytes >= 16) {
+                    memset(out_rgba, 0x55, 16);
+                }
+
+                res = sceJpegArmDecodeMJpeg(jpeg_data, (SceSize)size, 0, out_rgba, (SceSize)out_max_bytes, s_coef_buf, sizeof(s_coef_buf));
+                if (res >= 0) {
+                    // Verify that hardware decoder actually wrote pixels (not a no-op stub)
+                    if (required_bytes >= 16 && (out_rgba[0] != 0x55 || out_rgba[1] != 0x55 || out_rgba[2] != 0x55 || out_rgba[3] != 0x55)) {
+                        vita_jpeg_last_used_hw = 1;
+                        return res;
+                    }
+                }
+            }
         }
     }
 #endif
