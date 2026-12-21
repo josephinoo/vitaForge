@@ -361,6 +361,7 @@ fn rows_locked() -> std::sync::MutexGuard<'static, Cache> {
         c.busy = true;
         // 256 KiB like the tokio workers: std's default reserved 2 MiB for every re-read
         let spawned = std::thread::Builder::new().name("dl-rows".into()).stack_size(256 * 1024).spawn(|| {
+            crate::lower_background_priority();
             let rows = snapshot();
             let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
             apply(&mut c, rows);

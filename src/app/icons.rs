@@ -116,6 +116,7 @@ impl IconCache {
         let disk_index = Arc::new(Mutex::new(lru));
         let scan_into = disk_index.clone();
         std::thread::spawn(move || {
+            crate::lower_background_priority();
             let found = disk_lru::scan(std::path::Path::new(CACHE_DIR));
             let pending = lock(&scan_into).load(found);
             pending.run();

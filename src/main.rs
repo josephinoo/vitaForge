@@ -67,15 +67,17 @@ pub(crate) fn idle_clocks() {}
 /// Network, decoding and file work runs one step below the UI thread (the way
 /// VitaOS runs its image loader), so a burst of icon decodes cannot take the
 /// CPU from a frame that is about to be drawn.
+/// Valid VitaOS user thread priority range is 64..=191 (lower = higher priority; default is 160).
+/// 0x1000_0100 is a creation sentinel, not a base mask for sceKernelChangeThreadPriority.
+const BELOW_UI_PRIORITY: i32 = 176;
 #[cfg(target_os = "vita")]
-fn lower_background_priority() {
-    const BELOW_UI: i32 = 0x1000_0110;
+pub(crate) fn lower_background_priority() {
     unsafe {
-        vitasdk_sys::sceKernelChangeThreadPriority(0, BELOW_UI);
+        vitasdk_sys::sceKernelChangeThreadPriority(0, BELOW_UI_PRIORITY);
     }
 }
 #[cfg(not(target_os = "vita"))]
-fn lower_background_priority() {}
+pub(crate) fn lower_background_priority() {}
 
 fn main() -> anyhow::Result<()> {
     #[cfg(target_os = "vita")]
@@ -123,4 +125,15 @@ fn run() -> anyhow::Result<()> {
     let app = App::new()?;
     install::log_file("boot: entering shell");
     shell::run(app)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BELOW_UI_PRIORITY;
+
+    #[test]
+    fn background_priority_is_valid_vita_user_priority_below_default() {
+        assert!((64..=191).contains(&BELOW_UI_PRIORITY));
+        assert!(BELOW_UI_PRIORITY > 160);
+    }
 }

@@ -36,8 +36,8 @@ const UI_SCALE: f32 = 1.3;
 const ACTIVE_FRAME_TIME: Duration = Duration::from_millis(16);
 const STICK_REPEAT_DELAY: Duration = Duration::from_millis(200);
 const STICK_REPEAT_INTERVAL: Duration = Duration::from_millis(70);
-/// Longest nap of the idle loop, so input and background work are still polled often.
-const IDLE_POLL: Duration = Duration::from_millis(50);
+/// Longest nap of the idle loop, so input and background work are still polled every frame.
+const IDLE_POLL: Duration = Duration::from_millis(16);
 /// Latin scripts only: 1024 wide holds every glyph size the UI uses.
 const FONT_ATLAS_SIDE: usize = 1024;
 /// Writes per-phase frame timings to the log. Off in normal builds: it hits ux0: from the render thread.
@@ -474,5 +474,15 @@ pub fn run(mut app: App) -> Result<()> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_poll_stays_within_one_frame() {
+        assert!(IDLE_POLL <= Duration::from_millis(16));
     }
 }
