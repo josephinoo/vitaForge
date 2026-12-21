@@ -565,10 +565,12 @@ fn discard_dir_into(path: &Path, trash: &Path) -> Option<std::thread::JoinHandle
 }
 
 fn empty_trash(trash: &Path) -> Option<std::thread::JoinHandle<()>> {
+    static TRASH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let trash = trash.to_path_buf();
     std::thread::Builder::new()
         .name("trash".into())
         .spawn(move || {
+            let _guard = TRASH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let started = std::time::Instant::now();
             let _ = std::fs::remove_dir_all(&trash);
             #[cfg(not(test))]
@@ -2108,8 +2110,9 @@ fn extract_streaming(
             return Err(unsupported("zip64 entry"));
         }
         let name = cd.get(at + 46..at + 46 + name_len).ok_or_else(|| anyhow::anyhow!("the zip index is truncated"))?;
+        let name = String::from_utf8_lossy(name).replace('\\', "/");
         entries.push(Entry {
-            name: String::from_utf8_lossy(name).into_owned(),
+            name,
             method: u16_at(&cd, at + 10),
             crc: u32_at(&cd, at + 16),
             compressed: compressed as u64,
@@ -2118,6 +2121,7 @@ fn extract_streaming(
         });
         at += 46 + name_len + extra_len + comment_len;
     }
+    drop(cd);
     if entries.len() != count as usize {
         return Err(unsupported("central directory doesn't match its entry count"));
     }
@@ -2184,7 +2188,9 @@ fn extract_streaming(
                 pos = entry.offset + 30 + skip + entry.compressed;
 
                 let relative = Path::new(&entry.name);
-                if !relative.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+                if !relative.components().all(|c| {
+                    matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir)
+                }) {
                     bail!("the zip has an unsafe path: {}", entry.name);
                 }
                 let out_path = dest.join(relative);
@@ -2920,5 +2926,48 @@ mod deferred_data_tests {
         cancel.store(true, Ordering::Relaxed);
         let err = extract_after_promote(&fx.dest(), &fx.app(), None, &tx, &cancel).await.unwrap_err();
         assert_eq!(err.to_string(), CANCELLED_MESSAGE);
+    }
+
+    #[test]
+    fn extract_streaming_normalizes_backslashes_and_rejects_traversal() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("vitaforge-bslash-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let good_zip = dir.join("good.zip");
+        {
+            let mut z = zip::ZipWriter::new(std::fs::File::create(&good_zip).unwrap());
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            z.add_directory("dir\\sub\\", opts).unwrap();
+            z.start_file("dir\\sub\\hello.txt", opts).unwrap();
+            z.write_all(b"world").unwrap();
+            z.start_file("./root.txt", opts).unwrap();
+            z.write_all(b"ok").unwrap();
+            z.finish().unwrap();
+        }
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut written = Vec::new();
+        let mut noop = |_, _, _, _| {};
+        let mut src = std::fs::File::open(&good_zip).unwrap();
+        extract_streaming(&mut src, &out, &cancel, &mut written, &mut noop).unwrap();
+        assert_eq!(std::fs::read(out.join("dir/sub/hello.txt")).unwrap(), b"world");
+        assert_eq!(std::fs::read(out.join("root.txt")).unwrap(), b"ok");
+
+        let bad_zip = dir.join("bad.zip");
+        {
+            let mut z = zip::ZipWriter::new(std::fs::File::create(&bad_zip).unwrap());
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            z.start_file("..\\evil.txt", opts).unwrap();
+            z.write_all(b"nope").unwrap();
+            z.finish().unwrap();
+        }
+        let mut src = std::fs::File::open(&bad_zip).unwrap();
+        let err = extract_streaming(&mut src, &out, &cancel, &mut written, &mut noop)
+            .unwrap_err();
+        assert!(err.to_string().contains("unsafe path"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
