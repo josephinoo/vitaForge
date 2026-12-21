@@ -198,8 +198,9 @@ pub struct App {
     queue_saved: Vec<String>,
     /// An "Update all" batch is running: counts its results and reports them at the end.
     pub update_active: bool,
-    /// Last look for PSP/PS1 PKGs the plugin finished (a few file reads: not every frame).
+    /// Last look for PSP/PS1 PKGs the plugin finished (scanned off the UI thread).
     bg_pkg_check: std::time::Instant,
+    bg_pkg_rx: Option<std::sync::mpsc::Receiver<Option<AppEntry>>>,
     pub update_total: usize,
     update_done: usize,
     update_failed: usize,
@@ -406,6 +407,7 @@ impl App {
             queue_saved: Vec::new(),
             update_active: false,
             bg_pkg_check: std::time::Instant::now(),
+            bg_pkg_rx: None,
             update_total: 0,
             update_done: 0,
             update_failed: 0,

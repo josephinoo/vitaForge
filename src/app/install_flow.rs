@@ -97,21 +97,38 @@ impl App {
     pub(super) fn install_finished_bg_pkgs(&mut self) {
         if self.update_active
             || self.install.as_ref().is_some_and(|j| !j.progress.is_finished())
-            || self.bg_pkg_check.elapsed() < std::time::Duration::from_secs(3)
         {
             return;
         }
-        self.bg_pkg_check = std::time::Instant::now();
-        if let Some(entry) = crate::install::next_bg_pkg_ready() {
-            // Show the game's own page so its conversion progress is in view, unless a page is already open.
-            if matches!(self.state, AppState::Catalog(_)) {
-                self.open_entry(entry.clone(), None);
+        if let Some(rx) = &self.bg_pkg_rx {
+            match rx.try_recv() {
+                Ok(maybe_entry) => {
+                    self.bg_pkg_rx = None;
+                    if let Some(entry) = maybe_entry {
+                        // Show the game's own page so its conversion progress is in view, unless a page is already open.
+                        if matches!(self.state, AppState::Catalog(_)) {
+                            self.open_entry(entry.clone(), None);
+                        }
+                        self.start_install(entry);
+                        if let Some(job) = &mut self.install {
+                            job.queued_entry = None;
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.bg_pkg_rx = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
-            self.start_install(entry);
-            if let Some(job) = &mut self.install {
-                job.queued_entry = None;
-            }
+            return;
         }
+        if self.bg_pkg_check.elapsed() < std::time::Duration::from_secs(3) {
+            return;
+        }
+        self.bg_pkg_check = std::time::Instant::now();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.bg_pkg_rx = Some(rx);
+        tokio::task::spawn_blocking(move || {
+            let _ = tx.send(crate::install::next_bg_pkg_ready());
+        });
     }
     /// What is left to do (the running install first), written only when it changed.
     pub(super) fn save_install_queue(&mut self) {

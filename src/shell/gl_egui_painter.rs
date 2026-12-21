@@ -54,6 +54,13 @@ impl FrameUploadBudget {
     }
 }
 
+struct DrawRange {
+    texture_id: Option<egui::TextureId>,
+    clip: [i32; 4],
+    index_start: usize,
+    index_count: i32,
+}
+
 pub struct GlEguiPainter {
     textures: HashMap<egui::TextureId, GlEguiTexture>,
     pending: HashMap<egui::TextureId, PendingUpload>,
@@ -64,6 +71,7 @@ pub struct GlEguiPainter {
     vertices: Vec<f32>,
     indices: Vec<u32>,
     indices16: Vec<u16>,
+    draw_ranges: Vec<DrawRange>,
     scratch: Vec<u8>,
     program: GLuint,
     vbo: GLuint,
@@ -119,6 +127,7 @@ impl GlEguiPainter {
             vertices: Vec::new(),
             indices: Vec::new(),
             indices16: Vec::new(),
+            draw_ranges: Vec::with_capacity(64),
             scratch: Vec::new(),
             program: 0,
             vbo: 0,
@@ -271,13 +280,8 @@ impl GlEguiPainter {
         let mut missing_textures = 0u32;
         let mut current_clip: Option<[i32; 4]> = None;
         let mut current_texture_id: Option<egui::TextureId> = None;
-        struct DrawRange {
-            texture_id: Option<egui::TextureId>,
-            clip: [i32; 4],
-            index_start: usize,
-            index_count: i32,
-        }
-        let mut draw_ranges: Vec<DrawRange> = Vec::with_capacity(64);
+        let mut draw_ranges = std::mem::take(&mut self.draw_ranges);
+        draw_ranges.clear();
         self.vertices.clear();
         self.indices.clear();
         let mut range_index_start = 0usize;
@@ -444,6 +448,8 @@ impl GlEguiPainter {
         }
         self.vertices.clear();
         self.indices.clear();
+        draw_ranges.clear();
+        self.draw_ranges = draw_ranges;
 
         unsafe {
             glDisable(GL_SCISSOR_TEST);
