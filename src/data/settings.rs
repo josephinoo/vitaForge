@@ -312,6 +312,10 @@ pub fn load() -> Settings {
 pub fn save(settings: &Settings) {
     let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = settings_path();
+    save_to(&path, settings);
+}
+
+fn save_to(path: &std::path::Path, settings: &Settings) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -332,7 +336,9 @@ pub fn save(settings: &Settings) {
                         crate::install::log_file(&format!("settings sync error: {err}"));
                     } else {
                         drop(file);
-                        if let Err(err) = std::fs::rename(&tmp_path, &path) {
+                        // Vita ux0: sceIoRename fails when the destination already exists.
+                        let _ = std::fs::remove_file(path);
+                        if let Err(err) = std::fs::rename(&tmp_path, path) {
                             crate::install::log_file(&format!("settings rename error: {err}"));
                         } else {
                             crate::install::log_file(&format!("settings saved: theme={:?}", settings.theme));
@@ -357,6 +363,25 @@ mod tests {
     #[test]
     fn install_notifications_default_to_enabled() {
         assert!(Settings::default().install_notifications);
+    }
+
+    #[test]
+    fn save_overwrites_existing_settings_without_leaving_tmp() {
+        let dir = std::env::temp_dir().join(format!("vitaforge-settings-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("settings.json");
+
+        let mut s = Settings::default();
+        s.install_notifications = true;
+        save_to(&path, &s);
+
+        s.install_notifications = false;
+        save_to(&path, &s);
+
+        let loaded: Settings = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(!loaded.install_notifications);
+        assert!(!path.with_extension("json.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
