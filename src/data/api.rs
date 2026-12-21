@@ -521,6 +521,10 @@ fn get_catalog_cache_paths() -> (&'static str, &'static str) {
 pub fn load_cached_catalog_sync() -> Option<Vec<AppEntry>> {
     load_cached_catalog_blocking().map(|(entries, _)| drop_unavailable_platforms(entries))
 }
+fn load_cached_version_blocking() -> Option<CatalogVersionInfo> {
+    let (_, version_path) = get_catalog_cache_paths();
+    read_cache_json(version_path)
+}
 fn load_cached_catalog_blocking() -> Option<(Vec<AppEntry>, CatalogVersionInfo)> {
     let (cache_path, version_path) = get_catalog_cache_paths();
     let version_info: CatalogVersionInfo = read_cache_json(version_path)?;
@@ -533,10 +537,12 @@ fn load_cached_catalog_blocking() -> Option<(Vec<AppEntry>, CatalogVersionInfo)>
     entries.shrink_to_fit();
     Some((entries, version_info))
 }
+/// Streams from a 64 KiB BufReader so the raw JSON and parsed structs never coexist in RAM.
 /// A file that no longer parses is deleted, so the next fetch rebuilds it from scratch.
 fn read_cache_json<T: serde::de::DeserializeOwned>(path: &str) -> Option<T> {
-    let bytes = std::fs::read(path).ok()?;
-    match serde_json::from_slice(&bytes) {
+    let file = std::fs::File::open(path).ok()?;
+    let reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    match serde_json::from_reader(reader) {
         Ok(value) => Some(value),
         Err(err) => {
             crate::install::log_file(&format!("corrupt catalog cache {path} ({err}); deleting it"));
@@ -647,46 +653,62 @@ async fn fetch_snapshot(remote_ver: CatalogVersionInfo) -> anyhow::Result<Vec<Ap
 }
 
 pub async fn fetch_catalog() -> anyhow::Result<Vec<AppEntry>> {
-    let cached = tokio::task::spawn_blocking(load_cached_catalog_blocking)
+    // Only read the tiny version file before fetching so old and new catalogs never coexist in RAM.
+    let local_ver = tokio::task::spawn_blocking(load_cached_version_blocking)
         .await
         .unwrap_or(None);
     let remote_version_result = fetch_remote_version_with_retry().await;
-    match (cached, remote_version_result) {
-        (Some((entries, local_ver)), Ok(remote_ver))
-            if local_ver.version == remote_ver.version
-                && local_ver.total_apps == remote_ver.total_apps
-                && catalog_cache_complete(&entries)
-                && catalog_cache_has_genres(&entries) =>
+    match (local_ver, remote_version_result) {
+        (Some(lv), Ok(remote_ver))
+            if lv.version == remote_ver.version && lv.total_apps == remote_ver.total_apps =>
         {
-            eprintln!(
-                "Catalog cache hit! (version: {}, apps: {}). Loaded {} entries instantly from disk.",
-                local_ver.version, local_ver.total_apps, entries.len()
-            );
-            Ok(drop_unavailable_platforms(entries))
+            if let Some((entries, cached_ver)) = tokio::task::spawn_blocking(load_cached_catalog_blocking)
+                .await
+                .unwrap_or(None)
+                && catalog_cache_complete(&entries)
+                && catalog_cache_has_genres(&entries)
+            {
+                eprintln!(
+                    "Catalog cache hit! (version: {}, apps: {}). Loaded {} entries instantly from disk.",
+                    cached_ver.version, cached_ver.total_apps, entries.len()
+                );
+                return Ok(drop_unavailable_platforms(entries));
+            }
+            // Drop any incomplete cache before downloading the fresh snapshot.
+            fetch_snapshot(remote_ver).await
         }
-        (cached, Ok(remote_ver)) => match fetch_snapshot(remote_ver).await {
+        (lv, Ok(remote_ver)) => match fetch_snapshot(remote_ver).await {
             Ok(entries) => Ok(entries),
-            Err(err) => match cached {
-                Some((entries, local_ver)) if catalog_cache_complete(&entries) => {
+            Err(err) => {
+                if let Some((entries, cached_ver)) = tokio::task::spawn_blocking(load_cached_catalog_blocking)
+                    .await
+                    .unwrap_or(None)
+                    && catalog_cache_complete(&entries)
+                {
                     eprintln!(
                         "Catalog snapshot failed ({err:#}). Falling back to cached catalog (version: {}, {} entries).",
-                        local_ver.version,
+                        cached_ver.version,
                         entries.len()
                     );
-                    Ok(drop_unavailable_platforms(entries))
+                    return Ok(drop_unavailable_platforms(entries));
                 }
-                _ => Err(err),
-            },
+                let _ = lv;
+                Err(err)
+            }
         },
-        (Some((entries, local_ver)), Err(err)) if catalog_cache_complete(&entries) => {
-            eprintln!(
-                "Network offline/error ({err:#}). Using offline cached catalog (version: {}, {} entries).",
-                local_ver.version,
-                entries.len()
-            );
-            Ok(drop_unavailable_platforms(entries))
-        }
-        (cached, Err(err)) => {
+        (lv, Err(err)) => {
+            if let Some((entries, cached_ver)) = tokio::task::spawn_blocking(load_cached_catalog_blocking)
+                .await
+                .unwrap_or(None)
+                && catalog_cache_complete(&entries)
+            {
+                eprintln!(
+                    "Network offline/error ({err:#}). Using offline cached catalog (version: {}, {} entries).",
+                    cached_ver.version,
+                    entries.len()
+                );
+                return Ok(drop_unavailable_platforms(entries));
+            }
             eprintln!(
                 "catalog version unavailable ({err:#}); attempting snapshot without version gate…"
             );
@@ -694,7 +716,7 @@ pub async fn fetch_catalog() -> anyhow::Result<Vec<AppEntry>> {
                 .await
                 .map_err(|snap_err| anyhow::anyhow!("Failed to fetch catalog and no complete local cache (version: {err:#}; snapshot: {snap_err:#})"))?;
             let version_info = CatalogVersionInfo {
-                version: cached.as_ref().map(|(_, v)| v.version).unwrap_or(0),
+                version: lv.map(|v| v.version).unwrap_or(0),
                 total_apps: entries.len() as i64,
                 etag: String::new(),
             };
@@ -1312,5 +1334,30 @@ mod tests {
             "{:?}",
             entry.cover_url
         );
+    }
+
+    #[test]
+    fn read_cache_json_streams_valid_and_deletes_corrupt() {
+        let dir = std::env::temp_dir().join(format!("vitaforge-cache-stream-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("good.json");
+        let good_str = good.to_str().unwrap();
+        let info = CatalogVersionInfo {
+            version: 42,
+            total_apps: 123,
+            etag: "abc".into(),
+        };
+        write_cache_json(good_str, &info).unwrap();
+        let loaded: CatalogVersionInfo = read_cache_json(good_str).unwrap();
+        assert_eq!(loaded.version, 42);
+        assert_eq!(loaded.total_apps, 123);
+
+        let bad = dir.join("bad.json");
+        let bad_str = bad.to_str().unwrap();
+        std::fs::write(&bad, b"{not json").unwrap();
+        assert!(read_cache_json::<CatalogVersionInfo>(bad_str).is_none());
+        assert!(!bad.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
