@@ -63,7 +63,7 @@ fn read_or_empty(path: &Path) -> Result<String> {
 fn write_atomically(path: &Path, text: &str) -> Result<()> {
     use std::io::Write;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        crate::install::ensure_dir(parent)?;
     }
     let temporary = PathBuf::from(format!("{}.vitaforge.tmp", path.display()));
     {
@@ -121,7 +121,7 @@ impl Store {
         if !path.exists() {
             return Ok(());
         }
-        std::fs::create_dir_all(&self.backups).context("couldn't create the backups folder")?;
+        crate::install::ensure_dir(&self.backups).context("couldn't create the backups folder")?;
         let reason: String = reason
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })

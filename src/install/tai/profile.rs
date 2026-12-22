@@ -106,7 +106,7 @@ fn file_in(dir: &Path, name: &str) -> Result<PathBuf> {
 }
 
 pub fn save(dir: &Path, profile: &Profile) -> Result<()> {
-    std::fs::create_dir_all(dir).context("couldn't create the profiles folder")?;
+    crate::install::ensure_dir(dir).context("couldn't create the profiles folder")?;
     let path = file_in(dir, &profile.name)?;
     let temporary = PathBuf::from(format!("{}.tmp", path.display()));
     std::fs::write(&temporary, serde_json::to_vec_pretty(profile)?).context("couldn't save the profile")?;
@@ -174,7 +174,7 @@ pub fn delete(dir: &Path, name: &str) -> Result<()> {
 pub fn export(dir: &Path, name: &str, export_dir: &Path) -> Result<PathBuf> {
     let source = file_in(dir, name)?;
     load(&source)?;
-    std::fs::create_dir_all(export_dir).context("couldn't create the export folder")?;
+    crate::install::ensure_dir(export_dir).context("couldn't create the export folder")?;
     let target = export_dir.join(source.file_name().unwrap_or_default());
     std::fs::copy(&source, &target).context("couldn't export the profile")?;
     Ok(target)

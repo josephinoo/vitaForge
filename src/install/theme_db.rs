@@ -379,7 +379,7 @@ mod sys {
 fn backup_app_db() -> Result<String> {
     use anyhow::Context;
     const DIR: &str = "ux0:data/vitaforge/backups";
-    std::fs::create_dir_all(DIR)?;
+    crate::install::ensure_dir(DIR)?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
     let copy = format!("{DIR}/app.db.{stamp}");
     std::fs::copy(APP_DB, &copy).context("couldn't back up app.db")?;

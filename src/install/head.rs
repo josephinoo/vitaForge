@@ -64,7 +64,7 @@ pub fn write(dir: &Path) -> Result<()> {
     let hmac = fpkg_hmac(&head[..total_len]);
     write_at(&mut head, total_len, &hmac)?;
     let package_dir = dir.join("sce_sys/package");
-    std::fs::create_dir_all(&package_dir).context("couldn't create sce_sys/package")?;
+    crate::install::ensure_dir(&package_dir).context("couldn't create sce_sys/package")?;
     std::fs::write(package_dir.join("head.bin"), &head).context("couldn't write head.bin")?;
     Ok(())
 }

@@ -246,7 +246,7 @@ fn unique_id(now_ms: u64) -> u64 {
 }
 
 fn enqueue_with(dir: &Path, job: &Job, bgdl: u8) -> Result<String> {
-    std::fs::create_dir_all(dir).with_context(|| format!("couldn't create {}", dir.display()))?;
+    crate::install::ensure_dir(dir).with_context(|| format!("couldn't create {}", dir.display()))?;
     let id = format!("{:x}", unique_id(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64));
     let body = format!(
         "url={}\ndest={}\nextract_to={}\nname={}\nmd5={}\nkind={}\nsize={}\noverwrite={}\ncreated={}\nbgdl={}\ntitle_id={}\n",

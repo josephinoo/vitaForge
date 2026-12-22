@@ -106,7 +106,7 @@ impl Seen {
         let tmp = path.with_extension("json.tmp");
         let result = (|| -> anyhow::Result<()> {
             if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
+                crate::install::ensure_dir(parent)?;
             }
             std::fs::write(&tmp, serde_json::to_vec(self)?)?;
             std::fs::rename(&tmp, &path)?;

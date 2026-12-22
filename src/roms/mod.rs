@@ -248,7 +248,7 @@ pub async fn download_rom(
     tx: &watch::Sender<crate::install::Progress>,
     cancel: &AtomicBool,
 ) -> Result<PathBuf> {
-    std::fs::create_dir_all(storage_dir)
+    crate::install::ensure_dir(storage_dir)
         .with_context(|| format!("failed to create {}", storage_dir.display()))?;
 
     let file_name = Path::new(&entry.filename)

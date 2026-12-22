@@ -68,7 +68,7 @@ impl Registry {
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            crate::install::ensure_dir(parent)?;
         }
         let temporary = PathBuf::from(format!("{}.tmp", path.display()));
         std::fs::write(&temporary, serde_json::to_vec_pretty(self)?).context("couldn't write the plugin registry")?;

@@ -47,7 +47,7 @@ fn sibling(target: &Path, suffix: &str) -> PathBuf {
 pub fn install_module(staged: &Path, target: &Path, expected_size: Option<u64>) -> Result<Swap> {
     check_as(staged, target, expected_size)?;
     if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)?;
+        crate::install::ensure_dir(parent)?;
     }
     let incoming = sibling(target, ".vitaforge.new");
     let _ = std::fs::remove_file(&incoming);
