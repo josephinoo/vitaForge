@@ -158,9 +158,18 @@ check("alternating dirs: every file", all(open(os.path.join(d, n), "rb").read() 
 zp = mk("full", [("keep.bin", big)])
 d = os.path.join(root, "out_full"); os.makedirs(d)
 open(d + "/keep.bin", "wb").write(b"old data")
-rc, _ = run2(zp, d, 1, "count", {"PLAT_WRITE_FAIL_AFTER": "100000"})
+rc, _ = run2(zp, d, 1, "count", {"PLAT_WRITE_FAIL_AFTER": "100000", "PLAT_FAST": "1"})
 check("card full mid-entry: io error (-1)", rc == -1)
 check("card full mid-entry: old file intact, no .vfpart", open(d + "/keep.bin", "rb").read() == b"old data" and not vfparts(d))
+
+# standby mid-extraction kills the zip's and the output's open files: reopened, every file still whole
+mixed = [("a/big.bin", big), ("a/mid.bin", big[:150000]), ("b/end.txt", b"end")]
+for label, method in [("deflate", zipfile.ZIP_DEFLATED), ("stored", zipfile.ZIP_STORED)]:
+    zp = mk("standby_" + label, mixed, method)
+    for ow in (0, 1, 2):
+        d = os.path.join(root, f"out_standby_{label}_{ow}")
+        rc, _ = run2(zp, d, ow, "count", {"PLAT_STANDBY_AFTER": "100000", "PLAT_FAST": "1"})
+        check(f"standby ({label}, overwrite {ow}): recovers", rc == 0 and all(open(os.path.join(d, n), "rb").read() == b for n, b in mixed) and not vfparts(d))
 
 # many small files share one inflater and one pair of buffers: each must still come out whole,
 # mixed stored/deflated, and an overwrite of existing files must replace them

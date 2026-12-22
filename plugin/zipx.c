@@ -7,6 +7,7 @@
 
 /* bigger ux0 requests are faster on stock firmware; two of these live during an extract */
 #define CHUNK (64 * 1024) /* smaller slices: each one holds the card and CPU away from SceShell */
+#define IO_RETRIES 4 /* waits 1, 2, 4 and 8 s */
 static char name_buf[1024], path_buf[PLAT_PATH_MAX];
 
 static uint32_t u16(const unsigned char *p) { return p[0] | p[1] << 8; }
@@ -54,6 +55,13 @@ static int io_fail(const char *what, int64_t code, const char *path)
 	return ZIPX_E_IO;
 }
 
+/* read_at / raw_read_at: 0 ok, -1 the zip ends early, READ_IO the card or the open file failed */
+#define READ_IO (-2)
+static int read_fail(int r, int64_t off)
+{
+	return r == READ_IO ? io_fail("zipx: read failed", off, NULL) : ZIPX_E_FORMAT;
+}
+
 static int read_at(int fd, int64_t off, void *buf, uint32_t n)
 {
 	if (!W[0].buf || !W[1].buf || n > WIN_MAX_REQ) return raw_read_at(fd, off, buf, n);
@@ -65,11 +73,11 @@ static int read_at(int fd, int64_t off, void *buf, uint32_t n)
 		}
 	int i = w_next;
 	W[i].len = 0;
-	if (plat_seek(fd, off, 0) < 0) return -1;
+	if (plat_seek(fd, off, 0) < 0) return READ_IO;
 	uint32_t got = 0;
 	while (got < WIN) {
 		int r = plat_read(fd, W[i].buf + got, WIN - got);
-		if (r < 0) return -1;
+		if (r < 0) return READ_IO;
 		if (r == 0) break; /* end of the zip */
 		got += (uint32_t)r;
 	}
@@ -83,10 +91,11 @@ static int read_at(int fd, int64_t off, void *buf, uint32_t n)
 
 static int raw_read_at(int fd, int64_t off, void *buf, uint32_t n)
 {
-	if (plat_seek(fd, off, 0) < 0) return -1;
+	if (plat_seek(fd, off, 0) < 0) return READ_IO;
 	uint32_t got = 0;
 	while (got < n) {
 		int r = plat_read(fd, (char *)buf + got, n - got);
+		if (r < 0) return READ_IO;
 		if (r <= 0) return -1;
 		got += (uint32_t)r;
 	}
@@ -103,7 +112,9 @@ typedef struct { /* one central-directory entry */
 static int read_entry(int fd, int64_t off, entry_t *e)
 {
 	unsigned char h[46];
-	if (read_at(fd, off, h, 46) || u32(h) != 0x02014b50) return ZIPX_E_FORMAT;
+	int r = read_at(fd, off, h, 46);
+	if (r) return read_fail(r, off);
+	if (u32(h) != 0x02014b50) return ZIPX_E_FORMAT;
 	uint32_t flags = u16(h + 8), nlen = u16(h + 28), elen = u16(h + 30), clen = u16(h + 32);
 	if (flags & 1) return ZIPX_E_FORMAT; /* encrypted */
 	if (nlen >= sizeof(name_buf) || elen > 4096) return ZIPX_E_FORMAT;
@@ -223,7 +234,9 @@ static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
 	strcpy(part_path, overwrite == ZIPX_DIRECT ? final_path : path_buf);
 
 	unsigned char lh[30];
-	if (read_at(fd, (int64_t)e->lho, lh, 30) || u32(lh) != 0x04034b50) return ZIPX_E_FORMAT;
+	int lr = read_at(fd, (int64_t)e->lho, lh, 30);
+	if (lr) return read_fail(lr, (int64_t)e->lho);
+	if (u32(lh) != 0x04034b50) return ZIPX_E_FORMAT;
 	int64_t data = (int64_t)e->lho + 30 + u16(lh + 26) + u16(lh + 28);
 	int64_t pos = data;
 
@@ -270,7 +283,7 @@ static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
 			/* small pieces come from the read window, big ones straight from the card */
 			int bad = n > WIN_MAX_REQ ? raw_read_at(fd, pos, in_buf, n) : read_at(fd, pos, in_buf, n);
 			ACC(io, plat_us() - t0);
-			if (bad) { rc = ZIPX_E_FORMAT; break; }
+			if (bad) { rc = read_fail(bad, pos); break; }
 			pos += n;
 			left -= n;
 		}
@@ -401,10 +414,26 @@ int zipx_extract(const char *zip_path, const char *dest_dir, int overwrite, zipx
 	}
 	uint64_t done = 0;
 	for (uint64_t i = 0, off = (uint64_t)cd; rc == ZIPX_OK && i < count; i++) {
+		uint64_t before = done;
 		rc = read_entry(fd, (int64_t)off, &e);
-		if (rc) break;
-		off += e.next_off_delta;
-		rc = extract_one(fd, &e, dest_dir, overwrite, &done, total, cb, user);
+		if (rc == ZIPX_OK) rc = extract_one(fd, &e, dest_dir, overwrite, &done, total, cb, user);
+		/* standby makes every open file invalid (what TheFloW's FdFix works around), and a busy card
+		 * fails now and then: reopen the zip and redo this entry instead of losing the whole job */
+		for (int t = 0; rc == ZIPX_E_IO && t < IO_RETRIES; t++) {
+			int64_t left_b = plat_free_space(dest_dir);
+			if (left_b >= 0 && left_b < CHUNK) { rc = ZIPX_E_SPACE; break; }
+			plat_log("zipx: io retry", t + 1);
+			plat_sleep_ms(1000u << t);
+			done = before;
+			if (cb && cb(done, total, user)) { rc = ZIPX_E_CANCEL; break; }
+			if (fd >= 0) plat_close(fd);
+			W[0].len = W[1].len = 0;
+			fd = plat_open(zip_path, PLAT_R);
+			if (fd < 0) { io_fail("zipx: reopen zip failed", fd, zip_path); continue; }
+			rc = read_entry(fd, (int64_t)off, &e);
+			if (rc == ZIPX_OK) rc = extract_one(fd, &e, dest_dir, overwrite, &done, total, cb, user);
+		}
+		if (rc == ZIPX_OK) off += e.next_off_delta;
 		/* once per entry too: directories, empty and skipped files write nothing, and a zip
 		 * of thousands of them must still yield and stay cancellable */
 		if (rc == ZIPX_OK && cb && cb(done, total, user)) rc = ZIPX_E_CANCEL;
@@ -416,7 +445,7 @@ int zipx_extract(const char *zip_path, const char *dest_dir, int overwrite, zipx
 	plat_free(W[0].buf);
 	plat_free(W[1].buf);
 	memset(W, 0, sizeof(W));
-	plat_close(fd);
+	if (fd >= 0) plat_close(fd);
 	return rc;
 }
 

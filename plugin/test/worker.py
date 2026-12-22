@@ -161,6 +161,17 @@ s18 = state(q, "j18")
 check("notification cancel: job paused, priority restored", s18["status"] == "paused" and int(out[2]) == 0)
 check("notification cancel: stays paused (ctl written)", open(q + "j18.ctl").read().startswith("pause"))
 
+# 19. standby mid-download, then mid-extraction: both pick up again
+def run_standby(q, after):
+    subprocess.run([CLI, q, "10", "0"], capture_output=True, env={**os.environ, "PLAT_FAST": "1", "PLAT_STANDBY_AFTER": str(after)})
+flat = os.path.join(root, "flat.zip")
+with zipfile.ZipFile(flat, "w", zipfile.ZIP_STORED) as z: z.writestr("d/b.bin", big)
+flat_md5 = hashlib.md5(open(flat, "rb").read()).hexdigest()
+for label, after in [("download", 100000), ("extraction", 300000)]:
+    q, w = new_case(); job(q, w, "j19", "file://" + flat, md5=flat_md5)
+    run_standby(q, after)
+    check(f"standby during {label}: completes", state(q, "j19")["status"] == "completed" and open(w + "/out/d/b.bin", "rb").read() == big)
+
 shutil.rmtree(root)
 print("worker: all passed" if not fails else f"worker: {fails} FAILED")
 sys.exit(1 if fails else 0)
