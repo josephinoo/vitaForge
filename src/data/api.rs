@@ -652,6 +652,28 @@ async fn fetch_snapshot(remote_ver: CatalogVersionInfo) -> anyhow::Result<Vec<Ap
     .map_err(|err| anyhow::anyhow!("catalog cache worker crashed: {err}"))
 }
 
+/// The saved catalog, to show before asking the network anything.
+pub fn load_catalog_for_boot() -> Option<(Vec<AppEntry>, CatalogVersionInfo)> {
+    let (entries, mut version) = load_cached_catalog_blocking().filter(|(entries, _)| catalog_cache_complete(entries))?;
+    if !catalog_cache_has_genres(&entries) {
+        version.version = -1; // saved by an old build: show it, but fetch a whole one
+    }
+    Some((entries, version))
+}
+
+/// The catalog on the server if it isn't the saved one (`have`), else `None`.
+pub async fn fetch_newer_catalog(have: &CatalogVersionInfo) -> anyhow::Result<Option<Vec<AppEntry>>> {
+    let remote = fetch_remote_version_with_retry().await?;
+    if !needs_download(have, &remote) {
+        return Ok(None);
+    }
+    fetch_snapshot(remote).await.map(Some)
+}
+
+fn needs_download(have: &CatalogVersionInfo, remote: &CatalogVersionInfo) -> bool {
+    (have.version, have.total_apps) != (remote.version, remote.total_apps)
+}
+
 pub async fn fetch_catalog() -> anyhow::Result<Vec<AppEntry>> {
     // Only read the tiny version file before fetching so old and new catalogs never coexist in RAM.
     let local_ver = tokio::task::spawn_blocking(load_cached_version_blocking)
@@ -659,8 +681,7 @@ pub async fn fetch_catalog() -> anyhow::Result<Vec<AppEntry>> {
         .unwrap_or(None);
     let remote_version_result = fetch_remote_version_with_retry().await;
     match (local_ver, remote_version_result) {
-        (Some(lv), Ok(remote_ver))
-            if lv.version == remote_ver.version && lv.total_apps == remote_ver.total_apps =>
+        (Some(lv), Ok(remote_ver)) if !needs_download(&lv, &remote_ver) =>
         {
             if let Some((entries, cached_ver)) = tokio::task::spawn_blocking(load_cached_catalog_blocking)
                 .await
@@ -1094,6 +1115,14 @@ pub async fn notify_install(app_id: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_saved_catalog_is_downloaded_again_only_when_the_server_moved_on() {
+        let v = |version, total_apps| super::CatalogVersionInfo { version, total_apps, etag: String::new() };
+        assert!(!super::needs_download(&v(7, 900), &v(7, 900)));
+        assert!(super::needs_download(&v(7, 900), &v(8, 900)));
+        assert!(super::needs_download(&v(7, 900), &v(7, 901)));
+    }
+
     #[test]
     fn corrupt_cache_is_deleted_and_rewritten_whole() {
         let path = std::env::temp_dir().join(format!("vf_catalog_{}.json", std::process::id()));

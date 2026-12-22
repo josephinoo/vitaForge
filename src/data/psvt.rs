@@ -20,6 +20,10 @@ struct Loaded {
     items: Vec<AppEntry>,
 }
 static LOADED: std::sync::Mutex<Loaded> = std::sync::Mutex::new(Loaded { pages: 0, last: 0, done: false, items: Vec::new() });
+/// Every theme loaded so far, without asking the site.
+pub fn loaded_themes() -> Vec<AppEntry> {
+    loaded().items.clone()
+}
 fn loaded() -> std::sync::MutexGuard<'static, Loaded> {
     LOADED.lock().unwrap_or_else(|e| e.into_inner())
 }

@@ -260,6 +260,12 @@ pub fn process_pending_bgdl() {
         let _ = pending.done.send(result);
     }
 }
+/// "boot: +1234 ms …": how long after launch each step of the start was reached.
+pub fn log_boot(msg: &str) {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    log_file(&format!("boot: +{} ms {msg}", start.elapsed().as_millis()));
+}
 pub fn log_file(msg: &str) {
     // One handle for the app's life: it is called from the UI thread, and mkdir+open per line costs ms on ux0.
     static LOG: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);

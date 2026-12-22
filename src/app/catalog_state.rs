@@ -185,6 +185,18 @@ impl CatalogState {
             }
         }
     }
+    /// Lists Library or Updates again after a scan, keeping the selected app selected.
+    pub(super) fn reapply_install_filter(&mut self, installed: &crate::install::installed::InstalledIndex) {
+        let (id, active, before) = (self.selected_app_id(), self.selection_active, self.filtered_indices.clone());
+        let reset = self.scroll_reset;
+        self.apply_install_filter(installed, self.tab == StoreTab::Updates);
+        if self.filtered_indices == before {
+            (self.selection_active, self.scroll_reset) = (active, reset);
+        }
+        if let Some(pos) = id.and_then(|id| self.filtered_indices.iter().position(|&i| self.apps[i].id == id)) {
+            (self.selected, self.selection_active, self.scroll_reset) = (pos, active, reset);
+        }
+    }
     pub(super) fn apply_install_filter(&mut self, installed: &crate::install::installed::InstalledIndex, updates_only: bool) {
         use crate::install::installed::InstallState;
         let query = self.search_query.trim().to_lowercase();

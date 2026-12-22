@@ -116,6 +116,8 @@ struct ImeSession {
     query_before: String,
 }
 pub fn run(mut app: App) -> Result<()> {
+    let egui_ctx = egui::Context::default();
+    app.icons.preload_home(&egui_ctx);
     crate::install::log_file("boot: SDL init");
     let sdl = sdl2::init().map_err(anyhow::Error::msg)?;
     crate::install::log_file("boot: SDL video init");
@@ -126,8 +128,7 @@ pub fn run(mut app: App) -> Result<()> {
     let mut event_pump = sdl.event_pump().map_err(anyhow::Error::msg)?;
     crate::install::log_file("boot: surface init");
     let mut surface = VitaSurface::new(&video)?;
-    crate::install::log_file("boot: surface ready");
-    let egui_ctx = egui::Context::default();
+    crate::install::log_boot("surface ready");
     crate::app::ui::apply_theme(&egui_ctx);
     let start_time = Instant::now();
     let mut pointer = Pointer::new();

@@ -121,6 +121,7 @@ pub(crate) fn format_ymd(unix_secs: u64) -> String {
 }
 #[derive(Clone)]
 pub struct InstalledIndex {
+    listed: Arc<AtomicBool>,
     generation: Arc<std::sync::atomic::AtomicU64>,
     states: Arc<Mutex<HashMap<String, InstallState>>>,
     scanned_at: Arc<Mutex<Option<Instant>>>,
@@ -195,6 +196,7 @@ impl InstalledIndex {
         };
         let counts = count_states(&cached_states);
         Self {
+            listed: Arc::new(AtomicBool::new(!cached_states.is_empty())),
             states: Arc::new(Mutex::new(cached_states)),
             scanned_at: Arc::new(Mutex::new(None)),
             scanning: Arc::new(AtomicBool::new(false)),
@@ -272,6 +274,10 @@ impl InstalledIndex {
         });
         Some(InstalledVersionInfo::default())
     }
+    /// Home can show: last session's states are loaded, or this scan has listed what is installed.
+    pub fn has_states(&self) -> bool {
+        self.listed.load(Ordering::Acquire)
+    }
     pub fn is_scanning(&self) -> bool {
         self.scanning.load(Ordering::Acquire)
     }
@@ -342,6 +348,9 @@ impl InstalledIndex {
         true
     }
     fn publish_themes(&self, themes: &[AppEntry]) {
+        if themes.is_empty() {
+            return; // not loaded yet: they check themselves in add_themes
+        }
         let found: Vec<(String, InstallState)> = themes
             .iter()
             .map(|t| (index_key(t), super::theme::state(t)))
@@ -359,23 +368,30 @@ impl InstalledIndex {
     }
     /// Themes that just arrived (a new page): check only those, without a full rescan.
     pub fn add_themes(&self, themes: &[AppEntry]) {
-        let found: Vec<(String, InstallState)> = themes
-            .iter()
-            .map(|t| (index_key(t), super::theme::state(t)))
-            .filter(|(_, s)| *s != InstallState::Absent)
-            .collect();
-        if found.is_empty() {
+        let found: Vec<(String, InstallState)> = themes.iter().map(|t| (index_key(t), super::theme::state(t))).collect();
+        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let mut changed = false;
+        for (key, state) in found {
+            let old = if state == InstallState::Absent { states.remove(&key) } else { states.insert(key, state) };
+            changed |= old.unwrap_or(InstallState::Absent) != state;
+        }
+        if !changed {
             return;
         }
-        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        states.extend(found);
         self.set_counts(&states);
         save_installed_cache(&states);
     }
-    fn publish(&self, found: HashMap<String, InstallState>, authoritative: bool) {
+    fn publish(&self, mut found: HashMap<String, InstallState>, authoritative: bool) {
         let snapshot = {
             let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
             if authoritative {
+                // The listing only knows "installed": what was outdated stays so until its hash is checked,
+                // or every pending update would vanish from the screen for the length of the scan.
+                for (key, state) in &mut found {
+                    if states.get(key) == Some(&InstallState::Outdated) {
+                        *state = InstallState::Outdated;
+                    }
+                }
                 // The folder scan knows nothing about plugins: keep what the registry said.
                 states.retain(|key, _| key.starts_with(PLUGIN_KEY_PREFIX) || key.starts_with(THEME_KEY_PREFIX));
                 states.extend(found);
@@ -385,6 +401,7 @@ impl InstalledIndex {
             self.set_counts(&states);
             states.clone()
         };
+        self.listed.store(true, Ordering::Release);
         save_installed_cache(&snapshot);
     }
     pub fn mark_removed(&self, key: &str) {
@@ -667,6 +684,7 @@ fn scan(
             _ => "asked",
         }
     ));
+    from_ledger.retain(|key, _| !found.contains_key(key)); // already published above
     if !from_ledger.is_empty() {
         publish(from_ledger, false);
     }
@@ -1086,6 +1104,19 @@ mod tests {
         assert!(!version_is_current("01.00", "0.5"));
     }
     use std::collections::HashMap;
+    #[test]
+    fn a_pending_update_survives_the_listing_until_its_hash_is_checked() {
+        let index = super::InstalledIndex::new();
+        let one = |state| HashMap::from([("a".to_owned(), state)]);
+        index.publish(one(InstallState::Outdated), false);
+        index.publish(one(InstallState::Installed), true); // the listing
+        assert_eq!(index.state_by_key("a"), InstallState::Outdated);
+        assert!(index.has_states());
+        index.publish(one(InstallState::Installed), false); // the hash check
+        assert_eq!(index.state_by_key("a"), InstallState::Installed);
+        index.publish(HashMap::new(), true); // uninstalled
+        assert_eq!(index.state_by_key("a"), InstallState::Absent);
+    }
     #[test]
     fn generation_moves_even_when_the_totals_do_not() {
         let index = super::InstalledIndex::new();

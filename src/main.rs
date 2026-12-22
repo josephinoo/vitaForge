@@ -96,6 +96,7 @@ fn main() -> anyhow::Result<()> {
 
 fn run() -> anyhow::Result<()> {
     boost_clocks();
+    install::log_boot("launched"); // starts the clock for the other marks
     #[cfg(target_os = "vita")]
     preload_ime_module();
     install::log_file(&format!(
@@ -119,6 +120,8 @@ fn run() -> anyhow::Result<()> {
     let _guard = runtime.enter();
     // Emulators expect their ROM folder to exist before the first launch, not before our first frame.
     runtime.spawn_blocking(|| {
+        // Home may show before the installed scan, which used to be what filled this in.
+        app::sysinfo::storage_fresh("ux0:");
         for console in &roms::ROM_CONSOLES {
             let _ = std::fs::create_dir_all(roms::storage_dir_for(console.code));
         }
