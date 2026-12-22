@@ -10,38 +10,46 @@ use crate::data::{Category, Platform};
 use crate::input::{AppCommand, DetailFocus};
 use crate::install::installed::{InstallState, InstalledIndex};
 
-pub(crate) fn detail_screen(
-    ctx: &egui::Context,
-    icons: &IconCache,
-    installed: &InstalledIndex,
-    lang: Language,
-    entry: &crate::data::AppEntry,
-    install: Option<&crate::install::Progress>,
-    // false for a background (plugin/BGDL) job: it shows on the button only, never as the blocking modal
-    install_modal: bool,
-    cancel_armed: bool,
-    scroll_delta: f32,
-    comments: &[crate::data::api::Comment],
-    comments_loaded: bool,
-    verification: Option<&crate::data::api::Verification>,
-    comment_entry_requested: bool,
-    lightbox: Option<usize>,
-    data_prompt: bool,
-    data_language: usize,
-    data_step: crate::input::DataStep,
-    uninstall_prompt: bool,
-    // A modal drawn by the caller (clash, downloads) owns the buttons: no footer hints.
-    other_modal: bool,
-    report_notice: Option<&str>,
-    apps: &[crate::data::AppEntry],
-    dep_job: Option<(&str, &crate::install::Progress)>,
-    detail_focus: DetailFocus,
-    verified_tab: bool,
-    report_modal: Option<usize>,
-    report_choice: usize,
-    verify_modal: Option<&crate::app::VerifyDraft>,
-    dimmed: bool,
-) -> Vec<AppCommand> {
+/// What the detail page draws this frame.
+pub(crate) struct DetailScreen<'a> {
+    pub(crate) icons: &'a IconCache,
+    pub(crate) installed: &'a InstalledIndex,
+    pub(crate) lang: Language,
+    pub(crate) entry: &'a crate::data::AppEntry,
+    pub(crate) install: Option<&'a crate::install::Progress>,
+    /// false for a background (plugin/BGDL) job: it shows on the button only, never as the blocking modal
+    pub(crate) install_modal: bool,
+    pub(crate) cancel_armed: bool,
+    pub(crate) scroll_delta: f32,
+    pub(crate) comments: &'a [crate::data::api::Comment],
+    pub(crate) comments_loaded: bool,
+    pub(crate) verification: Option<&'a crate::data::api::Verification>,
+    pub(crate) comment_entry_requested: bool,
+    pub(crate) lightbox: Option<usize>,
+    pub(crate) data_prompt: bool,
+    pub(crate) data_language: usize,
+    pub(crate) data_step: crate::input::DataStep,
+    pub(crate) uninstall_prompt: bool,
+    /// A modal drawn by the caller (clash, downloads) owns the buttons: no footer hints.
+    pub(crate) other_modal: bool,
+    pub(crate) report_notice: Option<&'a str>,
+    pub(crate) apps: &'a [crate::data::AppEntry],
+    pub(crate) dep_job: Option<(&'a str, &'a crate::install::Progress)>,
+    pub(crate) detail_focus: DetailFocus,
+    pub(crate) verified_tab: bool,
+    pub(crate) report_modal: Option<usize>,
+    pub(crate) report_choice: usize,
+    pub(crate) verify_modal: Option<&'a crate::app::VerifyDraft>,
+    pub(crate) dimmed: bool,
+}
+
+pub(crate) fn detail_screen(ctx: &egui::Context, view: DetailScreen<'_>) -> Vec<AppCommand> {
+    let DetailScreen {
+        icons, installed, lang, entry, install, install_modal, cancel_armed, scroll_delta, comments,
+        comments_loaded, verification, comment_entry_requested, lightbox, data_prompt, data_language,
+        data_step, uninstall_prompt, other_modal, report_notice, apps, dep_job, detail_focus, verified_tab,
+        report_modal, report_choice, verify_modal, dimmed,
+    } = view;
     let mut commands = Vec::new();
     let state = installed.state(entry);
     egui::TopBottomPanel::top("detail_header")
@@ -2303,6 +2311,39 @@ mod tests {
         }
     }
 
+    /// A plain page with nothing open; each test changes what it looks at.
+    fn page<'a>(icons: &'a super::IconCache, installed: &'a super::InstalledIndex, entry: &'a crate::data::AppEntry) -> super::DetailScreen<'a> {
+        super::DetailScreen {
+            icons,
+            installed,
+            lang: super::Language::English,
+            entry,
+            install: None,
+            install_modal: false,
+            cancel_armed: false,
+            scroll_delta: 0.0,
+            comments: &[],
+            comments_loaded: true,
+            verification: None,
+            comment_entry_requested: false,
+            lightbox: None,
+            data_prompt: false,
+            data_language: 0,
+            data_step: crate::input::DataStep::Choice,
+            uninstall_prompt: false,
+            other_modal: false,
+            report_notice: None,
+            apps: &[],
+            dep_job: None,
+            detail_focus: super::DetailFocus::Primary,
+            verified_tab: false,
+            report_modal: None,
+            report_choice: 0,
+            verify_modal: None,
+            dimmed: false,
+        }
+    }
+
     #[tokio::test]
     async fn uninstall_prompt_overrides_footer_hints() {
         let ctx = egui::Context::default();
@@ -2316,36 +2357,7 @@ mod tests {
             ..Default::default()
         };
         let output = ctx.run(input, |ctx| {
-            let _ = super::detail_screen(
-                ctx,
-                &icons,
-                &installed,
-                lang,
-                &entry,
-                None,
-                false,
-                false,
-                0.0,
-                &[],
-                true,
-                None,
-                false,
-                None,
-                false,
-                0,
-                crate::input::DataStep::Choice,
-                true,
-                false,
-                None,
-                &[],
-                None,
-                super::DetailFocus::Primary,
-                false,
-                None,
-                0,
-                None,
-                false,
-            );
+            let _ = super::detail_screen(ctx, super::DetailScreen { uninstall_prompt: true, ..page(&icons, &installed, &entry) });
         });
         let footer_texts: Vec<&str> = output
             .shapes
@@ -2385,11 +2397,7 @@ mod tests {
                 ..Default::default()
             };
             let _ = ctx.run(input, |ctx| {
-                for command in super::detail_screen(
-                    ctx, &icons, &installed, super::Language::English, &entry, None, false, false, offset, &[], true, None,
-                    false, None, false, 0, crate::input::DataStep::Choice, false, false, None, &[], None,
-                    super::DetailFocus::Primary, false, None, 0, None, false,
-                ) {
+                for command in super::detail_screen(ctx, super::DetailScreen { scroll_delta: offset, ..page(&icons, &installed, &entry) }) {
                     if let crate::input::AppCommand::SetDetailScroll(y) = command {
                         offset = y;
                     }
@@ -2424,36 +2432,7 @@ mod tests {
                 ..Default::default()
             };
             let _ = ctx.run(input, |ctx| {
-                let _ = super::detail_screen(
-                    ctx,
-                    &icons,
-                    &installed,
-                    super::Language::English,
-                    &entry,
-                    None,
-                    false,
-                    false,
-                    0.0,
-                    &comments,
-                    true,
-                    None,
-                    false,
-                    None,
-                    false,
-                    0,
-                    crate::input::DataStep::Choice,
-                    false,
-                    false,
-                    None,
-                    &[],
-                    None,
-                    focus,
-                    false,
-                    None,
-                    0,
-                    None,
-                    false,
-                );
+                let _ = super::detail_screen(ctx, super::DetailScreen { comments: &comments, detail_focus: focus, ..page(&icons, &installed, &entry) });
             });
         }
     }
