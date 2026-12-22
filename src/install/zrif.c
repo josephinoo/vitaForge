@@ -164,6 +164,10 @@ int pkgi_zrif_decode(const char* zrif, uint8_t* rif, char* err, uint32_t err_siz
     unsigned long slen = raw_len - 4;
     const uint8_t* in = raw;
     if (raw[1] & (1 << 5)) {
+        if (slen < 6) { /* dictionary id + the 2-byte header: less would underflow slen below */
+            if (err && err_size) strncpy(err, "zRIF is too short", err_size);
+            return 0;
+        }
         if (get32be(raw + 2) != ZLIB_DICTIONARY_ID_ZRIF) {
             if (err && err_size) strncpy(err, "zRIF uses unknown dictionary", err_size);
             return 0;

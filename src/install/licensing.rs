@@ -86,6 +86,10 @@ unsafe extern "C" {
     ) -> i32;
 }
 pub fn decode_zrif(zrif_str: &str) -> Option<Vec<u8>> {
+    // The C decoder writes the base64 into 1024 bytes without checking: longer text would overrun its stack.
+    if zrif_str.len() > 1024 / 3 * 4 {
+        return None;
+    }
     let c_zrif = std::ffi::CString::new(zrif_str).ok()?;
     let mut rif = vec![0u8; 1024];
     let mut err_buf = [0i8; 256];
@@ -114,4 +118,14 @@ pub fn get_license_for_entry(entry: &crate::data::AppEntry) -> Option<Vec<u8>> {
         return Some(create_fake_license(&content_id));
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_zrif_longer_than_a_license_is_refused_instead_of_overrunning_the_decoder() {
+        assert_eq!(super::decode_zrif(&"A".repeat(1 << 20)), None);
+        // header asking for a dictionary and nothing after it
+        assert_eq!(super::decode_zrif("eLsAAAAA"), None);
+    }
 }

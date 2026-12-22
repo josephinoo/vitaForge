@@ -1258,6 +1258,9 @@ fn upload_texture_region(
     pixels: &[u8],
     row_stride_pixels: usize,
 ) -> Result<()> {
+    if pixels.len() < width as usize * height as usize * 4 {
+        bail!("texture upload of {width}x{height} with only {} bytes", pixels.len());
+    }
     unsafe {
         glBindTexture(GL_TEXTURE_2D, texture);
         glTexSubImage2D(
