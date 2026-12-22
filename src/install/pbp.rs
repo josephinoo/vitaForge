@@ -69,20 +69,13 @@ mod tests {
         sfo[key_table_offset + 32..key_table_offset + 32 + 8].copy_from_slice(b"DISC_ID\0");
         sfo[key_table_offset + 64..key_table_offset + 64 + 10].copy_from_slice(b"CONTENT_ID");
 
-        sfo[20 + 0 * 16..20 + 0 * 16 + 2].copy_from_slice(&0u16.to_le_bytes());
-        sfo[20 + 0 * 16 + 4..20 + 0 * 16 + 8]
-            .copy_from_slice(&(title_id.len() as u32).to_le_bytes());
-        sfo[20 + 0 * 16 + 12..20 + 0 * 16 + 16].copy_from_slice(&0u32.to_le_bytes());
-
-        sfo[20 + 1 * 16..20 + 1 * 16 + 2].copy_from_slice(&32u16.to_le_bytes());
-        sfo[20 + 1 * 16 + 4..20 + 1 * 16 + 8]
-            .copy_from_slice(&(disc_id.len() as u32).to_le_bytes());
-        sfo[20 + 1 * 16 + 12..20 + 1 * 16 + 16].copy_from_slice(&10u32.to_le_bytes());
-
-        sfo[20 + 2 * 16..20 + 2 * 16 + 2].copy_from_slice(&64u16.to_le_bytes());
-        sfo[20 + 2 * 16 + 4..20 + 2 * 16 + 8]
-            .copy_from_slice(&(content_id.len() as u32).to_le_bytes());
-        sfo[20 + 2 * 16 + 12..20 + 2 * 16 + 16].copy_from_slice(&50u32.to_le_bytes());
+        // (key offset, value length, data offset) of each index entry
+        for (i, (key, len, data)) in [(0u16, title_id.len(), 0u32), (32, disc_id.len(), 10), (64, content_id.len(), 50)].into_iter().enumerate() {
+            let e = 20 + i * 16;
+            sfo[e..e + 2].copy_from_slice(&key.to_le_bytes());
+            sfo[e + 4..e + 8].copy_from_slice(&(len as u32).to_le_bytes());
+            sfo[e + 12..e + 16].copy_from_slice(&data.to_le_bytes());
+        }
 
         sfo[data_table_offset..data_table_offset + title_id.len()]
             .copy_from_slice(title_id.as_bytes());
