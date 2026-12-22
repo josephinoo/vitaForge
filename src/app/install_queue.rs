@@ -92,7 +92,7 @@ pub fn load_pending_data() -> Vec<AppEntry> {
 }
 
 fn load_from(path: &Path) -> Vec<AppEntry> {
-    std::fs::read(path)
+    crate::data::settings::read_or_tmp(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
@@ -100,6 +100,8 @@ fn load_from(path: &Path) -> Vec<AppEntry> {
 
 fn save_to(path: &Path, entries: &[AppEntry]) -> anyhow::Result<()> {
     if entries.is_empty() {
+        // or load_from would bring back the list a failed rename left behind
+        let _ = std::fs::remove_file(path.with_extension("json.tmp"));
         match std::fs::remove_file(path) {
             Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
             _ => return Ok(()),

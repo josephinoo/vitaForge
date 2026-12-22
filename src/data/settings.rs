@@ -279,13 +279,22 @@ fn settings_path() -> std::path::PathBuf {
     }
 }
 
+/// Reads a file saved as tmp + remove + rename: a power cut between the last two leaves only the
+/// complete `.json.tmp`, so that is read when the file itself is missing.
+pub(crate) fn read_or_tmp(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    match std::fs::read(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => std::fs::read(path.with_extension("json.tmp")),
+        read => read,
+    }
+}
+
 pub fn load() -> Settings {
     let mut guard = SETTINGS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(cached) = guard.as_ref() {
         return cached.clone();
     }
     let path = settings_path();
-    let loaded = match std::fs::read(&path) {
+    let loaded = match read_or_tmp(&path) {
         Ok(bytes) => match serde_json::from_slice::<Settings>(&bytes) {
             Ok(settings) => settings,
             Err(err) => {
@@ -377,6 +386,19 @@ mod tests {
         assert!(!loaded.install_notifications);
         assert!(!path.with_extension("json.tmp").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_save_cut_before_the_rename_is_still_read() {
+        let path = std::env::temp_dir().join(format!("vitaforge-settings-cut-{}.json", std::process::id()));
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, b"new").unwrap();
+        assert_eq!(read_or_tmp(&path).unwrap(), b"new");
+        std::fs::write(&path, b"saved").unwrap();
+        assert_eq!(read_or_tmp(&path).unwrap(), b"saved", "a leftover tmp never wins over the file");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(&tmp).unwrap();
+        assert_eq!(read_or_tmp(&path).unwrap_err().kind(), std::io::ErrorKind::NotFound);
     }
 
     #[test]
