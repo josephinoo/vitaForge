@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Sfx {
@@ -65,8 +66,12 @@ impl WavSound {
     }
 }
 
+/// A held direction moves every 70 ms and the click lasts 66: one per step ran together into a beep.
+const NAVIGATE_EVERY: Duration = Duration::from_millis(140);
+
 pub struct AudioEngine {
     tx: mpsc::Sender<Sfx>,
+    last_navigate: Mutex<Option<Instant>>,
     enabled: AtomicBool,
 }
 
@@ -155,10 +160,11 @@ impl AudioEngine {
             // Holding the d-pad queues a sound every repeat tick, faster than each one plays.
             // Playing them back to back made the clicks lag far behind the cursor, so a newer
             // sound cuts the current one and anything still queued collapses to the latest.
+            let mut grains = Grains::default();
             let mut next = rx.recv().ok();
             while let Some(effect) = next {
                 next = match sounds.get(&effect) {
-                    Some(sound) => play_sound_on_hardware(port, sound, &rx),
+                    Some(sound) => play_sound_on_hardware(port, sound, &rx, &mut grains),
                     None => None,
                 };
                 if next.is_none() {
@@ -169,6 +175,7 @@ impl AudioEngine {
         });
         AudioEngine {
             tx,
+            last_navigate: Mutex::new(None),
             enabled: AtomicBool::new(enabled),
         }
     }
@@ -185,8 +192,19 @@ impl AudioEngine {
         if !self.enabled.load(Ordering::Relaxed) {
             return;
         }
+        if effect == Sfx::Navigate {
+            let mut last = self.last_navigate.lock().unwrap_or_else(|e| e.into_inner());
+            if !navigate_due(*last, Instant::now()) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
         let _ = self.tx.send(effect);
     }
+}
+
+fn navigate_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|last| now.duration_since(last) >= NAVIGATE_EVERY)
 }
 
 fn load(map: &mut HashMap<Sfx, WavSound>, effect: Sfx, bytes: &[u8]) {
@@ -196,6 +214,12 @@ fn load(map: &mut HashMap<Sfx, WavSound>, effect: Sfx, bytes: &[u8]) {
 }
 
 const GRAIN_SIZE: usize = 512;
+/// The two buffers handed to the hardware in turn.
+#[derive(Default)]
+struct Grains {
+    buffers: [Vec<i16>; 2],
+    turn: usize,
+}
 
 #[cfg(target_os = "vita")]
 fn open_port(sample_rate: u32, channels: u16) -> i32 {
@@ -234,32 +258,67 @@ fn close_port(port: i32) {
 #[cfg(not(target_os = "vita"))]
 fn close_port(_port: i32) {}
 
+/// One hardware buffer: `chunk`, then silence. `fade` takes it down to zero by the end, so a sound
+/// cut short doesn't stop mid-wave, which is heard as a click.
+fn fill_grain(out: &mut [i16], chunk: &[i16], fade: bool) {
+    let len = out.len();
+    for (i, slot) in out.iter_mut().enumerate() {
+        let sample = i32::from(chunk.get(i).copied().unwrap_or(0));
+        *slot = if fade { (sample * (len - 1 - i) as i32 / len as i32) as i16 } else { sample as i16 };
+    }
+}
+
 #[cfg(target_os = "vita")]
-fn play_sound_on_hardware(port: i32, sound: &WavSound, rx: &mpsc::Receiver<Sfx>) -> Option<Sfx> {
+fn play_sound_on_hardware(port: i32, sound: &WavSound, rx: &mpsc::Receiver<Sfx>, grains: &mut Grains) -> Option<Sfx> {
     if port < 0 {
         return rx.try_iter().last();
     }
-    // SAFETY: `port` is open, and every buffer holds the GRAIN_SIZE frames the port was opened with; the call copies it before the next one.
-    unsafe {
-        let channels = sound.channels.max(1) as usize;
-        let sample_stride = channels * GRAIN_SIZE;
-        for chunk in sound.samples.chunks(sample_stride) {
-            if let Some(newer) = rx.try_iter().last() {
-                return Some(newer);
-            }
-            if chunk.len() == sample_stride {
-                vitasdk_sys::sceAudioOutOutput(port, chunk.as_ptr() as *const _);
-            } else {
-                let mut padded = vec![0i16; sample_stride];
-                padded[..chunk.len()].copy_from_slice(chunk);
-                vitasdk_sys::sceAudioOutOutput(port, padded.as_ptr() as *const _);
-            }
+    let sample_stride = sound.channels.max(1) as usize * GRAIN_SIZE;
+    for chunk in sound.samples.chunks(sample_stride) {
+        let newer = rx.try_iter().last();
+        grains.turn ^= 1;
+        let grain = &mut grains.buffers[grains.turn];
+        grain.resize(sample_stride, 0);
+        fill_grain(grain, chunk, newer.is_some());
+        // SAFETY: `port` is open and `grain` holds the GRAIN_SIZE frames it was opened with. The hardware
+        // may still read it after the call returns: it is only written again two calls later, and it
+        // outlives the port.
+        unsafe { vitasdk_sys::sceAudioOutOutput(port, grain.as_ptr() as *const _) };
+        if newer.is_some() {
+            return newer;
         }
     }
     None
 }
 
 #[cfg(not(target_os = "vita"))]
-fn play_sound_on_hardware(_port: i32, _sound: &WavSound, rx: &mpsc::Receiver<Sfx>) -> Option<Sfx> {
+fn play_sound_on_hardware(_port: i32, _sound: &WavSound, rx: &mpsc::Receiver<Sfx>, _grains: &mut Grains) -> Option<Sfx> {
     rx.try_iter().last()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cut_sound_fades_to_silence_and_a_short_one_is_padded() {
+        let mut out = [7i16; 4];
+        fill_grain(&mut out, &[1000, 1000], false);
+        assert_eq!(out, [1000, 1000, 0, 0]);
+        fill_grain(&mut out, &[i16::MIN; 4], true);
+        assert_eq!(out, [-24576, -16384, -8192, 0]);
+    }
+
+    #[test]
+    fn a_held_direction_clicks_every_other_step() {
+        let start = Instant::now();
+        let mut last = None;
+        let clicks = (0..10).filter(|step| {
+            let now = start + Duration::from_millis(70 * step);
+            let due = navigate_due(last, now);
+            if due { last = Some(now); }
+            due
+        });
+        assert_eq!(clicks.count(), 5);
+    }
 }
