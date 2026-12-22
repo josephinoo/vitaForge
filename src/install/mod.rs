@@ -610,6 +610,7 @@ pub fn start(entry: AppEntry) -> (watch::Receiver<Progress>, Arc<AtomicBool>) {
                     "Install completed successfully for '{}': {:?}",
                     entry.name, state
                 ));
+                crate::app::install_queue::settle_pending_data(&entry, true, false);
                 state
             }
             Err(err) => {
@@ -617,6 +618,7 @@ pub fn start(entry: AppEntry) -> (watch::Receiver<Progress>, Arc<AtomicBool>) {
                 eprintln!("install failed: {err:#}");
                 // The flag too: wrapped errors ("couldn't download the required game data") hide the message.
                 let cancelled = cancel_worker.load(Ordering::Relaxed) || err.to_string() == CANCELLED_MESSAGE;
+                crate::app::install_queue::settle_pending_data(&entry, false, cancelled);
                 let last = tx.borrow().clone();
                 let mid_download = matches!(
                     last,
@@ -1631,7 +1633,6 @@ async fn run_vita(
         crate::app::install_queue::record_pending_data(entry);
         let md5 = fetch_data(data_url, &temp_data_path(entry), tx, cancel).await?;
         extract_after_promote(&temp_data_path(entry), data_dest, md5, tx, cancel).await?;
-        crate::app::install_queue::clear_pending_data(&entry.id);
         if defer {
             installed::stamp_aux_hash(&Path::new("ux0:app").join(&titleid), &entry.hash2);
         }

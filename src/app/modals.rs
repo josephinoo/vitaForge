@@ -249,7 +249,9 @@ impl App {
                     }
                     downloads::act(row, true);
                 } else if let Some(AppJob::Queued(i)) = row.app_job {
-                    self.install_queue.remove(i);
+                    if let Some(entry) = self.install_queue.remove(i) {
+                        install_queue::clear_pending_data(&entry.id);
+                    }
                     if self.update_active {
                         self.update_total = self.update_total.saturating_sub(1);
                     }

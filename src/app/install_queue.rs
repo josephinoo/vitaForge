@@ -63,7 +63,15 @@ pub fn record_pending_data(entry: &AppEntry) {
     }
 }
 
-/// Clears `id` from the post-promote Game Data journal once extraction completes.
+/// An install of `entry` ended: its journal entry goes once the data is in (or queued in the plugin)
+/// or the user cancelled. A failure keeps it, and so does an app-only install: the data is still missing.
+pub fn settle_pending_data(entry: &AppEntry, succeeded: bool, cancelled: bool) {
+    if cancelled || (succeeded && entry.data_url.is_some()) {
+        clear_pending_data(&entry.id);
+    }
+}
+
+/// Clears `id` from the post-promote Game Data journal.
 pub fn clear_pending_data(id: &str) {
     let _guard = PENDING_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = pending_data_path();
@@ -144,6 +152,24 @@ mod tests {
         clear_pending_data(&a.id);
         assert!(!load_pending_data().iter().any(|e| e.id == a.id));
         clear_pending_data(&b.id);
-        assert!(!pending_data_path().exists());
+        assert!(!load_pending_data().iter().any(|e| e.id == b.id));
+    }
+
+
+    #[test]
+    fn pending_data_is_kept_only_while_the_data_is_still_wanted() {
+        let mut e = crate::app::sort_tests::entry("pd-settle", "vitadb", 0, 100, 0.0, "");
+        let pending = || load_pending_data().iter().any(|p| p.id == "pd-settle");
+        record_pending_data(&e);
+        settle_pending_data(&e, true, false);
+        assert!(pending(), "an app-only install didn't bring the data");
+        e.data_url = Some("https://x/data.zip".into());
+        settle_pending_data(&e, false, false);
+        assert!(pending(), "a failed download is offered again");
+        settle_pending_data(&e, false, true);
+        assert!(!pending(), "cancelled");
+        record_pending_data(&e);
+        settle_pending_data(&e, true, false);
+        assert!(!pending(), "installed");
     }
 }
