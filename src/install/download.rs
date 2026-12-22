@@ -142,8 +142,13 @@ const MID_PARALLEL_BYTES: u64 = 8 * 1024 * 1024;
 
 /// archive.org gives each connection ~170-250 KB/s and its nodes are fetched over plain http (cheap
 /// on the CPU), while the Vita's Wi-Fi reaches ~2 MB/s: big files there get more connections.
-/// shortcut: 8 is untested on hardware; lower it if memory or the UI suffer during a download.
+/// The extra ones share the memory of the first four and stop when connections keep failing.
+/// shortcut: 8 is untested on hardware; lower it if the UI suffers during a download.
 const ARCHIVE_CONNECTIONS: usize = 8;
+/// Retries over the whole download, about one per connection, before those past PARALLEL_PARTS stop.
+const MAX_TROUBLES: u32 = 8;
+/// Write buffer per connection, up to PARALLEL_PARTS of them.
+const PART_BUFFER: usize = 512 * 1024;
 const ARCHIVE_WIDE_BYTES: u64 = 64 * 1024 * 1024;
 /// Big files are cut into more pieces than connections: a connection that finishes takes the next
 /// piece instead of idling while the slowest one still holds a quarter of the file.
@@ -267,21 +272,9 @@ async fn probe_parallel_once(url: &str) -> std::result::Result<ParallelProbe, (b
     })
 }
 
-async fn fetch_range_part(
-    url: &str,
-    validator: Option<&str>,
-    dest: &Path,
-    start: u64,
-    end: u64,
-    received_total: &std::sync::atomic::AtomicU64,
-    last_sent_ms: &std::sync::atomic::AtomicU64,
-    tx: &watch::Sender<crate::install::Progress>,
-    make: fn(u64, Option<u64>, u32) -> crate::install::Progress,
-    started_at: Instant,
-    total: u64,
-    base: u64,
-    cancel: &AtomicBool,
-) -> Result<()> {
+/// Fetches one piece, retrying it; the connection's troubles are counted in `job.troubles`.
+async fn fetch_range_part(job: &Pieces<'_>, dest: &Path, start: u64, end: u64) -> Result<()> {
+    let Pieces { url, validator, total, base, started_at, tx, make, cancel, .. } = *job;
     use futures_util::StreamExt;
     use std::sync::atomic::Ordering;
     let mut last_err = anyhow::anyhow!("range part not attempted");
@@ -293,9 +286,13 @@ async fn fetch_range_part(
     }
     .with_context(|| format!("couldn't open {}", dest.display()))?;
     let mut pos = start + file.metadata()?.len();
-    let mut writer = std::io::BufWriter::with_capacity(512 * 1024, file);
+    let mut writer = std::io::BufWriter::with_capacity(job.buffer, file);
     let (mut tries, mut progress_at) = (0u32, pos);
+    let mut retrying = false;
     loop {
+        if std::mem::replace(&mut retrying, true) {
+            job.troubles.fetch_add(1, Ordering::Relaxed);
+        }
         // Bytes arrived since the last try: a blip on a 40-minute download gets a fresh budget
         // (as the plugin's worker does); 5 stalls in a row without a byte still give up.
         if pos > progress_at {
@@ -383,12 +380,13 @@ async fn fetch_range_part(
             let slice = &chunk[..chunk.len().min(remaining)];
             writer.write_all(slice)?;
             pos += slice.len() as u64;
-            let cur = received_total.fetch_add(slice.len() as u64, Ordering::Relaxed)
+            let cur = job.received.fetch_add(slice.len() as u64, Ordering::Relaxed)
                 + slice.len() as u64;
             let elapsed_ms = started_at.elapsed().as_millis() as u64;
-            let prev_ms = last_sent_ms.load(Ordering::Relaxed);
+            let prev_ms = job.last_sent_ms.load(Ordering::Relaxed);
             if elapsed_ms.saturating_sub(prev_ms) >= 250
-                && last_sent_ms
+                && job
+                    .last_sent_ms
                     .compare_exchange(prev_ms, elapsed_ms, Ordering::Relaxed, Ordering::Relaxed)
                     .is_ok()
             {
@@ -906,9 +904,9 @@ async fn fetch_file_from(
         // Elsewhere the link itself: GitHub's redirect target is signed for 5 minutes, and with pieces
         // a connection still starts new requests long after the probe.
         let piece_url = if is_archive_host(&probe.final_url) { probe.final_url.as_str() } else { url };
-        let job = Pieces { url: piece_url, validator: probe.validator.as_deref(), dest, total: probe.total, base, started_at };
+        let job = Pieces { validator: probe.validator.as_deref(), ..Pieces::new(piece_url, dest, (probe.total, base), connections, tx, make, cancel) };
         // Pieces are kept on error so the next try resumes each one.
-        or_cancelled(cancel, fetch_pieces(&job, &ranges, connections, tx, make, cancel)).await?;
+        or_cancelled(cancel, fetch_pieces(&job, &ranges)).await?;
         // Feeds the connection-count decision in connections_for: compare MB/s per count in the log.
         let secs = started_at.elapsed().as_secs_f64().max(0.001);
         crate::install::log_file(&format!(
@@ -951,42 +949,62 @@ struct Pieces<'a> {
     total: u64,
     base: u64,
     started_at: Instant,
+    tx: &'a watch::Sender<crate::install::Progress>,
+    make: fn(u64, Option<u64>, u32) -> crate::install::Progress,
+    cancel: &'a AtomicBool,
+    connections: usize,
+    /// Write buffer of each connection: 8 connections use no more memory than 4.
+    buffer: usize,
+    received: std::sync::atomic::AtomicU64,
+    last_sent_ms: std::sync::atomic::AtomicU64,
+    /// Retries so far, over all connections.
+    troubles: std::sync::atomic::AtomicU32,
 }
 
-/// `connections` workers take the pieces in order: one that finishes starts the next piece still
+impl<'a> Pieces<'a> {
+    fn new(
+        url: &'a str,
+        dest: &'a Path,
+        (total, base): (u64, u64),
+        connections: usize,
+        tx: &'a watch::Sender<crate::install::Progress>,
+        make: fn(u64, Option<u64>, u32) -> crate::install::Progress,
+        cancel: &'a AtomicBool,
+    ) -> Self {
+        Self {
+            url,
+            validator: None,
+            dest,
+            total,
+            base,
+            started_at: Instant::now(),
+            tx,
+            make,
+            cancel,
+            connections,
+            buffer: PARALLEL_PARTS * PART_BUFFER / connections.max(PARALLEL_PARTS),
+            received: std::sync::atomic::AtomicU64::new(base),
+            last_sent_ms: Default::default(),
+            troubles: Default::default(),
+        }
+    }
+}
+
+/// The workers take the pieces in order: one that finishes starts the next piece still
 /// waiting, so a slow connection only delays its own piece, not a quarter of the file.
-async fn fetch_pieces(
-    job: &Pieces<'_>,
-    ranges: &[(u64, u64)],
-    connections: usize,
-    tx: &watch::Sender<crate::install::Progress>,
-    make: fn(u64, Option<u64>, u32) -> crate::install::Progress,
-    cancel: &AtomicBool,
-) -> Result<()> {
-    let received = std::sync::atomic::AtomicU64::new(job.base);
-    let last_sent_ms = std::sync::atomic::AtomicU64::new(0);
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let (received, last_sent_ms, next) = (&received, &last_sent_ms, &next);
-    let workers = (0..connections.max(1)).map(|_| async move {
+/// Those past PARALLEL_PARTS stop after MAX_TROUBLES retries: the server or the Wi-Fi can't keep up.
+async fn fetch_pieces(job: &Pieces<'_>, ranges: &[(u64, u64)]) -> Result<()> {
+    use std::sync::atomic::Ordering;
+    let next = &std::sync::atomic::AtomicUsize::new(0);
+    let workers = (0..job.connections.max(1)).map(|worker| async move {
         loop {
-            let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let Some(&(start, end)) = ranges.get(index) else { return Ok::<(), anyhow::Error>(()) };
-            fetch_range_part(
-                job.url,
-                job.validator,
-                &part_path(job.dest, index),
-                start,
-                end,
-                received,
-                last_sent_ms,
-                tx,
-                make,
-                job.started_at,
-                job.total,
-                job.base,
-                cancel,
-            )
-            .await?;
+            if worker >= PARALLEL_PARTS && job.troubles.load(Ordering::Relaxed) >= MAX_TROUBLES {
+                crate::install::log_file(&format!("parallel: connection {worker} stops, too many retries"));
+                return Ok::<(), anyhow::Error>(());
+            }
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(&(start, end)) = ranges.get(index) else { return Ok(()) };
+            fetch_range_part(job, &part_path(job.dest, index), start, end).await?;
         }
     });
     futures_util::future::try_join_all(workers).await?;
@@ -1433,10 +1451,12 @@ mod pieces_tests {
         let _ = std::fs::remove_file(&dest);
         remove_parts(&dest);
         let (tx, _rx) = watch::channel(crate::install::Progress::Resolving);
-        let job = Pieces { url: &url, validator: None, dest: &dest, total: body.len() as u64, base: 0, started_at: Instant::now() };
         let make: fn(u64, Option<u64>, u32) -> crate::install::Progress =
             |received, total, elapsed_secs| crate::install::Progress::Downloading { received, total, elapsed_secs };
-        fetch_pieces(&job, &ranges, 3, &tx, make, &AtomicBool::new(false)).await.unwrap();
+        let cancel = AtomicBool::new(false);
+        let job = Pieces::new(&url, &dest, (body.len() as u64, 0), 3, &tx, make, &cancel);
+        fetch_pieces(&job, &ranges).await.unwrap();
+        assert_eq!(job.troubles.load(Ordering::SeqCst), 7);
         assert!(most.load(Ordering::SeqCst) <= 3, "{} requests at once", most.load(Ordering::SeqCst));
         std::fs::write(layout_path(&dest), "10").unwrap();
         let mut out = Vec::new();
@@ -1444,6 +1464,32 @@ mod pieces_tests {
         assert!(out == *body, "the pieces don't make up the file");
         remove_parts(&dest);
         let _ = std::fs::remove_file(&dest);
+    }
+
+    #[tokio::test]
+    async fn the_extra_connections_stop_when_the_download_keeps_failing() {
+        let body: Arc<Vec<u8>> = Arc::new((0..200_000u32).map(|i| (i * 7 % 256) as u8).collect());
+        let ranges = split_ranges(body.len() as u64, 24);
+        let make: fn(u64, Option<u64>, u32) -> crate::install::Progress =
+            |received, total, elapsed_secs| crate::install::Progress::Downloading { received, total, elapsed_secs };
+        let (tx, _rx) = watch::channel(crate::install::Progress::Resolving);
+        let cancel = AtomicBool::new(false);
+        for troubles in [0, MAX_TROUBLES] {
+            let (url, most) = range_server(body.clone(), 0, 0);
+            let dest = std::env::temp_dir().join(format!("vf_trouble_{troubles}_{}", std::process::id()));
+            let job = Pieces::new(&url, &dest, (body.len() as u64, 0), 8, &tx, make, &cancel);
+            assert_eq!(job.buffer * 8, PART_BUFFER * PARALLEL_PARTS);
+            job.troubles.store(troubles, Ordering::SeqCst);
+            fetch_pieces(&job, &ranges).await.unwrap();
+            let most = most.load(Ordering::SeqCst);
+            assert_eq!(most > PARALLEL_PARTS, troubles == 0, "{most} at once after {troubles} retries");
+            std::fs::write(layout_path(&dest), "24").unwrap();
+            let mut out = Vec::new();
+            PartsReader::open(&dest).unwrap().read_to_end(&mut out).unwrap();
+            assert!(out == *body);
+            remove_parts(&dest);
+            let _ = std::fs::remove_file(&dest);
+        }
     }
 
     #[test]
