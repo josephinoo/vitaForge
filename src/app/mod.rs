@@ -2488,7 +2488,12 @@ impl App {
                     self.audio.play(crate::audio::Sfx::HideModal);
                 }
             }
-            AppCommand::DismissInstall => self.install = None,
+            // a background job's button can be tapped while another app installs: never drop that one
+            AppCommand::DismissInstall => {
+                if !self.install_busy() {
+                    self.install = None;
+                }
+            }
             AppCommand::SelfUpdate => {
                 return self.run_self_update();
             }
