@@ -28,6 +28,19 @@ fn inflight() -> &'static InFlight {
     INFLIGHT.get_or_init(Default::default)
 }
 
+/// The lookup others wait on. Dropping it, finished or cancelled, frees the host for the next one;
+/// the entry goes before `tx` does, so a woken waiter never finds it again.
+struct Leader<'a> {
+    inflight: &'a InFlight,
+    host: &'a str,
+    tx: tokio::sync::watch::Sender<Option<Result<Ipv4Addr, String>>>,
+}
+impl Drop for Leader<'_> {
+    fn drop(&mut self) {
+        self.inflight.lock().unwrap_or_else(|e| e.into_inner()).remove(self.host);
+    }
+}
+
 /// Fresh cache hit, else singleflight lookup (up to ATTEMPTS), else stale address, else error.
 async fn resolve_with<F, Fut>(cache: &Cache, inflight: &InFlight, host: &str, lookup: F) -> Result<Ipv4Addr, String>
 where
@@ -40,28 +53,26 @@ where
     {
         return Ok(ip);
     }
-    let (tx, mut waiter) = {
-        let mut map = inflight.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(rx) = map.get(host) {
-            (None, Some(rx.clone()))
-        } else {
-            let (tx, rx) = tokio::sync::watch::channel(None);
-            map.insert(host.to_owned(), rx);
-            (Some(tx), None)
+    // Join the lookup already running for this host, or lead one. A leader that is cancelled wakes
+    // its waiters with no answer, and one of them leads next.
+    let leader = loop {
+        let mut rx = {
+            let mut map = inflight.lock().unwrap_or_else(|e| e.into_inner());
+            match map.get(host) {
+                Some(rx) => rx.clone(),
+                None => {
+                    let (tx, rx) = tokio::sync::watch::channel(None);
+                    map.insert(host.to_owned(), rx);
+                    break Leader { inflight, host, tx };
+                }
+            }
+        };
+        if let Ok(answer) = rx.wait_for(Option::is_some).await
+            && let Some(result) = answer.clone()
+        {
+            return result;
         }
     };
-    if let Some(ref mut rx) = waiter {
-        while rx.borrow().is_none() {
-            if rx.changed().await.is_err() {
-                break;
-            }
-        }
-        if let Some(res) = rx.borrow().clone() {
-            return res;
-        }
-        return Err(format!("dns lookup for {host} failed: leader dropped"));
-    }
-    let tx = tx.expect("leader always holds sender");
     let started = Instant::now();
     let mut why = String::new();
     let mut outcome = None;
@@ -80,8 +91,7 @@ where
         crate::install::log_file(&format!("dns: {host} failed after {:.1}s ({why}){stale}", started.elapsed().as_secs_f32()));
         known.map(|(ip, _)| ip).ok_or_else(|| format!("dns lookup for {host} failed: {why}"))
     });
-    inflight.lock().unwrap_or_else(|e| e.into_inner()).remove(host);
-    let _ = tx.send(Some(final_res.clone()));
+    let _ = leader.tx.send(Some(final_res.clone()));
     final_res
 }
 
@@ -223,5 +233,21 @@ mod tests {
         );
         assert_eq!((a, b, c), (Ok(ip), Ok(ip), Ok(ip)));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_lookup_hands_over_to_its_waiters() {
+        let cache = Cache::default();
+        let inflight = InFlight::default();
+        let ip = Ipv4Addr::new(9, 9, 9, 9);
+        let stuck = |_: String| std::future::pending::<Result<Ipv4Addr, String>>();
+        let ok = |_: String| async move { Ok(ip) };
+        let (cancelled, waiter) = tokio::join!(
+            tokio::time::timeout(Duration::from_millis(20), resolve_with(&cache, &inflight, "h", stuck)),
+            tokio::time::timeout(Duration::from_secs(2), resolve_with(&cache, &inflight, "h", ok)),
+        );
+        assert!(cancelled.is_err());
+        assert_eq!(waiter.expect("the waiter takes over"), Ok(ip));
+        assert!(inflight.lock().unwrap().is_empty());
     }
 }
