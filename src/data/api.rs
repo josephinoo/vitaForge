@@ -528,21 +528,87 @@ fn load_cached_version_blocking() -> Option<CatalogVersionInfo> {
 fn load_cached_catalog_blocking() -> Option<(Vec<AppEntry>, CatalogVersionInfo)> {
     let (cache_path, version_path) = get_catalog_cache_paths();
     let version_info: CatalogVersionInfo = read_cache_json(version_path)?;
-    let mut entries: Vec<AppEntry> = read_cache_json(cache_path)?;
+    let started = std::time::Instant::now();
+    let mut entries: Vec<AppEntry> = read_cache(cache_path, read_json_objects)?;
+    let parsed = started.elapsed();
     for entry in &mut entries {
         entry.rebuild_derived();
         ensure_cover_fallback(entry);
         slim_entry_strings(entry);
     }
     entries.shrink_to_fit();
+    crate::install::log_file(&format!(
+        "perf/catalog: read {} ms, tidied {} ms",
+        parsed.as_millis(),
+        (started.elapsed() - parsed).as_millis()
+    ));
     Some((entries, version_info))
 }
-/// Streams from a 64 KiB BufReader so the raw JSON and parsed structs never coexist in RAM.
-/// A file that no longer parses is deleted, so the next fetch rebuilds it from scratch.
 fn read_cache_json<T: serde::de::DeserializeOwned>(path: &str) -> Option<T> {
+    read_cache(path, |file| Ok(serde_json::from_reader(std::io::BufReader::new(file))?))
+}
+/// `[{…},{…}]`, parsed one object at a time: serde_json is much faster on a slice than on a
+/// reader (24 ms against 40 on a Mac), and holding only the current object keeps the whole raw JSON out of RAM.
+fn read_json_objects<T: serde::de::DeserializeOwned>(mut file: impl std::io::Read) -> anyhow::Result<Vec<T>> {
+    let mut items = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut object: Vec<u8> = Vec::new(); // the part of an object that earlier chunks held
+    let (mut depth, mut in_string, mut escaped, mut closed) = (0u32, false, false, false);
+    loop {
+        let len = match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(len) => len,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        };
+        let mut start = 0;
+        for (i, &byte) in chunk[..len].iter().enumerate() {
+            if in_string {
+                match byte {
+                    _ if escaped => escaped = false,
+                    b'\\' => escaped = true,
+                    b'"' => in_string = false,
+                    _ => {}
+                }
+                continue;
+            }
+            match byte {
+                b'"' if depth > 0 => in_string = true,
+                b'{' => {
+                    if depth == 0 {
+                        start = i;
+                    }
+                    depth += 1;
+                }
+                b'}' if depth > 0 => {
+                    depth -= 1;
+                    if depth == 0 {
+                        if object.is_empty() {
+                            items.push(serde_json::from_slice(&chunk[start..=i])?);
+                        } else {
+                            object.extend_from_slice(&chunk[..=i]);
+                            items.push(serde_json::from_slice(&object)?);
+                            object.clear();
+                        }
+                    }
+                }
+                _ if depth > 0 => {}
+                b']' => closed = true,
+                b'[' | b',' | b' ' | b'\n' | b'\r' | b'\t' => {}
+                _ => anyhow::bail!("unexpected byte {byte:#04x} between objects"),
+            }
+        }
+        if depth > 0 {
+            object.extend_from_slice(&chunk[start..len]);
+        }
+    }
+    anyhow::ensure!(closed && depth == 0, "the file is cut short");
+    Ok(items)
+}
+/// A file that no longer parses is deleted, so the next fetch rebuilds it from scratch.
+fn read_cache<T>(path: &str, parse: impl FnOnce(std::fs::File) -> anyhow::Result<T>) -> Option<T> {
     let file = std::fs::File::open(path).ok()?;
-    let reader = std::io::BufReader::with_capacity(64 * 1024, file);
-    match serde_json::from_reader(reader) {
+    match parse(file) {
         Ok(value) => Some(value),
         Err(err) => {
             crate::install::log_file(&format!("corrupt catalog cache {path} ({err}); deleting it"));
@@ -1121,6 +1187,31 @@ mod tests {
         assert!(!super::needs_download(&v(7, 900), &v(7, 900)));
         assert!(super::needs_download(&v(7, 900), &v(8, 900)));
         assert!(super::needs_download(&v(7, 900), &v(7, 901)));
+    }
+
+    #[test]
+    fn objects_are_read_the_same_wherever_the_chunks_cut_them() {
+        /// Hands out `step` bytes per read.
+        struct Drip<'a>(&'a [u8], usize);
+        impl std::io::Read for Drip<'_> {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.1.min(self.0.len()).min(out.len());
+                out[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+        let read = |json: &str, step| super::read_json_objects::<serde_json::Value>(Drip(json.as_bytes(), step));
+        let json = r#"[{"a":"}],{ \\","b":{"c":[1,{}]}}, {"d":"é \" ñ"},{}]"#;
+        let whole: Vec<serde_json::Value> = serde_json::from_str(json).unwrap();
+        for step in 1..=json.len() {
+            assert_eq!(read(json, step).unwrap(), whole, "{step} bytes at a time");
+        }
+        assert!(read("[]", 9).unwrap().is_empty());
+        for cut in 0..json.len() {
+            assert!(read(&json[..json.floor_char_boundary(cut)], 7).is_err(), "cut at {cut}");
+        }
+        assert!(read("<html>", 9).is_err());
     }
 
     #[test]
