@@ -676,6 +676,11 @@ impl App {
         self.tai_notice = Some(notice);
         self.tai_notice_error = true;
     }
+    /// The install job, running or finished, is this page's: its modal covers the page's buttons.
+    /// Another app's job must not disable them.
+    fn owns_install(&self, entry: &AppEntry) -> bool {
+        self.install.as_ref().is_some_and(|job| job.app_id == entry.id)
+    }
     pub fn install_busy(&self) -> bool {
         self.install.as_ref().is_some_and(|job| !job.progress.is_finished())
     }
@@ -1537,7 +1542,7 @@ impl App {
                 if matches!(self.state, AppState::Detail { clash_prompt: Some(_), .. } | AppState::Detail { uninstall_prompt: true, .. }) => {}
             AppCommand::SecondaryAction => {
                 if let AppState::Detail { app, lightbox: None, .. } = &self.state
-                    && self.install.is_none()
+                    && !self.owns_install(app)
                 {
                     match detail_actions::secondary(app, self.installed.state(app)) {
                         Some(detail_actions::DetailAction::Open) => {
@@ -2405,12 +2410,12 @@ impl App {
             AppCommand::BackToCatalog => self.back_to_catalog(),
             AppCommand::MarkUpdated => {
                 if let AppState::Detail { app, .. } = &self.state
-                    && self.install.is_none()
+                    && !self.owns_install(app)
                     && self.can_mark_updated(app)
                 {
                     match self.installed.mark_updated(app) {
                         Ok(()) => self.audio.play(crate::audio::Sfx::Activation),
-                        Err(err) => eprintln!("mark as updated failed: {err}"),
+                        Err(err) => crate::install::log_file(&format!("mark as updated failed for '{}': {err}", app.name)),
                     }
                 }
             }
