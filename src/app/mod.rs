@@ -6,6 +6,7 @@ mod catalog_state;
 mod install_flow;
 pub(crate) mod install_queue;
 mod modals;
+pub(crate) use modals::update_all_answer;
 mod settings_flow;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -190,6 +191,8 @@ pub struct App {
     pub queue_held: bool,
     /// Install pressed while another runs: the app waiting for "queue it / next / cancel".
     pub queue_prompt: Option<AppEntry>,
+    /// "Update all" waiting for a yes: how many apps it would update.
+    pub update_all_prompt: Option<usize>,
     /// Settings: queue such installs straight away, no prompt.
     pub queue_without_asking: bool,
     /// A notification in the top-right corner: text, cover URL and when it was shown (see `theme::toast`).
@@ -403,6 +406,7 @@ impl App {
             queue_held: true,
             toast: None,
             queue_prompt: None,
+            update_all_prompt: None,
             queue_without_asking: settings.queue_without_asking,
             queue_saved: Vec::new(),
             update_active: false,
@@ -1133,6 +1137,16 @@ impl App {
             }
             return Ok(());
         }
+        if self.update_all_prompt.is_some() {
+            if let Some(yes) = update_all_answer(&command) {
+                self.update_all_prompt = None;
+                self.audio.play(crate::audio::Sfx::HideModal);
+                if yes {
+                    self.start_update_all();
+                }
+            }
+            return Ok(());
+        }
         if let Some(entry) = self.queue_prompt.take() {
             return self.handle_queue_prompt(entry, command);
         }
@@ -1573,42 +1587,10 @@ impl App {
                 }
             }
             AppCommand::UpdateAll => {
-                if self.update_active {
-                    return Ok(());
+                let count = self.update_batch().len();
+                if count > 0 {
+                    self.update_all_prompt = Some(count);
                 }
-                let AppState::Catalog(catalog) = &self.state else {
-                    return Ok(());
-                };
-                let mut seen = std::collections::HashSet::new();
-                let queue: std::collections::VecDeque<AppEntry> = catalog
-                    .apps
-                    .iter()
-                    .filter(|candidate| self.is_updatable(candidate))
-                    // Never let a batch update replace one app with another that shares its title id.
-                    .filter(|candidate| self.installed.title_clash(candidate, &catalog.apps).is_none())
-                    .filter(|candidate| {
-                        seen.insert(crate::install::installed::index_key(candidate))
-                    })
-                    .cloned()
-                    .collect();
-                if queue.is_empty() {
-                    return Ok(());
-                }
-                // A finished job still on screen is not part of this batch.
-                if self.install.as_ref().is_some_and(|job| job.progress.is_finished()) {
-                    self.install = None;
-                }
-                for mut entry in queue {
-                    if crate::install::update_skips_data(&entry) {
-                        entry.data_url = None;
-                    }
-                    self.start_install(entry);
-                }
-                // The batch counts everything ahead of it in the queue too: "3/7" means 7 installs to go.
-                self.update_total = self.install_queue.len() + usize::from(self.install_busy());
-                self.update_done = 0;
-                self.update_failed = 0;
-                self.update_active = true;
             }
             AppCommand::ScreenshotStep(step) => {
                 if let AppState::Detail { lightbox: Some(index), app, .. } = &mut self.state {

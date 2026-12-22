@@ -203,6 +203,9 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
         let current = app.install.as_ref().map_or("", |job| job.title.as_str());
         queue_prompt_modal(ctx, app.lang, &entry.name, current, &mut commands);
     }
+    if let Some(count) = app.update_all_prompt {
+        update_all_modal(ctx, app.lang, count, &mut commands);
+    }
     if let Some(view) = app.news_view {
         news::news_modal(ctx, app.lang, &app.news, &app.news_seen.read, view, &mut commands);
     }
@@ -263,6 +266,30 @@ fn shown_progress(job: &crate::app::InstallJob) -> &crate::install::Progress {
     } else {
         &job.progress
     }
+}
+
+/// "Update all" pressed: nothing starts until ✕.
+fn update_all_modal(ctx: &egui::Context, lang: Language, count: usize, commands: &mut Vec<AppCommand>) {
+    use crate::input::InputCommand;
+    news::scrim(ctx, "update_all_scrim", commands);
+    news::card(ctx, "update_all_prompt", pal().accent, 380.0, |ui| {
+        ui.vertical_centered(|ui| {
+            ui.label(egui::RichText::new(lang.tr("update-all-ask-title")).size(theme::FONT_LARGE).strong().color(pal().text));
+            ui.add_space(8.0);
+            let body = lang.tr_args("update-all-ask-body", &[("count", &count.to_string())]);
+            ui.label(egui::RichText::new(body).size(FONT_BODY).color(pal().text_dim));
+            ui.add_space(18.0);
+            crate::app::ui::widgets::centered_row(ui, |ui| {
+                if self::detail::prompt_chip(ui, Glyph::Cross, lang.update(), true) {
+                    commands.push(AppCommand::Input(InputCommand::Confirm));
+                }
+                ui.add_space(10.0);
+                if self::detail::prompt_chip(ui, Glyph::Circle, lang.cancel_btn(), false) {
+                    commands.push(AppCommand::Input(InputCommand::Back));
+                }
+            });
+        });
+    });
 }
 
 /// Install pressed while another runs: queue it (✕), put it first (△) or drop it (○).
@@ -963,4 +990,31 @@ fn update_all_bar(ui: &mut egui::Ui, lang: Language, update_all: &UpdateAllUi, l
         }
     });
     ui.add_space(8.0);
+}
+
+#[cfg(test)]
+mod update_all_tests {
+    use crate::input::{AppCommand, InputCommand};
+
+    #[test]
+    fn tapping_outside_the_question_says_no_and_only_cross_says_yes() {
+        let ctx = egui::Context::default();
+        super::apply_theme(&ctx);
+        let at = egui::pos2(5.0, 5.0);
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let mut commands = Vec::new();
+        for events in [vec![], vec![egui::Event::PointerMoved(at)], vec![button(true)], vec![button(false)]] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(738.0, 418.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| super::update_all_modal(ctx, crate::app::Language::English, 3, &mut commands));
+        }
+        let answers: Vec<_> = commands.iter().map(crate::app::update_all_answer).collect();
+        assert_eq!(answers, [Some(false)]);
+        assert_eq!(crate::app::update_all_answer(&AppCommand::Input(InputCommand::Confirm)), Some(true));
+        // pressing the button that opened it again must not start the batch
+        assert_eq!(crate::app::update_all_answer(&AppCommand::UpdateAll), None);
+    }
 }

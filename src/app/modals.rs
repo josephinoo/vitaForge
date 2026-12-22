@@ -5,6 +5,15 @@ use super::*;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
+/// ✕ says yes, ○ says no; anything else leaves the "Update all" question open.
+pub(crate) fn update_all_answer(command: &AppCommand) -> Option<bool> {
+    match command {
+        AppCommand::Input(InputCommand::Confirm) => Some(true),
+        AppCommand::Input(InputCommand::Back) => Some(false),
+        _ => None,
+    }
+}
+
 impl App {
     /// Install pressed while another runs: ✕ queue, △ install next, ○ drop it.
     pub(super) fn handle_queue_prompt(&mut self, entry: AppEntry, command: AppCommand) -> Result<()> {

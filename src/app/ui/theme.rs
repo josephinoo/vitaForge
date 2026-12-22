@@ -795,13 +795,14 @@ pub fn rise(ctx: &egui::Context, id: egui::Id) -> egui::Vec2 {
 const OPEN_MODALS: &str = "open_modals";
 const MODAL_GHOST: &str = "modal_ghost";
 /// The dark backdrops drawn behind the modals (Order::Middle).
-const MODAL_SCRIMS: [&str; 8] = [
+const MODAL_SCRIMS: [&str; 9] = [
     "modal_scrim",
     "downloads_modal_scrim",
     "bg_plugin_modal_scrim",
     "self_update_modal_scrim",
     "filter_picker_scrim",
     "queue_prompt_scrim",
+    "update_all_scrim",
     "news_modal_scrim",
     "urgent_news_scrim",
 ];
