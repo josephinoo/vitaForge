@@ -44,6 +44,7 @@ pub fn init() {
     unsafe extern "C" {
         fn _vita_net_init() -> i32;
     }
+    // SAFETY: newlib's own initialiser, declared with its real signature; takes no pointers.
     let r = unsafe { _vita_net_init() };
     if r < 0 {
         crate::install::log_file(&format!("net init failed: 0x{:08x}", r as u32));
@@ -55,12 +56,14 @@ pub fn init() {
 pub fn is_online() -> bool {
     use vitasdk_sys::*;
     static INIT: std::sync::Once = std::sync::Once::new();
+    // SAFETY: plain system call, takes no pointers.
     INIT.call_once(|| unsafe {
         // Both report "already done" when someone else initialised them, which is fine.
         let _ = sceSysmoduleLoadModule(SCE_SYSMODULE_NET);
         let _ = sceNetCtlInit();
     });
     let mut state = 0;
+    // SAFETY: `state` is a live i32 the call only writes to.
     unsafe { sceNetCtlInetGetState(&mut state) < 0 || state == SCE_NETCTL_STATE_CONNECTED as i32 }
 }
 #[cfg(not(target_os = "vita"))]

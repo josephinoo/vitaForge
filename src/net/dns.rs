@@ -122,6 +122,8 @@ async fn lookup(host: String) -> Result<Ipv4Addr, String> {
         .name("dns".into())
         .stack_size(64 * 1024)
         .spawn(move || {
+            // SAFETY: `name` and `addr` outlive the blocking lookup, and `id` is taken out of the shared state (under its lock) before it is
+            // destroyed, so the timeout can't abort a dead resolver.
             let result = unsafe {
                 let id = sceNetResolverCreate(c"vitaforge_dns".as_ptr(), std::ptr::null_mut(), 0);
                 if id < 0 {
@@ -165,6 +167,7 @@ async fn lookup(host: String) -> Result<Ipv4Addr, String> {
             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
             st.1 = true;
             if let Some(id) = st.0 {
+                // SAFETY: `id` is still in the state, whose lock is held here, so its thread hasn't destroyed it.
                 unsafe { sceNetResolverAbort(id, 0) };
             }
             Err(format!("no answer in {}s", DEADLINE.as_secs()))

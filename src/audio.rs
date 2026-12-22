@@ -205,6 +205,7 @@ fn open_port(sample_rate: u32, channels: u16) -> i32 {
     } else {
         SCE_AUDIO_OUT_MODE_STEREO
     };
+    // SAFETY: plain system call, takes no pointers.
     unsafe {
         sceAudioOutOpenPort(
             SCE_AUDIO_OUT_PORT_TYPE_MAIN,
@@ -223,6 +224,7 @@ fn open_port(_sample_rate: u32, _channels: u16) -> i32 {
 #[cfg(target_os = "vita")]
 fn close_port(port: i32) {
     if port >= 0 {
+        // SAFETY: `port` was opened by open_port and is closed once, by the thread that owns it.
         unsafe {
             vitasdk_sys::sceAudioOutReleasePort(port);
         }
@@ -237,6 +239,7 @@ fn play_sound_on_hardware(port: i32, sound: &WavSound, rx: &mpsc::Receiver<Sfx>)
     if port < 0 {
         return rx.try_iter().last();
     }
+    // SAFETY: `port` is open, and every buffer holds the GRAIN_SIZE frames the port was opened with; the call copies it before the next one.
     unsafe {
         let channels = sound.channels.max(1) as usize;
         let sample_stride = channels * GRAIN_SIZE;

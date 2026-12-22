@@ -170,6 +170,7 @@ pub fn run(mut app: App) -> Result<()> {
             match event {
                 sdl2::event::Event::Quit { .. } => {
                     #[cfg(target_os = "vita")]
+                    // SAFETY: plain system call, takes no pointers.
                     unsafe {
                         vitasdk_sys::sceKernelExitProcess(0);
                     }
@@ -226,6 +227,7 @@ pub fn run(mut app: App) -> Result<()> {
             app.tick(&egui_ctx)?;
             crate::install::process_pending_bgdl();
             #[cfg(target_os = "vita")]
+            // SAFETY: plain system call, takes no pointers.
             unsafe {
                 vitasdk_sys::sceKernelPowerTick(vitasdk_sys::SCE_KERNEL_POWER_TICK_DEFAULT);
             }
@@ -361,6 +363,7 @@ pub fn run(mut app: App) -> Result<()> {
             if !wait.is_zero() {
                 crate::install::process_pending_bgdl();
                 #[cfg(target_os = "vita")]
+                // SAFETY: plain system call, takes no pointers.
                 unsafe {
                     vitasdk_sys::sceKernelPowerTick(vitasdk_sys::SCE_KERNEL_POWER_TICK_DEFAULT);
                 }
@@ -450,6 +453,7 @@ pub fn run(mut app: App) -> Result<()> {
         }
         crate::install::process_pending_bgdl();
         #[cfg(target_os = "vita")]
+        // SAFETY: plain system call, takes no pointers.
         unsafe {
             vitasdk_sys::sceKernelPowerTick(vitasdk_sys::SCE_KERNEL_POWER_TICK_DEFAULT);
         }

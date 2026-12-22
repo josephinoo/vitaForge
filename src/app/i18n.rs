@@ -37,6 +37,7 @@ impl Language {
         #[cfg(target_os = "vita")]
         {
             let mut lang: i32 = 0;
+            // SAFETY: `lang` is a live i32 the call only writes to.
             unsafe {
                 if vitasdk_sys::sceAppUtilSystemParamGetInt(
                     vitasdk_sys::SCE_SYSTEM_PARAM_ID_LANG as u32,

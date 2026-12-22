@@ -391,6 +391,7 @@ mod keep_awake {
     #[cfg(target_os = "vita")]
     fn tick() {
         use vitasdk_sys::*;
+        // SAFETY: plain system call, takes no pointers.
         unsafe {
             sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND);
             sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_OLED_OFF);
@@ -403,6 +404,7 @@ mod keep_awake {
         use std::sync::Once;
         use vitasdk_sys::*;
         static INIT: Once = Once::new();
+        // SAFETY: plain system call, takes no pointers.
         INIT.call_once(|| unsafe {
             sceShellUtilInitEvents(0);
         });
@@ -411,6 +413,7 @@ mod keep_awake {
             SCE_SHELL_UTIL_LOCK_TYPE_POWEROFF_MENU,
         ];
         for ty in types {
+            // SAFETY: plain system call, takes no pointers.
             unsafe {
                 if lock {
                     sceShellUtilLock(ty);

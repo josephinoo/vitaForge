@@ -1121,6 +1121,7 @@ fn try_decode_fast_native(bytes: &[u8], max_side: u32) -> Option<egui::ColorImag
         if guard.len() < max_bytes {
             guard.resize(max_bytes, 0);
         }
+        // SAFETY: `bytes` and `guard` are live slices passed with their real sizes, and the lock keeps the decoder and its buffer to one thread.
         let res = unsafe {
             vita_decode_jpeg_hw(
                 bytes.as_ptr(),
@@ -1134,6 +1135,7 @@ fn try_decode_fast_native(bytes: &[u8], max_side: u32) -> Option<egui::ColorImag
         // One line per run: tells whether the sceJpegArm path ever works or everything falls to stb.
         static LOGGED: std::sync::Once = std::sync::Once::new();
         LOGGED.call_once(|| {
+            // SAFETY: written only by the decoder, which runs under the lock held here.
             let used_hw = unsafe { vita_jpeg_last_used_hw };
             crate::install::log_file(&format!("jpeg: first decode res={res} sceJpegArm={used_hw}"));
         });
@@ -1146,6 +1148,7 @@ fn try_decode_fast_native(bytes: &[u8], max_side: u32) -> Option<egui::ColorImag
             }
         }
     } else if bytes[0] == 0x89 && bytes[1] == b'P' && bytes[2] == b'N' && bytes[3] == b'G' {
+        // SAFETY: `bytes` is a live slice passed with its size; `w` and `h` are only written to.
         let ptr = unsafe {
             vita_decode_png_alloc(
                 bytes.as_ptr(),
@@ -1156,8 +1159,10 @@ fn try_decode_fast_native(bytes: &[u8], max_side: u32) -> Option<egui::ColorImag
         };
         if !ptr.is_null() && w > 0 && h > 0 {
             let size = (w as usize) * (h as usize) * 4;
+            // SAFETY: on success the decoder returns w * h RGBA pixels (stb_image, 4 channels); freed below, after the last use.
             let slice = unsafe { std::slice::from_raw_parts(ptr, size) };
             let img = color_image_from_rgba_slice(slice, w as u32, h as u32, max_side);
+            // SAFETY: `ptr` came from vita_decode_png_alloc and nothing uses it after this.
             unsafe { vita_free_png_pixels(ptr) };
             return img;
         }

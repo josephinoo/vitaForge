@@ -232,6 +232,7 @@ impl EventSignal {
 
     fn new() -> Self {
         let name = b"vf_bg_evf\0";
+        // SAFETY: `name` ends in a nul and outlives the call; no options are passed.
         let evid = unsafe {
             vitasdk_sys::sceKernelCreateEventFlag(
                 name.as_ptr().cast(),
@@ -245,6 +246,7 @@ impl EventSignal {
     }
 
     fn wake(&self) {
+        // SAFETY: `evid` is the event flag this struct created; it lives until Drop.
         unsafe {
             let _ = vitasdk_sys::sceKernelSetEventFlag(self.evid, Self::BIT_WAKE);
         }
@@ -253,6 +255,7 @@ impl EventSignal {
     fn wait(&self) {
         let mut out_bits: u32 = 0;
         let mode = vitasdk_sys::SCE_EVENT_WAITOR | vitasdk_sys::SCE_EVENT_WAITCLEAR_PAT;
+        // SAFETY: `evid` is ours, `out_bits` is live for the call, and a null timeout means wait forever.
         unsafe {
             let _ = vitasdk_sys::sceKernelWaitEventFlag(
                 self.evid,
@@ -268,6 +271,7 @@ impl EventSignal {
 #[cfg(target_os = "vita")]
 impl Drop for EventSignal {
     fn drop(&mut self) {
+        // SAFETY: `evid` is ours and nothing can wait on it once the last owner drops.
         unsafe {
             let _ = vitasdk_sys::sceKernelDeleteEventFlag(self.evid);
         }

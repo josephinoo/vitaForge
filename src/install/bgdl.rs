@@ -126,8 +126,10 @@ struct SceDownloadClass {
     change_state: Option<SceDownloadChangeState>,
 }
 #[cfg(target_os = "vita")]
+// SAFETY: both pointers are to memory leaked in get_download_class, so they stay valid on any thread.
 unsafe impl Send for SceDownloadClass {}
 #[cfg(target_os = "vita")]
+// SAFETY: never written after OnceLock publishes it, and only the UI thread calls through it (process_pending_bgdl).
 unsafe impl Sync for SceDownloadClass {}
 #[cfg(target_os = "vita")]
 #[link(name = "taihen_stub")]
@@ -143,6 +145,10 @@ unsafe extern "C" {
 static DOWNLOAD_CLASS_SINGLETON: OnceLock<Result<SceDownloadClass, String>> = OnceLock::new();
 #[cfg(target_os = "vita")]
 fn get_download_class() -> Result<&'static SceDownloadClass> {
+    // SAFETY: a port of pkgj's init. The two exports are checked for 0 before they become function pointers, and their
+    // signatures are pkgj's. All-zero is valid for ShellSvcInitStruct (integers, bytes, null pointers). What the shell
+    // keeps (both headers and their buffers) is leaked, so it never dangles, and the function table is only read after
+    // init returned 0.
     let res = DOWNLOAD_CLASS_SINGLETON.get_or_init(|| unsafe {
         let lib_path = CString::new("vs0:sys/external/libshellsvc.suprx").unwrap();
         let load_res = sceKernelLoadStartModule(
@@ -421,6 +427,10 @@ pub fn start_bgdl(title: &str, url: &str, rif: Option<&[u8]>, bgdl_type: u32) ->
         String::new()
     };
     let sce_download_obj = get_download_class()?;
+    // SAFETY: class_header and its function table were set by get_download_class and are never freed. The structs are
+    // repr(C) copies of pkgj's; the buffers they point to (buf_dc0, buf_2e0, params, bgdlid, result) are locals that
+    // outlive both calls. buf_dc0 is 0xDC0 bytes, the size of IpmiDownloadParam, which only has integers and bytes.
+    // params is copied with ptr::read because the call takes it by value; it holds nothing that needs dropping.
     unsafe {
         let func_table = *(*sce_download_obj.class_header).func_table;
         let shell_func_8 = *func_table.add(8);

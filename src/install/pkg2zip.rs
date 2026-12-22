@@ -23,6 +23,7 @@ pub fn unpack(pkg: &str, root: &str, progress: &mut dyn FnMut(u64, u64) -> bool)
     // SAFETY: the pointer is cleared before `progress` goes out of scope.
     let erased: *mut (dyn FnMut(u64, u64) -> bool + '_) = progress;
     PROGRESS.set(Some(unsafe { std::mem::transmute(erased) }));
+    // SAFETY: `pkg` and `root` are live C strings, a null `out` skips the output path, and the callback is removed before returning.
     let code = unsafe {
         pkg2zip_set_progress_callback(Some(forward));
         let code = psp_pkg_unpack_to_pspemu(pkg.as_ptr(), root.as_ptr(), 1, std::ptr::null_mut(), 0);
@@ -31,6 +32,7 @@ pub fn unpack(pkg: &str, root: &str, progress: &mut dyn FnMut(u64, u64) -> bool)
     };
     PROGRESS.set(None);
     if code != 0 {
+        // SAFETY: returns a static, nul-terminated buffer.
         let message = unsafe { CStr::from_ptr(pkg2zip_last_error()) }.to_string_lossy();
         bail!("couldn't unpack the pkg: {}", message.trim());
     }

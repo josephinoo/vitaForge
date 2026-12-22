@@ -78,6 +78,8 @@ pub struct GlFx {
 
 impl GlFx {
     pub fn try_init(screen_w: u32, screen_h: u32) -> Option<Self> {
+        // SAFETY: on the thread that owns the vitaGL context (the UI thread); names and sources are C strings, FULLSCREEN_QUAD is
+        // uploaded with its real size, and every object is checked before use.
         unsafe {
             let bg_prog = compile_cg_program(QUAD_VS_CG, BG_FS_CG)?;
             let blur_prog = match compile_cg_program(QUAD_VS_CG, BLUR_FS_CG) {
@@ -151,6 +153,7 @@ impl GlFx {
 
     /// Renders the animated dithered background directly into the bound framebuffer.
     pub fn draw_background(&self, screen_w: u32, screen_h: u32, time: f32, base: [f32; 3], accent: [f32; 3]) {
+        // SAFETY: on the thread that owns the vitaGL context (the UI thread); the program and buffer live as long as `self`.
         unsafe {
             glViewport(0, 0, screen_w as i32, screen_h as i32);
             glDisable(GL_SCISSOR_TEST);
@@ -172,6 +175,7 @@ impl GlFx {
 
     /// Runs a 2-pass quarter-resolution Kawase blur on `src_tex` and returns the blurred texture ID.
     pub fn blur_texture(&self, src_tex: GLuint, screen_w: u32, screen_h: u32) -> GLuint {
+        // SAFETY: on the thread that owns the vitaGL context (the UI thread); programs, textures and framebuffers live as long as `self`.
         unsafe {
             glDisable(GL_SCISSOR_TEST);
             glDisable(GL_BLEND);
@@ -206,6 +210,8 @@ impl GlFx {
         }
     }
 
+    /// # Safety
+    /// Needs the vitaGL thread; `attr_pos` must come from the program in use.
     unsafe fn draw_quad(&self, attr_pos: GLuint) {
         unsafe {
             glBindBuffer(GL_ARRAY_BUFFER, self.quad_vbo);
@@ -220,6 +226,7 @@ impl GlFx {
 
 impl Drop for GlFx {
     fn drop(&mut self) {
+        // SAFETY: on the thread that owns the vitaGL context (the UI thread); try_init created these names and nothing uses them after Drop.
         unsafe {
             destroy_fbo_target(self.fbo_a, self.tex_a);
             destroy_fbo_target(self.fbo_b, self.tex_b);
@@ -230,6 +237,8 @@ impl Drop for GlFx {
     }
 }
 
+/// # Safety
+/// Needs the vitaGL thread.
 unsafe fn compile_cg_shader(kind: GLenum, src: &CStr) -> Option<GLuint> {
     unsafe {
         let shader = glCreateShader(kind);
@@ -255,6 +264,8 @@ unsafe fn compile_cg_shader(kind: GLenum, src: &CStr) -> Option<GLuint> {
     }
 }
 
+/// # Safety
+/// Needs the vitaGL thread.
 unsafe fn compile_cg_program(vs_src: &CStr, fs_src: &CStr) -> Option<GLuint> {
     unsafe {
         let vs = compile_cg_shader(GL_VERTEX_SHADER, vs_src)?;
@@ -281,6 +292,8 @@ unsafe fn compile_cg_program(vs_src: &CStr, fs_src: &CStr) -> Option<GLuint> {
     }
 }
 
+/// # Safety
+/// Needs the vitaGL thread.
 unsafe fn create_fbo_target(w: i32, h: i32) -> Option<(GLuint, GLuint)> {
     unsafe {
         let mut tex = 0;
@@ -306,6 +319,8 @@ unsafe fn create_fbo_target(w: i32, h: i32) -> Option<(GLuint, GLuint)> {
     }
 }
 
+/// # Safety
+/// Needs the vitaGL thread; both names must be live and not used again.
 unsafe fn destroy_fbo_target(fbo: GLuint, tex: GLuint) {
     unsafe {
         glDeleteFramebuffers(1, &fbo);

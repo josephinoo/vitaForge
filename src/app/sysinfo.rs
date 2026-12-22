@@ -8,6 +8,7 @@ fn vita_local_datetime() -> Option<vitasdk_sys::SceDateTime> {
     unsafe extern "C" {
         fn sceRtcGetCurrentClockLocalTime(time: *mut vitasdk_sys::SceDateTime) -> core::ffi::c_int;
     }
+    // SAFETY: SceDateTime is plain integers, so all zeroes is valid; the call only writes to it.
     unsafe {
         let mut dt: vitasdk_sys::SceDateTime = core::mem::zeroed();
         if sceRtcGetCurrentClockLocalTime(&mut dt) < 0 {
@@ -109,6 +110,7 @@ pub fn battery_charging() -> bool {
 
 fn battery_charging_uncached() -> bool {
     #[cfg(target_os = "vita")]
+    // SAFETY: plain system call, takes no pointers.
     unsafe {
         vitasdk_sys::scePowerIsBatteryCharging() == 1
     }
@@ -118,6 +120,7 @@ fn battery_charging_uncached() -> bool {
 
 #[cfg(target_os = "vita")]
 fn battery_percent_uncached() -> Option<u8> {
+    // SAFETY: plain system call, takes no pointers.
     let pct = unsafe { vitasdk_sys::scePowerGetBatteryLifePercent() };
     if pct < 0 {
         return None;
@@ -162,6 +165,7 @@ fn storage_uncached(dev: &str) -> Option<(u64, u64)> {
     let mut max_size: u64 = 0;
     let mut free_size: u64 = 0;
     let ret =
+        // SAFETY: `dev` is a live C string; the sizes are only written to.
         unsafe { vitasdk_sys::sceAppMgrGetDevInfo(dev.as_ptr(), &mut max_size, &mut free_size) };
     if ret < 0 || max_size == 0 {
         return None;

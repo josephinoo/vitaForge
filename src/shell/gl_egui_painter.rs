@@ -148,6 +148,7 @@ impl GlEguiPainter {
     pub fn init(&mut self, screen_w: u32, screen_h: u32) -> Result<()> {
         self.screen_w = screen_w;
         self.screen_h = screen_h;
+        // SAFETY: on the thread that owns the vitaGL context (the UI thread); names are C strings, `white` is the 1x1 RGBA pixel uploaded.
         unsafe {
             glEnable(GL_BLEND);
             glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
@@ -227,6 +228,7 @@ impl GlEguiPainter {
         if !self.initialized {
             return;
         }
+        // SAFETY: on the thread that owns the vitaGL context (the UI thread); no pointers.
         unsafe {
             glClearColor(0.0, 0.0, 0.0, 1.0);
             glClear(GL_COLOR_BUFFER_BIT);
@@ -241,6 +243,7 @@ impl GlEguiPainter {
         if let Some(fx) = &self.fx {
             fx.draw_background(self.screen_w, self.screen_h, time_secs, base_rgb, accent_rgb);
         } else {
+            // SAFETY: on the thread that owns the vitaGL context (the UI thread); no pointers.
             unsafe {
                 glClearColor(base_rgb[0], base_rgb[1], base_rgb[2], 1.0);
                 glClear(GL_COLOR_BUFFER_BIT);
@@ -263,6 +266,7 @@ impl GlEguiPainter {
     ) -> Result<PaintStats> {
         self.apply_textures(textures_delta);
 
+        // SAFETY: on the thread that owns the vitaGL context (the UI thread); `projection` is the 16 floats glUniformMatrix4fv reads.
         unsafe {
             glViewport(0, 0, screen_size[0] as i32, screen_size[1] as i32);
             glUseProgram(self.program);
@@ -371,6 +375,8 @@ impl GlEguiPainter {
             } else {
                 (GL_UNSIGNED_INT, std::mem::size_of::<u32>())
             };
+            // SAFETY: on the thread that owns the vitaGL context (the UI thread); glBufferData copies the Vecs with their real byte
+            // lengths, and the attribute offsets stay inside one VERTEX_STRIDE.
             unsafe {
                 // glBufferData, not glBufferSubData: on a buffer drawn in the last frames vitaGL's
                 // SubData allocates the whole buffer again and copies the old contents too.
@@ -434,6 +440,7 @@ impl GlEguiPainter {
                     self.apply_scissor(range.clip);
                     last_clip = Some(range.clip);
                 }
+                // SAFETY: on the thread that owns the vitaGL context (the UI thread); the range was cut from the indices just uploaded.
                 unsafe {
                     glBindTexture(GL_TEXTURE_2D, gl_texture);
                     glDrawElements(
@@ -451,6 +458,7 @@ impl GlEguiPainter {
         draw_ranges.clear();
         self.draw_ranges = draw_ranges;
 
+        // SAFETY: on the thread that owns the vitaGL context (the UI thread); no pointers.
         unsafe {
             glDisable(GL_SCISSOR_TEST);
         }
@@ -491,6 +499,7 @@ impl GlEguiPainter {
     fn apply_scissor(&self, clip: [i32; 4]) {
         let [x, y, w, h] = clip;
         let fb_h = self.screen_h as i32;
+        // SAFETY: on the thread that owns the vitaGL context (the UI thread); no pointers.
         unsafe {
             glScissor(x, fb_h - y - h, w, h);
         }
@@ -1030,6 +1039,7 @@ impl GlEguiPainter {
     fn fill_rgba(image: &egui::ImageData, out: &mut Vec<u8>) {
         match image {
             egui::ImageData::Color(image) => {
+                // SAFETY: Color32 is repr(C) over four bytes, so the pixels read as 4 * len bytes; the slice dies before `image`.
                 let bytes: &[u8] = unsafe {
                     std::slice::from_raw_parts(
                         image.pixels.as_ptr() as *const u8,
@@ -1116,6 +1126,7 @@ impl Drop for GlEguiPainter {
         for texture in self.hero_free_pool.drain(..) {
             delete_texture(texture);
         }
+        // SAFETY: on the thread that owns the vitaGL context (the UI thread); init() created these names and nothing uses them after Drop.
         unsafe {
             if self.white_texture != 0 {
                 delete_texture(self.white_texture);
@@ -1139,6 +1150,7 @@ enum UploadOutcome {
 }
 
 fn load_shader(type_: GLenum, binary: &[u8]) -> Result<GLuint> {
+    // SAFETY: on the thread that owns the vitaGL context (the UI thread); `binary` is passed with its length.
     unsafe {
         let shader = glCreateShader(type_);
         if shader == 0 { bail!("glCreateShader failed"); }
@@ -1155,6 +1167,7 @@ fn load_shader(type_: GLenum, binary: &[u8]) -> Result<GLuint> {
 }
 
 fn link_program(vertex_src: &[u8], fragment_src: &[u8]) -> Result<GLuint> {
+    // SAFETY: on the thread that owns the vitaGL context (the UI thread); every name used was created here and checked.
     unsafe {
         let vs = load_shader(GL_VERTEX_SHADER, vertex_src)?;
         let fs = match load_shader(GL_FRAGMENT_SHADER, fragment_src) {
@@ -1183,6 +1196,8 @@ fn link_program(vertex_src: &[u8], fragment_src: &[u8]) -> Result<GLuint> {
     }
 }
 
+/// # Safety
+/// Needs the vitaGL thread and a live `program`.
 unsafe fn program_info_log(program: GLuint) -> String {
     unsafe {
         let mut length = 0;
@@ -1203,6 +1218,7 @@ unsafe fn program_info_log(program: GLuint) -> String {
 }
 
 fn create_empty_texture(width: u32, height: u32) -> Result<GLuint> {
+    // SAFETY: on the thread that owns the vitaGL context (the UI thread); a null pixel pointer only reserves the texture.
     unsafe {
         let mut id = 0u32;
         glGenTextures(1, &mut id);
@@ -1261,6 +1277,7 @@ fn upload_texture_region(
     if pixels.len() < width as usize * height as usize * 4 {
         bail!("texture upload of {width}x{height} with only {} bytes", pixels.len());
     }
+    // SAFETY: on the thread that owns the vitaGL context (the UI thread); the size check above keeps the read inside `pixels`.
     unsafe {
         glBindTexture(GL_TEXTURE_2D, texture);
         glTexSubImage2D(
@@ -1284,6 +1301,8 @@ fn upload_texture_region(
     }
 }
 
+/// # Safety
+/// Needs the vitaGL thread and a bound texture.
 unsafe fn set_texture_params() {
     unsafe {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR as i32);
@@ -1297,6 +1316,7 @@ fn delete_texture(texture: GLuint) {
     if texture == 0 {
         return;
     }
+    // SAFETY: on the thread that owns the vitaGL context (the UI thread); the caller gives up its only copy of the name.
     unsafe {
         glDeleteTextures(1, &texture);
     }

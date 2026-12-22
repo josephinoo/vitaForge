@@ -33,6 +33,7 @@ impl VitaSurface {
 
         crate::shell::vgl_splash_stub::retain_splash_stubs();
         crate::install::log_file("boot: vglInitExtended begin");
+        // SAFETY: first vitaGL calls, on the thread that keeps the context; no pointers.
         unsafe {
             // Bytes, split across the display buffers. Tiny on purpose: the painter draws only from
             // VBO/IBO, so the pool is unused and this frees ~32 MiB. Drawing from client-side
@@ -66,6 +67,7 @@ impl VitaSurface {
             .context("failed to create SDL window")?;
 
         egui_painter.clear();
+        // SAFETY: vitaGL is up and this is its thread.
         unsafe {
             vglSwapBuffers(GL_FALSE);
         }
@@ -131,6 +133,7 @@ impl VitaSurface {
         } else {
             GL_FALSE
         };
+        // SAFETY: vitaGL is up and this is its thread.
         unsafe {
             vglSwapBuffers(flag);
         }

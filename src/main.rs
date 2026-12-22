@@ -37,6 +37,7 @@ fn install_panic_hook() {
 }
 #[cfg(target_os = "vita")]
 fn preload_ime_module() {
+    // SAFETY: plain system call, takes no pointers.
     unsafe {
         let _ = vitasdk_sys::sceSysmoduleLoadModule(vitasdk_sys::SCE_SYSMODULE_IME);
     }
@@ -44,6 +45,7 @@ fn preload_ime_module() {
 /// User-mode maximums (500 MHz ARM needs a kernel plugin).
 #[cfg(target_os = "vita")]
 pub(crate) fn boost_clocks() {
+    // SAFETY: plain system call, takes no pointers.
     unsafe {
         vitasdk_sys::scePowerSetArmClockFrequency(444);
         vitasdk_sys::scePowerSetBusClockFrequency(222);
@@ -56,6 +58,7 @@ pub(crate) fn boost_clocks() {}
 /// Behind LiveArea nothing is drawn: drop to the system defaults to save battery.
 #[cfg(target_os = "vita")]
 pub(crate) fn idle_clocks() {
+    // SAFETY: plain system call, takes no pointers.
     unsafe {
         vitasdk_sys::scePowerSetArmClockFrequency(333);
         vitasdk_sys::scePowerSetGpuClockFrequency(111);
@@ -72,6 +75,7 @@ pub(crate) fn idle_clocks() {}
 const BELOW_UI_PRIORITY: i32 = 176;
 #[cfg(target_os = "vita")]
 pub(crate) fn lower_background_priority() {
+    // SAFETY: plain system call; 0 means the calling thread.
     unsafe {
         vitasdk_sys::sceKernelChangeThreadPriority(0, BELOW_UI_PRIORITY);
     }

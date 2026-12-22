@@ -850,6 +850,7 @@ pub mod vita_fs {
             return Err(-1);
         };
         let mut names = Vec::new();
+        // SAFETY: `path` is a live C string, SceIoDirent is plain data so zeroes are valid, and `fd` is open until sceIoDclose.
         unsafe {
             let fd = vitasdk_sys::sceIoDopen(path.as_ptr());
             if fd < 0 {
@@ -876,19 +877,23 @@ pub mod vita_fs {
         let Ok(path) = CString::new(path) else {
             return -1;
         };
+        // SAFETY: SceIoStat is plain integers, so all zeroes is valid.
         let mut stat: vitasdk_sys::SceIoStat = unsafe { std::mem::zeroed() };
+        // SAFETY: `path` is a live C string and `stat` is only written to.
         unsafe { vitasdk_sys::sceIoGetstat(path.as_ptr(), &mut stat) }
     }
     pub fn mkdir(path: &str, mode: i32) -> i32 {
         let Ok(path) = CString::new(path) else {
             return -1;
         };
+        // SAFETY: `path` is a live C string.
         unsafe { vitasdk_sys::sceIoMkdir(path.as_ptr(), mode as vitasdk_sys::SceMode) }
     }
     pub fn rmdir(path: &str) -> i32 {
         let Ok(path) = CString::new(path) else {
             return -1;
         };
+        // SAFETY: `path` is a live C string.
         unsafe { vitasdk_sys::sceIoRmdir(path.as_ptr()) }
     }
     fn name_of(dirent: &vitasdk_sys::SceIoDirent) -> String {

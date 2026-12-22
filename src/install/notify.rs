@@ -45,6 +45,7 @@ mod vita {
     use std::sync::Once;
     static LOAD_MODULE: Once = Once::new();
     fn ensure_module_loaded() {
+        // SAFETY: plain system call, takes no pointers.
         LOAD_MODULE.call_once(|| unsafe {
             let rc =
                 vitasdk_sys::sceSysmoduleLoadModule(vitasdk_sys::SCE_SYSMODULE_NOTIFICATION_UTIL);
@@ -56,6 +57,7 @@ mod vita {
     pub fn send(text: &str) {
         ensure_module_loaded();
         let buf = super::encode_notification(text);
+        // SAFETY: `buf` is the parameter block encode_notification builds, live for the call.
         let rc = unsafe { vitasdk_sys::sceNotificationUtilSendNotification(buf.as_ptr()) };
         if rc < 0 {
             eprintln!("notification failed (0x{rc:08x}): {text}");
