@@ -898,7 +898,8 @@ async fn fetch_file_from(
             "parallel: {connections} connections over {} pieces, resuming at {base} bytes",
             ranges.len()
         ));
-        let _ = std::fs::write(layout_path(dest), ranges.len().to_string());
+        // Without the note a resume could count the pieces wrong and mix them up: don't start.
+        std::fs::write(layout_path(dest), ranges.len().to_string()).context("couldn't save the download's piece layout")?;
         let started_at = Instant::now();
         let starts: Vec<u64> = ranges.iter().map(|r| r.0).collect();
         // archive.org: the node the probe landed on (its redirect may pick another, whose ETag differs).
@@ -1457,5 +1458,22 @@ mod pieces_tests {
         remove_parts(&dest);
         assert!(!part_path(&dest, 2).exists());
         let _ = std::fs::remove_file(&dest);
+    }
+
+
+    #[tokio::test]
+    async fn a_download_that_cannot_save_its_layout_does_not_start() {
+        let body: Arc<Vec<u8>> = Arc::new(vec![7; 2 * MIN_PARALLEL_BYTES as usize]);
+        let (url, _) = range_server(body, 0, 0);
+        let dest = std::env::temp_dir().join(format!("vf_layout_{}", std::process::id()));
+        let _ = std::fs::remove_file(&dest);
+        std::fs::create_dir_all(layout_path(&dest)).unwrap(); // a folder there makes the write fail
+        let (tx, _rx) = watch::channel(crate::install::Progress::Resolving);
+        let make: fn(u64, Option<u64>, u32) -> crate::install::Progress =
+            |received, total, elapsed_secs| crate::install::Progress::Downloading { received, total, elapsed_secs };
+        let err = fetch_file_from(&url, &dest, &tx, make, &AtomicBool::new(false), true).await.unwrap_err();
+        assert!(err.to_string().contains("piece layout"), "{err:#}");
+        assert_eq!(downloaded_len(&dest), 0);
+        std::fs::remove_dir(layout_path(&dest)).unwrap();
     }
 }
