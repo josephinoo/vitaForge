@@ -97,12 +97,15 @@ mod sys {
         fn free(p: *mut c_void);
     }
     extern "C" fn sql_malloc(n: c_int) -> *mut c_void {
+        // SAFETY: plain malloc; SQLite handles a null result.
         unsafe { malloc(n.max(0) as usize) }
     }
     extern "C" fn sql_realloc(p: *mut c_void, n: c_int) -> *mut c_void {
+        // SAFETY: SQLite only passes pointers it got from sql_malloc or sql_realloc.
         unsafe { realloc(p, n.max(0) as usize) }
     }
     extern "C" fn sql_free(p: *mut c_void) {
+        // SAFETY: SQLite only passes pointers it got from sql_malloc or sql_realloc.
         unsafe { free(p) }
     }
     // Sony's own VFS ("psp2") is read-only: opening a file for writing fails with SQLITE_CANTOPEN, and writes
@@ -153,6 +156,8 @@ mod sys {
     static RW_METHODS: std::sync::atomic::AtomicPtr<IoMethods> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
     static TEMP_COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+    /// # Safety
+    /// SQLite calls this with a File that rw_open set up (so a VfsFile with a live fd) and `count` readable bytes.
     unsafe extern "C" fn rw_write(file: *mut File, buf: *const c_void, count: c_int, offset: i64) -> c_int {
         let fd = unsafe { *(*(file as *mut VfsFile)).fd };
         if unsafe { vitasdk_sys::sceIoLseek(fd, offset, vitasdk_sys::SCE_SEEK_SET as c_int) } != offset {
@@ -163,13 +168,20 @@ mod sys {
         }
         0
     }
+    /// # Safety
+    /// SQLite calls this with a File that rw_open set up, so a VfsFile with a live fd.
     unsafe extern "C" fn rw_sync(file: *mut File, _flags: c_int) -> c_int {
         let fd = unsafe { *(*(file as *mut VfsFile)).fd };
         if unsafe { vitasdk_sys::sceIoSyncByFd(fd, 0) } < 0 { SQLITE_IOERR_FSYNC } else { 0 }
     }
+    /// # Safety
+    /// SQLite passes a live C string.
     unsafe extern "C" fn rw_delete(_vfs: *mut Vfs, name: *const c_char, _sync_dir: c_int) -> c_int {
         if unsafe { vitasdk_sys::sceIoRemove(name) } < 0 { SQLITE_IOERR_DELETE } else { 0 }
     }
+    /// # Safety
+    /// SQLite passes the Vfs registered below (app_data is the stock one), a null or live `name`, and a `file` of
+    /// sz_os_file bytes, which the stock xOpen lays out as a VfsFile.
     unsafe extern "C" fn rw_open(vfs: *mut Vfs, name: *const c_char, file: *mut File, flags: c_int, out: *mut c_int) -> c_int {
         use std::sync::atomic::Ordering;
         let org = unsafe { (*vfs).app_data } as *mut Vfs;
@@ -222,6 +234,7 @@ mod sys {
     }
     /// Registers the read/write VFS as the default, once, after the allocator is set.
     fn register_rw_vfs() {
+        // SAFETY: `stock` is checked for null and is SQLite's own Vfs, plain data that may be copied; the copy is leaked, as SQLite keeps it for good.
         unsafe {
             let stock = sqlite3_vfs_find(std::ptr::null());
             if stock.is_null() {
@@ -240,6 +253,7 @@ mod sys {
     /// open fails with SQLITE_NOMEM (7).
     fn init_module() {
         static ONCE: std::sync::Once = std::sync::Once::new();
+        // SAFETY: runs once, before any other SQLite call; `methods` is leaked, as the module keeps the pointer.
         ONCE.call_once(|| unsafe {
             vitasdk_sys::sceSysmoduleLoadModule(vitasdk_sys::SCE_SYSMODULE_SQLITE);
             let methods = Box::leak(Box::new(vitasdk_sys::SceSqliteMallocMethods {
@@ -258,12 +272,14 @@ mod sys {
     pub struct Db(*mut c_void);
     impl Drop for Db {
         fn drop(&mut self) {
+            // SAFETY: open() only builds a Db from a live connection, and every Stmt borrowed from it is gone.
             unsafe { sqlite3_close(self.0) };
         }
     }
     struct Stmt(*mut c_void);
     impl Drop for Stmt {
         fn drop(&mut self) {
+            // SAFETY: prepare() only builds a Stmt from a live statement, finalised once here.
             unsafe { sqlite3_finalize(self.0) };
         }
     }
@@ -272,6 +288,7 @@ mod sys {
             init_module();
             let c = CString::new(path)?;
             let mut db = std::ptr::null_mut();
+            // SAFETY: `c` is a live C string and `db` is only written to.
             let rc = unsafe { sqlite3_open(c.as_ptr(), &mut db) };
             if rc != 0 || db.is_null() {
                 bail!("couldn't open {path} (sqlite {rc})");
@@ -281,6 +298,7 @@ mod sys {
         fn prepare(&self, sql: &str) -> Result<Stmt> {
             let c = CString::new(sql)?;
             let mut st = std::ptr::null_mut();
+            // SAFETY: the connection is open, `c` is a live C string and `st` is only written to.
             let rc = unsafe { sqlite3_prepare_v2(self.0, c.as_ptr(), -1, &mut st, std::ptr::null_mut()) };
             if rc != 0 {
                 bail!("sqlite prepare failed ({rc}): {sql}");
@@ -289,6 +307,7 @@ mod sys {
         }
         pub fn exec(&self, sql: &str) -> Result<()> {
             let st = self.prepare(sql)?;
+            // SAFETY: `st` is live until the end of the function.
             let rc = unsafe { sqlite3_step(st.0) };
             if rc != SQLITE_DONE && rc != SQLITE_ROW {
                 bail!("sqlite step failed ({rc}): {sql}");
@@ -298,10 +317,12 @@ mod sys {
         /// Steps once and hands back the raw result code, for diagnosing a statement that "succeeds".
         pub fn exec_rc(&self, sql: &str) -> Result<c_int> {
             let st = self.prepare(sql)?;
+            // SAFETY: `st` is live until the end of the function.
             Ok(unsafe { sqlite3_step(st.0) })
         }
         pub fn first_text(&self, sql: &str) -> Result<String> {
             let st = self.prepare(sql)?;
+            // SAFETY: `st` is live to the end of the function, and column text (checked for null) stays valid until the next step.
             if unsafe { sqlite3_step(st.0) } != SQLITE_ROW {
                 bail!("no row from {sql}");
             }
@@ -311,6 +332,7 @@ mod sys {
         pub fn columns(&self) -> Result<Vec<Col>> {
             let st = self.prepare("PRAGMA table_info(tbl_theme)")?;
             let mut cols = Vec::new();
+            // SAFETY: `st` is live to the end of the function, and column text (checked for null) is copied before the next step.
             while unsafe { sqlite3_step(st.0) } == SQLITE_ROW {
                 let p = unsafe { sqlite3_column_text(st.0, 1) };
                 if p.is_null() {
@@ -330,13 +352,16 @@ mod sys {
                 match v {
                     Val::Text(t) => {
                         let c = CString::new(t.replace('\0', ""))?;
+                        // SAFETY: `c` is a live C string; TRANSIENT makes SQLite copy it before returning. `st` is live.
                         unsafe { sqlite3_bind_text(st.0, idx, c.as_ptr(), -1, TRANSIENT) };
                     }
+                    // SAFETY: `st` is live.
                     Val::Int(n) => unsafe {
                         sqlite3_bind_int64(st.0, idx, *n);
                     },
                 }
             }
+            // SAFETY: `st` is live until the end of the function.
             if unsafe { sqlite3_step(st.0) } != SQLITE_DONE {
                 bail!("insert into tbl_theme failed");
             }

@@ -4,8 +4,9 @@ pub mod i18n;
 pub mod icons;
 mod catalog_state;
 mod install_flow;
-mod install_queue;
+pub(crate) mod install_queue;
 mod modals;
+pub(crate) use modals::update_all_answer;
 mod settings_flow;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -43,12 +44,25 @@ fn precache_art_urls(apps: &[AppEntry]) -> Vec<String> {
         .take(MAX_PRECACHE_PER_LAUNCH)
         .collect()
 }
+/// Home's first two banners and first two rows of tiles, in the size each is drawn.
+fn home_art(catalog: &CatalogState) -> Vec<(u32, String)> {
+    let first = || catalog.filtered_indices.iter().filter_map(|&i| catalog.apps.get(i));
+    let banners = first().take(2).filter_map(ui::theme::backdrop_url).map(|url| (icons::HERO_SIDE, url.to_owned()));
+    let tiles = first().take(12).filter_map(tile_art_url).map(|url| (icons::MAX_ICON_SIDE, url.to_owned()));
+    banners.chain(tiles).collect()
+}
 fn precache_catalog_urls(catalog: &CatalogState) -> Vec<String> {
-    catalog
-        .filtered_indices
-        .iter()
-        .chain(catalog.sorted_indices.iter())
-        .filter_map(|&idx| catalog.apps.get(idx).and_then(tile_art_url))
+    // Home's banners first: they are the biggest thing on the first screen.
+    let banners = catalog.filtered_indices.iter().take(if catalog.is_home() { ui::home::SLIDES } else { 0 });
+    banners
+        .filter_map(|&idx| catalog.apps.get(idx).and_then(ui::theme::backdrop_url))
+        .chain(
+            catalog
+                .filtered_indices
+                .iter()
+                .chain(catalog.sorted_indices.iter())
+                .filter_map(|&idx| catalog.apps.get(idx).and_then(tile_art_url)),
+        )
         .map(str::to_owned)
         .take(MAX_PRECACHE_PER_LAUNCH)
         .collect()
@@ -105,6 +119,8 @@ pub enum AppState {
 }
 enum CatalogSource {
     Live(Vec<AppEntry>),
+    /// The saved catalog stays: it is the current one (`checked`), or the server didn't answer.
+    Unchanged { checked: bool },
     Failed,
 }
 
@@ -148,6 +164,12 @@ pub struct App {
     pub self_update_prompt: bool,
     pub needs_installed_rescan: bool,
     load_rx: Option<oneshot::Receiver<CatalogSource>>,
+    /// The saved catalog, read at boot.
+    cached_rx: Option<oneshot::Receiver<Vec<AppEntry>>>,
+    /// The boot scan compared against the saved catalog: scan again if a newer one arrives.
+    scanned_saved: bool,
+    /// A scan is running: Library and Updates are listed again when it ends.
+    scan_seen: bool,
     theme_detail_rx: Option<oneshot::Receiver<(String, data::psvt::Detail)>>,
     themes_rx: Option<oneshot::Receiver<Option<Vec<AppEntry>>>>,
     themes_retry_at: std::time::Instant,
@@ -190,6 +212,8 @@ pub struct App {
     pub queue_held: bool,
     /// Install pressed while another runs: the app waiting for "queue it / next / cancel".
     pub queue_prompt: Option<AppEntry>,
+    /// "Update all" waiting for a yes: how many apps it would update.
+    pub update_all_prompt: Option<usize>,
     /// Settings: queue such installs straight away, no prompt.
     pub queue_without_asking: bool,
     /// A notification in the top-right corner: text, cover URL and when it was shown (see `theme::toast`).
@@ -198,8 +222,9 @@ pub struct App {
     queue_saved: Vec<String>,
     /// An "Update all" batch is running: counts its results and reports them at the end.
     pub update_active: bool,
-    /// Last look for PSP/PS1 PKGs the plugin finished (a few file reads: not every frame).
+    /// Last look for PSP/PS1 PKGs the plugin finished (scanned off the UI thread).
     bg_pkg_check: std::time::Instant,
+    bg_pkg_rx: Option<std::sync::mpsc::Receiver<Option<AppEntry>>>,
     pub update_total: usize,
     update_done: usize,
     update_failed: usize,
@@ -209,6 +234,8 @@ pub struct App {
     pub report_modal: Option<usize>,
     pub downloads_modal: bool,
     pub bg_plugin_prompt: Option<crate::data::settings::BackgroundDownloadMode>,
+    /// Send logs / Report problem going out, shown step by step until closed.
+    pub send_job: Option<modals::SendJob>,
     /// When to offer the beta background plugin on Home: set once per launch, cleared when shown.
     bg_plugin_offer_at: Option<std::time::Instant>,
     pub downloads_cursor: usize,
@@ -292,6 +319,7 @@ pub struct NewsView {
 fn spawn_news() -> oneshot::Receiver<Vec<data::news::Item>> {
     let (tx, rx) = oneshot::channel();
     tokio::spawn(async move {
+        tokio::time::sleep(AFTER_HOME).await;
         match data::api::fetch_news().await {
             Ok(items) => {
                 let _ = tx.send(items);
@@ -302,37 +330,72 @@ fn spawn_news() -> oneshot::Receiver<Vec<data::news::Item>> {
     rx
 }
 
-impl App {
-    pub fn new() -> Result<Self> {
-        let (tx, rx) = oneshot::channel();
-        tokio::spawn(async move {
-            let result = match data::source::fetch_live().await {
+/// The saved catalog as soon as it is read, then what the server says about it. Only without a
+/// saved one does the first screen wait for the network.
+fn spawn_boot_catalog() -> (oneshot::Receiver<Vec<AppEntry>>, oneshot::Receiver<CatalogSource>) {
+    let (cached_tx, cached_rx) = oneshot::channel();
+    let (tx, rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let saved = tokio::task::spawn_blocking(data::api::load_catalog_for_boot).await.unwrap_or(None);
+        let result = if let Some((apps, version)) = saved {
+            crate::install::log_boot(&format!("saved catalog read, {} entries", apps.len()));
+            let _ = cached_tx.send(apps);
+            // First, and only now that Home has its list: likes and ratings come with the snapshot,
+            // and an expired token would silently bring it without them.
+            data::api::renew_session(None).await;
+            match data::api::fetch_newer_catalog(&version).await {
+                Ok(Some(apps)) => CatalogSource::Live(apps),
+                Ok(None) => CatalogSource::Unchanged { checked: true },
+                Err(err) => {
+                    crate::install::log_file(&format!("catalog check failed, keeping the saved one: {err:#}"));
+                    CatalogSource::Unchanged { checked: false }
+                }
+            }
+        } else {
+            drop(cached_tx);
+            tokio::spawn(data::api::renew_session(None));
+            match data::api::fetch_catalog().await {
                 Ok(apps) if !apps.is_empty() => CatalogSource::Live(apps),
                 Ok(_) => CatalogSource::Failed,
                 Err(err) => {
                     crate::install::log_file(&format!("live catalog fetch failed: {err:#}"));
-                    eprintln!("live catalog fetch failed: {err:#}");
                     CatalogSource::Failed
                 }
-            };
-            let _ = tx.send(result);
-        });
+            }
+        };
+        let _ = tx.send(result);
+    });
+    (cached_rx, rx)
+}
 
-        tokio::spawn(async { data::api::renew_session(None).await });
+/// What the network does for the rest of the session waits this long after Home shows.
+const AFTER_HOME: std::time::Duration = std::time::Duration::from_secs(1);
 
-        let (self_update_tx, self_update_rx) = oneshot::channel();
+impl App {
+    /// Themes, news and the store's own update: nothing on the first screen needs them, so they don't
+    /// compete with it for the Wi-Fi and the CPU.
+    fn start_after_home(&mut self) {
+        // Themes are a bonus from another site: they join when they arrive (see page_themes).
+        let (tx, rx) = oneshot::channel();
+        self.themes_rx = Some(rx);
         tokio::spawn(async move {
+            let _ = tx.send(Some(data::psvt::fetch().await));
+        });
+        self.news_rx = Some(spawn_news());
+        let (tx, rx) = oneshot::channel();
+        self.self_update_rx = Some(rx);
+        tokio::spawn(async move {
+            tokio::time::sleep(AFTER_HOME).await;
             let Some(release) = crate::install::github::latest_release(SELF_REPO_URL).await else {
                 return;
             };
             if crate::install::github::is_remote_newer(&release.tag, env!("CARGO_PKG_VERSION")) {
-                let _ = self_update_tx.send(SelfUpdateInfo {
-                    tag: release.tag,
-                    vpk_url: release.vpk_url,
-                });
+                let _ = tx.send(SelfUpdateInfo { tag: release.tag, vpk_url: release.vpk_url });
             }
         });
-
+    }
+    pub fn new() -> Result<Self> {
+        let (cached_rx, rx) = spawn_boot_catalog();
         let settings = data::settings::load();
         ui::theme::set_theme(settings.theme);
         ui::theme::set_reduce_motion(settings.reduce_motion);
@@ -350,6 +413,9 @@ impl App {
             self_update_prompt: false,
             needs_installed_rescan: true,
             load_rx: Some(rx),
+            cached_rx: Some(cached_rx),
+            scanned_saved: false,
+            scan_seen: false,
             theme_detail_rx: None,
             themes_rx: None,
             themes_retry_at: std::time::Instant::now(),
@@ -358,7 +424,7 @@ impl App {
             themes_sort: data::psvt::Sort::default(),
             load_started_at: std::time::Instant::now(),
             pending_catalog: None,
-            self_update_rx: Some(self_update_rx),
+            self_update_rx: None,
             comments_rx: None,
             comment_reply_to: None,
             verification: None,
@@ -373,7 +439,7 @@ impl App {
             purge_armed: false,
             news: Vec::new(),
             news_raw: Vec::new(),
-            news_rx: Some(spawn_news()),
+            news_rx: None,
             news_seen: data::news::Seen::load(),
             news_view: None,
             urgent_cursor: 0,
@@ -400,10 +466,12 @@ impl App {
             queue_held: true,
             toast: None,
             queue_prompt: None,
+            update_all_prompt: None,
             queue_without_asking: settings.queue_without_asking,
             queue_saved: Vec::new(),
             update_active: false,
             bg_pkg_check: std::time::Instant::now(),
+            bg_pkg_rx: None,
             update_total: 0,
             update_done: 0,
             update_failed: 0,
@@ -412,6 +480,7 @@ impl App {
             report_modal: None,
             downloads_modal: false,
             bg_plugin_prompt: None,
+            send_job: None,
             bg_plugin_offer_at: None,
             downloads_cursor: 0,
             filter_picker: None,
@@ -459,7 +528,9 @@ impl App {
     }
     /// Scrolling toward the end of the Themes tab pulls the next psvt.ovh page.
     fn page_themes(&mut self, ctx: &egui::Context) {
+        // Taken only where they can be listed; until then they wait in the channel.
         if let Some(rx) = &mut self.themes_rx
+            && matches!(self.state, AppState::Catalog(_))
             && let Ok(result) = rx.try_recv()
         {
             self.themes_rx = None;
@@ -628,16 +699,25 @@ impl App {
         self.icons.publish_completed(ctx);
         self.roms.poll();
         if let Some((_, since)) = &self.pending_catalog
-            && (!self.installed.is_scanning() || since.elapsed() >= PENDING_SCAN_LIMIT)
+            && (self.installed.has_states() || !self.installed.is_scanning() || since.elapsed() >= PENDING_SCAN_LIMIT)
             && matches!(self.state, AppState::Loading)
         {
             let (catalog, _) = self.pending_catalog.take().expect("checked above");
             self.state = AppState::Catalog(catalog);
+            crate::install::log_boot("Home shown");
+            self.start_after_home();
             // wait so bg_plugin::status() replaces its first no-I/O guess with the real state
             self.bg_plugin_offer_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
             ctx.request_repaint();
         }
         self.maybe_offer_bg_plugin(ctx);
+        let scanning = self.installed.is_scanning();
+        if std::mem::replace(&mut self.scan_seen, scanning) && !scanning
+            && let AppState::Catalog(catalog) = &mut self.state
+            && matches!(catalog.tab, StoreTab::Library | StoreTab::Updates)
+        {
+            catalog.reapply_install_filter(&self.installed);
+        }
         if self.needs_installed_rescan {
             let entries: &[AppEntry] = match &self.state {
                 AppState::Catalog(catalog) => &catalog.apps,
@@ -879,16 +959,41 @@ impl App {
             self.refresh_due_at = std::time::Instant::now() + CATALOG_REFRESH_EVERY;
             self.spawn_catalog_fetch();
         }
+        if matches!(self.state, AppState::Loading)
+            && self.pending_catalog.is_none()
+            && !self.install_busy()
+            && let Some(rx) = &mut self.cached_rx
+            && let Ok(apps) = rx.try_recv()
+        {
+            self.cached_rx = None;
+            self.scanned_saved = true;
+            let catalog = CatalogState::new(apps);
+            self.icons.remember_home(home_art(&catalog));
+            self.icons.precache_background(precache_catalog_urls(&catalog));
+            self.hold_for_scan(ctx, catalog);
+        }
         let Some(rx) = &mut self.load_rx else { return Ok(()) };
         match rx.try_recv() {
-            Ok(CatalogSource::Live(apps)) => {
+            Ok(CatalogSource::Unchanged { checked }) => {
+                self.load_rx = None;
+                self.scanned_saved &= !checked;
+            }
+            Ok(CatalogSource::Live(mut apps)) => {
                 self.load_rx = None;
                 if self.install_busy() {
                     self.refresh_due_at = std::time::Instant::now() + std::time::Duration::from_secs(30);
                 } else {
+                    // The boot fetch comes without themes: keep the ones already loaded.
+                    if !apps.iter().any(|a| a.platform == data::Platform::Theme) {
+                        apps.extend(data::psvt::loaded_themes());
+                    }
+                    if std::mem::take(&mut self.scanned_saved) && !matches!(self.state, AppState::Loading) {
+                        self.installed.force_refresh(ctx, &apps);
+                    }
                     match &mut self.state {
                         AppState::Loading => {
                             let catalog = CatalogState::new(apps);
+                            self.icons.remember_home(home_art(&catalog));
                             self.icons.precache_background(precache_catalog_urls(&catalog));
                             self.hold_for_scan(ctx, catalog);
                         }
@@ -897,6 +1002,9 @@ impl App {
                             catalog.replace_apps(apps);
                             if catalog.tab != StoreTab::Categories {
                                 catalog.apply_install_filter(&self.installed, catalog.tab == StoreTab::Updates);
+                            }
+                            if catalog.is_home() && catalog.search_query.is_empty() {
+                                self.icons.remember_home(home_art(catalog));
                             }
                             self.icons.precache_background(precache_catalog_urls(catalog));
                         }
@@ -1078,6 +1186,19 @@ impl App {
                 _ => return Ok(()),
             }
         }
+        if let Some(job) = &self.send_job {
+            // Nothing else until the upload has ended; then ✕, ○ or a tap outside closes it.
+            if job.finished()
+                && matches!(
+                    command,
+                    AppCommand::CloseSendModal | AppCommand::Input(InputCommand::Confirm | InputCommand::Back)
+                )
+            {
+                self.send_job = None;
+                self.audio.play(crate::audio::Sfx::HideModal);
+            }
+            return Ok(());
+        }
         if self.verify_modal.is_some() {
             self.handle_verify_modal(command);
             return Ok(());
@@ -1110,9 +1231,18 @@ impl App {
                 AppCommand::Input(InputCommand::Back) => {
                     self.bg_plugin_prompt = None;
                     self.audio.play(crate::audio::Sfx::HideModal);
-                    crate::data::settings::note_bg_offer_declined();
                 }
                 _ => {}
+            }
+            return Ok(());
+        }
+        if self.update_all_prompt.is_some() {
+            if let Some(yes) = update_all_answer(&command) {
+                self.update_all_prompt = None;
+                self.audio.play(crate::audio::Sfx::HideModal);
+                if yes {
+                    self.start_update_all();
+                }
             }
             return Ok(());
         }
@@ -1260,7 +1390,8 @@ impl App {
             | AppCommand::CloseReport
             | AppCommand::ReportSubmit
             | AppCommand::CloseReportEntry
-            | AppCommand::SubmitReport(_) => {}
+            | AppCommand::SubmitReport(_)
+            | AppCommand::CloseSendModal => {}
             AppCommand::CloseProfileEntry => self.profile_rename = None,
             AppCommand::SubmitProfileName(name) => {
                 if let Some(old) = self.profile_rename.take() {
@@ -1501,7 +1632,11 @@ impl App {
                                 .await
                                 .map_err(|err| format!("{err:#}"));
                             if result.is_ok() {
-                                let _ = tokio::task::spawn_blocking(move || crate::install::remove_game_data(&game)).await;
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    install_queue::clear_pending_data(&game.id);
+                                    crate::install::remove_game_data(&game)
+                                })
+                                .await;
                             }
                             let _ = tx.send((key, name, result));
                         });
@@ -1551,39 +1686,10 @@ impl App {
                 }
             }
             AppCommand::UpdateAll => {
-                if self.update_active {
-                    return Ok(());
+                let count = self.update_batch().len();
+                if count > 0 {
+                    self.update_all_prompt = Some(count);
                 }
-                let AppState::Catalog(catalog) = &self.state else {
-                    return Ok(());
-                };
-                let mut seen = std::collections::HashSet::new();
-                let queue: std::collections::VecDeque<AppEntry> = catalog
-                    .apps
-                    .iter()
-                    .filter(|candidate| self.is_updatable(candidate))
-                    // Never let a batch update replace one app with another that shares its title id.
-                    .filter(|candidate| self.installed.title_clash(candidate, &catalog.apps).is_none())
-                    .filter(|candidate| {
-                        seen.insert(crate::install::installed::index_key(candidate))
-                    })
-                    .cloned()
-                    .collect();
-                if queue.is_empty() {
-                    return Ok(());
-                }
-                // A finished job still on screen is not part of this batch.
-                if self.install.as_ref().is_some_and(|job| job.progress.is_finished()) {
-                    self.install = None;
-                }
-                for entry in queue {
-                    self.start_install(entry);
-                }
-                // The batch counts everything ahead of it in the queue too: "3/7" means 7 installs to go.
-                self.update_total = self.install_queue.len() + usize::from(self.install_busy());
-                self.update_done = 0;
-                self.update_failed = 0;
-                self.update_active = true;
             }
             AppCommand::ScreenshotStep(step) => {
                 if let AppState::Detail { lightbox: Some(index), app, .. } = &mut self.state {
@@ -2504,6 +2610,7 @@ impl App {
                 self.psp_storage = self.psp_storage.toggle();
                 data::settings::set_psp_storage(self.psp_storage);
             }
+            AppCommand::SendLogs => self.send_logs(),
             AppCommand::ClearIconCache => {
                 let freed = data::cache_manager::clear_icon_cache();
                 self.icons.clear_disk_index();

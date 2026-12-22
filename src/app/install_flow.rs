@@ -97,21 +97,38 @@ impl App {
     pub(super) fn install_finished_bg_pkgs(&mut self) {
         if self.update_active
             || self.install.as_ref().is_some_and(|j| !j.progress.is_finished())
-            || self.bg_pkg_check.elapsed() < std::time::Duration::from_secs(3)
         {
             return;
         }
-        self.bg_pkg_check = std::time::Instant::now();
-        if let Some(entry) = crate::install::next_bg_pkg_ready() {
-            // Show the game's own page so its conversion progress is in view, unless a page is already open.
-            if matches!(self.state, AppState::Catalog(_)) {
-                self.open_entry(entry.clone(), None);
+        if let Some(rx) = &self.bg_pkg_rx {
+            match rx.try_recv() {
+                Ok(maybe_entry) => {
+                    self.bg_pkg_rx = None;
+                    if let Some(entry) = maybe_entry {
+                        // Show the game's own page so its conversion progress is in view, unless a page is already open.
+                        if matches!(self.state, AppState::Catalog(_)) {
+                            self.open_entry(entry.clone(), None);
+                        }
+                        self.start_install(entry);
+                        if let Some(job) = &mut self.install {
+                            job.queued_entry = None;
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.bg_pkg_rx = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
-            self.start_install(entry);
-            if let Some(job) = &mut self.install {
-                job.queued_entry = None;
-            }
+            return;
         }
+        if self.bg_pkg_check.elapsed() < std::time::Duration::from_secs(3) {
+            return;
+        }
+        self.bg_pkg_check = std::time::Instant::now();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.bg_pkg_rx = Some(rx);
+        tokio::task::spawn_blocking(move || {
+            let _ = tx.send(crate::install::next_bg_pkg_ready());
+        });
     }
     /// What is left to do (the running install first), written only when it changed.
     pub(super) fn save_install_queue(&mut self) {
@@ -176,6 +193,48 @@ impl App {
             );
         }
     }
+    /// What "Update all" would install now; empty while a batch runs or away from the catalog.
+    pub(super) fn update_batch(&self) -> Vec<AppEntry> {
+        let AppState::Catalog(catalog) = &self.state else {
+            return Vec::new();
+        };
+        if self.update_active {
+            return Vec::new();
+        }
+        let mut seen = std::collections::HashSet::new();
+        catalog
+            .apps
+            .iter()
+            .filter(|candidate| self.is_updatable(candidate))
+            // Never let a batch update replace one app with another that shares its title id.
+            .filter(|candidate| self.installed.title_clash(candidate, &catalog.apps).is_none())
+            .filter(|candidate| seen.insert(crate::install::installed::index_key(candidate)))
+            .cloned()
+            .collect()
+    }
+
+    pub(super) fn start_update_all(&mut self) {
+        let batch = self.update_batch();
+        if batch.is_empty() {
+            return;
+        }
+        // A finished job still on screen is not part of this batch.
+        if self.install.as_ref().is_some_and(|job| job.progress.is_finished()) {
+            self.install = None;
+        }
+        for mut entry in batch {
+            if crate::install::update_skips_data(&entry) {
+                entry.data_url = None;
+            }
+            self.start_install(entry);
+        }
+        // The batch counts everything ahead of it in the queue too: "3/7" means 7 installs to go.
+        self.update_total = self.install_queue.len() + usize::from(self.install_busy());
+        self.update_done = 0;
+        self.update_failed = 0;
+        self.update_active = true;
+    }
+
     pub fn update_all_label(&self) -> Option<String> {
         if !self.update_active {
             return None;

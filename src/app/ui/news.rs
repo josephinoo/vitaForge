@@ -38,7 +38,7 @@ fn badge(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
         });
 }
 
-fn scrim(ctx: &egui::Context, id: &str, commands: &mut Vec<AppCommand>) {
+pub(super) fn scrim(ctx: &egui::Context, id: &str, commands: &mut Vec<AppCommand>) {
     egui::Area::new(egui::Id::new(id)).fixed_pos(egui::Pos2::ZERO).order(egui::Order::Middle).show(ctx, |ui| {
         let (bg, response) = ui.allocate_exact_size(ui.ctx().screen_rect().size(), egui::Sense::click());
         ui.painter().rect_filled(bg, 0.0, egui::Color32::from_black_alpha(175));
@@ -48,7 +48,7 @@ fn scrim(ctx: &egui::Context, id: &str, commands: &mut Vec<AppCommand>) {
     });
 }
 
-fn card(ctx: &egui::Context, id: &str, stroke: egui::Color32, width: f32, body: impl FnOnce(&mut egui::Ui)) {
+pub(super) fn card(ctx: &egui::Context, id: &str, stroke: egui::Color32, width: f32, body: impl FnOnce(&mut egui::Ui)) {
     egui::Area::new(egui::Id::new(id))
         .anchor(egui::Align2::CENTER_CENTER, theme::rise(ctx, egui::Id::new(id)))
         .order(egui::Order::Foreground)
@@ -174,7 +174,7 @@ pub fn news_modal(
                         let unread = !read.contains(&item.id);
                         let response = egui::Frame::NONE
                             .fill(if focused { pal().bg_card_hover } else { egui::Color32::TRANSPARENT })
-                            .stroke(egui::Stroke::new(if focused { 2.0 } else { 0.0 }, pal().accent))
+                            .stroke(egui::Stroke::new(if focused { 2.0_f32 } else { 0.0 }, pal().accent))
                             .corner_radius(RADIUS_SM)
                             .inner_margin(egui::vec2(10.0, 6.0))
                             .show(ui, |ui| {

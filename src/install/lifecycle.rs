@@ -14,6 +14,7 @@ fn clean_title(titleid: &str) -> Result<String> {
 pub fn launch(titleid: &str) -> Result<()> {
     let id = clean_title(titleid)?;
     let uri = std::ffi::CString::new(format!("psgm:play?titleid={id}"))?;
+    // SAFETY: `uri` is a live C string.
     let ret = unsafe { vitasdk_sys::sceAppMgrLaunchAppByUri(0xFFFFF, uri.as_ptr()) };
     if ret < 0 {
         anyhow::bail!("couldn't launch {id} (0x{ret:08x})");
@@ -31,6 +32,7 @@ pub fn launch(titleid: &str) -> Result<()> {
 #[cfg(target_os = "vita")]
 pub fn release_own_folder() {
     let mount = std::ffi::CString::new("app0:").expect("no interior nul");
+    // SAFETY: `mount` is a live C string.
     let ret = unsafe { vitasdk_sys::sceAppMgrUmount(mount.as_ptr()) };
     super::log_file(&format!("sceAppMgrUmount(app0:) = 0x{ret:08x}"));
 }
@@ -41,6 +43,7 @@ pub fn release_own_folder() {}
 #[cfg(target_os = "vita")]
 pub fn restart_self() -> Result<()> {
     let path = std::ffi::CString::new("app0:eboot.bin")?;
+    // SAFETY: `path` is a live C string; null means no arguments and no options.
     let ret = unsafe {
         vitasdk_sys::sceAppMgrLoadExec(path.as_ptr(), std::ptr::null(), std::ptr::null())
     };
@@ -59,6 +62,7 @@ pub fn restart_self() -> Result<()> {
 #[cfg(target_os = "vita")]
 pub fn reboot() -> Result<()> {
     super::log_file("Rebooting to apply plugin changes");
+    // SAFETY: plain system call, takes no pointers.
     let ret = unsafe { vitasdk_sys::scePowerRequestColdReset() };
     if ret < 0 {
         anyhow::bail!("couldn't reboot (0x{ret:08x})");

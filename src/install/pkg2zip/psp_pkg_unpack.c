@@ -294,7 +294,8 @@ int psp_pkg_unpack_to_pspemu(const char* pkg_path, const char* partition, int as
     if (!pkg_path || !pkg_path[0]) return -1;
     pkg2zip_set_root_prefix(partition ? partition : "ux0:");
     sys_output_init();
-    if (pkg2zip_setjmp_begin() != 0) {
+    pkg2zip_setjmp_prep();
+    if (setjmp(pkg2zip_jmp) != 0) {
         pkg2zip_setjmp_end();
         pkg2zip_close_all();
         sys_output_done();

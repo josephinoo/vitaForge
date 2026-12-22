@@ -21,8 +21,15 @@ int plat_open(const char *p, int m)
 unsigned long plat_posix_reads; /* tests count card requests with it */
 int plat_read(int fd, void *b, uint32_t n) { plat_posix_reads++; return (int)read(fd, b, n); }
 /* PLAT_WRITE_FAIL_AFTER=<bytes>: writes fail once that many bytes went out (a card filling up) */
+/* PLAT_STANDBY_AFTER=<bytes>: once that many were written, every open file dies, as after standby on the Vita */
 int plat_write(int fd, const void *b, uint32_t n)
 {
+	static long long standby = -2;
+	if (standby == -2) { const char *e = getenv("PLAT_STANDBY_AFTER"); standby = e ? atoll(e) : -1; }
+	if (standby >= 0 && (standby -= n) < 0) {
+		standby = -1;
+		for (int f = 3; f < 64; f++) close(f);
+	}
 	static long long left = -2;
 	if (left == -2) { const char *e = getenv("PLAT_WRITE_FAIL_AFTER"); left = e ? atoll(e) : -1; }
 	if (left >= 0) {

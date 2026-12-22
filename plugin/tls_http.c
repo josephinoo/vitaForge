@@ -434,7 +434,7 @@ static int http_send_req(DaemonHttpStream* s,
                                      method, path, host, uaStr, connStr);
         }
     }
-    if (reqLen <= 0 || !raw_write_all(s, reqBuf, (size_t)reqLen)) {
+    if (reqLen <= 0 || reqLen >= (int)sizeof(reqBuf) || !raw_write_all(s, reqBuf, (size_t)reqLen)) {
         if (outErr) *outErr = s->isTls ? -(1000 + br_ssl_engine_last_error(&s->sc.eng)) : -14;
         return 0;
     }

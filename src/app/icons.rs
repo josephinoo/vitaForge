@@ -50,6 +50,16 @@ const READY_RESULTS_PER_FRAME: usize = 4;
 const MAX_COMPLETED_RESULTS: usize = 4;
 #[cfg(not(target_os = "vita"))]
 const MAX_COMPLETED_RESULTS: usize = 12;
+/// "<side> <url>" per line. A cut write only costs that launch its preload.
+const HOME_ART_FILE: &str = "ux0:data/vitaforge/home_art.txt";
+/// Most images preloaded from it, whatever the file says.
+const MAX_HOME_ART: usize = 16;
+fn parse_home_art(text: &str) -> impl Iterator<Item = (u32, &str)> {
+    text.lines()
+        .filter_map(|line| line.split_once(' '))
+        .filter_map(|(side, url)| Some((side.parse().ok().filter(|s| matches!(*s, MAX_ICON_SIDE | HERO_SIDE))?, url)))
+        .take(MAX_HOME_ART)
+}
 enum IconState {
     Loading,
     Ready { texture: egui::TextureHandle, last_used: u64, byte_size: usize },
@@ -116,6 +126,7 @@ impl IconCache {
         let disk_index = Arc::new(Mutex::new(lru));
         let scan_into = disk_index.clone();
         std::thread::spawn(move || {
+            crate::lower_background_priority();
             let found = disk_lru::scan(std::path::Path::new(CACHE_DIR));
             let pending = lock(&scan_into).load(found);
             pending.run();
@@ -189,6 +200,8 @@ impl IconCache {
                 CompletedResult::Ready { url, max_side, image } => {
                     let [w, h] = image.size;
                     let byte_size = gpu_slot_bytes(w, h);
+                    static FIRST: std::sync::Once = std::sync::Once::new();
+                    FIRST.call_once(|| crate::install::log_boot("first image on the GPU queue"));
                     let texture = ctx.load_texture(texture_name(&url, max_side), image, egui::TextureOptions::LINEAR);
                     (url, max_side, IconState::Ready { texture, last_used: stamp, byte_size })
                 }
@@ -387,12 +400,18 @@ impl IconCache {
             return None;
         }
         bucket.insert(url.to_owned(), IconState::Loading);
+        drop(entries);
+        self.spawn_load(ctx, url, max_side, attempts, from_disk, skip_disk);
+        None
+    }
+
+    /// Loads an image already marked `Loading`; the result waits in `completed`.
+    fn spawn_load(&self, ctx: &egui::Context, url: &str, max_side: u32, attempts: u32, from_disk: bool, skip_disk: bool) {
         if from_disk {
             self.disk_in_flight.fetch_add(1, Ordering::Relaxed);
         } else {
             self.in_flight.fetch_add(1, Ordering::Relaxed);
         }
-        drop(entries);
         let cache = self.clone();
         let ctx = ctx.clone();
         let url = url.to_owned();
@@ -415,7 +434,38 @@ impl IconCache {
             }
             ctx.request_repaint_after(Duration::from_millis(16));
         });
-        None
+    }
+
+    /// Decodes last session's Home art while vitaGL starts, before there is a catalog or a frame.
+    /// Only what is on the card: the network is left to the catalog.
+    pub fn preload_home(&self, ctx: &egui::Context) {
+        let (cache, ctx) = (self.clone(), ctx.clone());
+        tokio::task::spawn_blocking(move || {
+            let saved = std::fs::read_to_string(HOME_ART_FILE).unwrap_or_default();
+            for (side, url) in parse_home_art(&saved) {
+                if !cache_digest(url).is_some_and(|d| cache.disk_has(&d)) {
+                    continue;
+                }
+                {
+                    let mut entries = lock(&cache.entries);
+                    let bucket = entries.entry(side).or_default();
+                    if bucket.contains_key(url) {
+                        continue;
+                    }
+                    bucket.insert(url.to_owned(), IconState::Loading);
+                }
+                cache.spawn_load(&ctx, url, side, 0, true, false);
+            }
+        });
+    }
+    /// Saves what Home shows first, for `preload_home` on the next launch.
+    pub fn remember_home(&self, art: Vec<(u32, String)>) {
+        let text: String = art.iter().map(|(side, url)| format!("{side} {url}\n")).collect();
+        tokio::task::spawn_blocking(move || {
+            if std::fs::read_to_string(HOME_ART_FILE).ok().as_deref() != Some(text.as_str()) {
+                let _ = std::fs::write(HOME_ART_FILE, text);
+            }
+        });
     }
 
     /// Whether `prefetch_urls` would do anything now; lets callers skip building the URL list
@@ -1120,6 +1170,7 @@ fn try_decode_fast_native(bytes: &[u8], max_side: u32) -> Option<egui::ColorImag
         if guard.len() < max_bytes {
             guard.resize(max_bytes, 0);
         }
+        // SAFETY: `bytes` and `guard` are live slices passed with their real sizes, and the lock keeps the decoder and its buffer to one thread.
         let res = unsafe {
             vita_decode_jpeg_hw(
                 bytes.as_ptr(),
@@ -1133,6 +1184,7 @@ fn try_decode_fast_native(bytes: &[u8], max_side: u32) -> Option<egui::ColorImag
         // One line per run: tells whether the sceJpegArm path ever works or everything falls to stb.
         static LOGGED: std::sync::Once = std::sync::Once::new();
         LOGGED.call_once(|| {
+            // SAFETY: written only by the decoder, which runs under the lock held here.
             let used_hw = unsafe { vita_jpeg_last_used_hw };
             crate::install::log_file(&format!("jpeg: first decode res={res} sceJpegArm={used_hw}"));
         });
@@ -1145,6 +1197,7 @@ fn try_decode_fast_native(bytes: &[u8], max_side: u32) -> Option<egui::ColorImag
             }
         }
     } else if bytes[0] == 0x89 && bytes[1] == b'P' && bytes[2] == b'N' && bytes[3] == b'G' {
+        // SAFETY: `bytes` is a live slice passed with its size; `w` and `h` are only written to.
         let ptr = unsafe {
             vita_decode_png_alloc(
                 bytes.as_ptr(),
@@ -1155,8 +1208,10 @@ fn try_decode_fast_native(bytes: &[u8], max_side: u32) -> Option<egui::ColorImag
         };
         if !ptr.is_null() && w > 0 && h > 0 {
             let size = (w as usize) * (h as usize) * 4;
+            // SAFETY: on success the decoder returns w * h RGBA pixels (stb_image, 4 channels); freed below, after the last use.
             let slice = unsafe { std::slice::from_raw_parts(ptr, size) };
             let img = color_image_from_rgba_slice(slice, w as u32, h as u32, max_side);
+            // SAFETY: `ptr` came from vita_decode_png_alloc and nothing uses it after this.
             unsafe { vita_free_png_pixels(ptr) };
             return img;
         }
@@ -1186,6 +1241,16 @@ mod tests {
     #[test]
     fn scaled_copy_round_trips() {
         use super::*;
+
+    #[test]
+    fn home_art_skips_broken_lines_and_unknown_sizes() {
+        let text = format!("{HERO_SIDE} https://h/a b.jpg\n999 https://h/huge.png\nrubbish\n{MAX_ICON_SIDE} https://h/c.png");
+        let art: Vec<_> = parse_home_art(&text).collect();
+        assert_eq!(art, [(HERO_SIDE, "https://h/a b.jpg"), (MAX_ICON_SIDE, "https://h/c.png")]);
+        let many = format!("{MAX_ICON_SIDE} u\n").repeat(500);
+        assert_eq!(parse_home_art(&many).count(), MAX_HOME_ART);
+    }
+
         let image = egui::ColorImage::new([3, 2], egui::Color32::from_rgba_premultiplied(10, 20, 30, 40));
         let back = decode_scaled(&encode_scaled(&image)).unwrap();
         assert_eq!((back.size, back.pixels), (image.size, image.pixels));

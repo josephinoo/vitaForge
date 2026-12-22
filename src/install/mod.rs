@@ -37,6 +37,7 @@ fn temp_data_path(entry: &AppEntry) -> PathBuf {
 }
 const TEMP_PKG: &str = "ux0:data/vitaforge/tmp.pkg";
 const DATA_STAGE_DIR: &str = "ux0:data/vitaforge/data_stage";
+const TRASH_DIR: &str = "ux0:data/vitaforge/trash";
 const DATA_ROOT: &str = "ux0:data";
 const PSP_GAME_DIR: &str = "ux0:pspemu/PSP/GAME";
 const PLUGIN_DIR: &str = "ux0:data/vitaforge/plugins";
@@ -259,6 +260,12 @@ pub fn process_pending_bgdl() {
         let _ = pending.done.send(result);
     }
 }
+/// "boot: +1234 ms …": how long after launch each step of the start was reached.
+pub fn log_boot(msg: &str) {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    log_file(&format!("boot: +{} ms {msg}", start.elapsed().as_millis()));
+}
 pub fn log_file(msg: &str) {
     // One handle for the app's life: it is called from the UI thread, and mkdir+open per line costs ms on ux0.
     static LOG: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
@@ -390,6 +397,7 @@ mod keep_awake {
     #[cfg(target_os = "vita")]
     fn tick() {
         use vitasdk_sys::*;
+        // SAFETY: plain system call, takes no pointers.
         unsafe {
             sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND);
             sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_OLED_OFF);
@@ -402,6 +410,7 @@ mod keep_awake {
         use std::sync::Once;
         use vitasdk_sys::*;
         static INIT: Once = Once::new();
+        // SAFETY: plain system call, takes no pointers.
         INIT.call_once(|| unsafe {
             sceShellUtilInitEvents(0);
         });
@@ -410,6 +419,7 @@ mod keep_awake {
             SCE_SHELL_UTIL_LOCK_TYPE_POWEROFF_MENU,
         ];
         for ty in types {
+            // SAFETY: plain system call, takes no pointers.
             unsafe {
                 if lock {
                     sceShellUtilLock(ty);
@@ -470,6 +480,46 @@ fn preserve_for_manual(entry: &AppEntry) -> Option<String> {
     }
     moved.then_some(dir)
 }
+/// vitaforge.log, panic.log and the plugin's worker.log (where background download and extract
+/// failures are told), gzipped, for Settings → Send logs and Report problem. The server takes
+/// 2 MB compressed; logs gzip 8-15x, so 10 MB of logs always fits (a 5 MB one is ~360 KB).
+pub fn logs_for_upload() -> Vec<u8> {
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    write_logs(
+        &mut gz,
+        Path::new("ux0:data/vitaforge/vitaforge.log"),
+        &[("panic.log", Path::new("ux0:data/vitaforge/panic.log")), ("worker.log", Path::new("ux0:data/vitaforge/bg/worker.log"))],
+    );
+    gz.finish().unwrap_or_default()
+}
+
+/// Streamed from the card into `out`: a whole log never sits in memory (a 12 MB one took ~50 MB
+/// of copies, and a failed allocation aborts the app). `extra` logs are added when present.
+fn write_logs(out: &mut impl std::io::Write, log: &Path, extra: &[(&str, &Path)]) {
+    let _ = out.write_all(b"== vitaforge.log ==\n");
+    if copy_tail(log, 8 * 1024 * 1024, out).is_err() {
+        let _ = out.write_all(b"(missing)\n");
+    }
+    for (name, path) in extra.iter().filter(|(_, path)| path.exists()) {
+        let _ = write!(out, "\n== {name} ==\n");
+        let _ = copy_tail(path, 1024 * 1024, out);
+    }
+}
+
+/// The last `max` bytes of a file into `out`, starting at a whole line.
+fn copy_tail(path: &Path, max: u64, out: &mut impl std::io::Write) -> std::io::Result<()> {
+    use std::io::{BufRead, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let start = file.metadata()?.len().saturating_sub(max);
+    file.seek(SeekFrom::Start(start))?;
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    if start > 0 {
+        reader.skip_until(b'\n')?;
+    }
+    std::io::copy(&mut reader, out)?;
+    Ok(())
+}
+
 /// A plain-text report of a failed install, saved where it can be sent along.
 pub fn write_report(entry: &AppEntry, reason: &str) -> Result<String> {
     let label = if entry.titleid.trim().is_empty() {
@@ -500,6 +550,53 @@ pub fn write_report(entry: &AppEntry, reason: &str) -> Result<String> {
     log_file(&format!("Report written to {path} for '{}'", entry.name));
     Ok(path)
 }
+/// Moves a leftover folder aside at once and deletes it on its own thread: deleting a
+/// killed 1.4 GB data extract in place held installs at "Resolving" for up to 30 min.
+fn discard_dir(path: &str) {
+    discard_dir_into(Path::new(path), Path::new(TRASH_DIR));
+}
+
+fn discard_dir_into(path: &Path, trash: &Path) -> Option<std::thread::JoinHandle<()>> {
+    if !path.exists() {
+        return None;
+    }
+    let name = path.file_name().map_or_else(|| "dir".into(), |n| n.to_string_lossy().into_owned());
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let moved = std::fs::create_dir_all(trash).is_ok()
+        && std::fs::rename(path, trash.join(format!("{name}-{nanos}"))).is_ok();
+    if !moved {
+        let _ = std::fs::remove_dir_all(path);
+        return None;
+    }
+    empty_trash(trash)
+}
+
+fn empty_trash(trash: &Path) -> Option<std::thread::JoinHandle<()>> {
+    static TRASH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let trash = trash.to_path_buf();
+    std::thread::Builder::new()
+        .name("trash".into())
+        .spawn(move || {
+            let _guard = TRASH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let started = std::time::Instant::now();
+            let _ = std::fs::remove_dir_all(&trash);
+            #[cfg(not(test))]
+            log_file(&format!("cleared leftovers in {:.1}s", started.elapsed().as_secs_f32()));
+            #[cfg(test)]
+            let _ = started;
+        })
+        .ok()
+}
+
+/// Boot: finishes a cleanup a kill interrupted, and drops 0.1.20's data_stage (no longer written).
+pub fn purge_leftovers() {
+    if discard_dir_into(Path::new(DATA_STAGE_DIR), Path::new(TRASH_DIR)).is_none() && Path::new(TRASH_DIR).exists() {
+        empty_trash(Path::new(TRASH_DIR));
+    }
+}
+
 pub fn start(entry: AppEntry) -> (watch::Receiver<Progress>, Arc<AtomicBool>) {
     log_file(&format!(
         "Install requested for '{}' (platform: {:?}, url: '{}')",
@@ -522,6 +619,7 @@ pub fn start(entry: AppEntry) -> (watch::Receiver<Progress>, Arc<AtomicBool>) {
                     "Install completed successfully for '{}': {:?}",
                     entry.name, state
                 ));
+                crate::app::install_queue::settle_pending_data(&entry, true, false);
                 state
             }
             Err(err) => {
@@ -529,6 +627,7 @@ pub fn start(entry: AppEntry) -> (watch::Receiver<Progress>, Arc<AtomicBool>) {
                 eprintln!("install failed: {err:#}");
                 // The flag too: wrapped errors ("couldn't download the required game data") hide the message.
                 let cancelled = cancel_worker.load(Ordering::Relaxed) || err.to_string() == CANCELLED_MESSAGE;
+                crate::app::install_queue::settle_pending_data(&entry, false, cancelled);
                 let last = tx.borrow().clone();
                 let mid_download = matches!(
                     last,
@@ -538,8 +637,8 @@ pub fn start(entry: AppEntry) -> (watch::Receiver<Progress>, Arc<AtomicBool>) {
                         | Progress::DownloadingData { .. }
                 );
                 let mut message = if cancelled { CANCELLED_MESSAGE.to_owned() } else { format!("{err}") };
-                let _ = std::fs::remove_dir_all(EXTRACT_DIR);
-                let _ = std::fs::remove_dir_all(DATA_STAGE_DIR);
+                discard_dir(EXTRACT_DIR);
+                discard_dir(DATA_STAGE_DIR);
                 if mid_download && !cancelled {
                     // Keep the partial file: the next try resumes where this one stopped.
                 } else if matches!(last, Progress::Extracting { .. }) && !cancelled {
@@ -1432,13 +1531,14 @@ async fn run_vita(
     let _ = tx.send(Progress::Resolving);
     let resolving = std::time::Instant::now();
     let url = match entry.source.as_deref() {
-        Some(repo) => match download::or_cancelled(cancel, async { Ok(github::latest_release(repo).await) }).await? {
-            Some(release) => {
-                println!("using github release {} for {}", release.tag, entry.name);
-                release.vpk_url
+        Some(repo) => {
+            let release = download::or_cancelled(cancel, async { Ok(github::latest_release(repo).await) }).await?;
+            let url = release_url(&entry.download_url, &entry.version, release);
+            if url != entry.download_url {
+                log_file(&format!("using a newer github release for '{}': {url}", entry.name));
             }
-            None => entry.download_url.clone(),
-        },
+            url
+        }
         None => entry.download_url.clone(),
     };
     log_file(&format!("resolved the download link in {:.1}s", resolving.elapsed().as_secs_f32()));
@@ -1451,8 +1551,8 @@ async fn run_vita(
         crate::app::sysinfo::storage_fresh("ux0:"),
     )?;
     std::fs::create_dir_all(WORK_DIR).context("couldn't create the work folder")?;
-    let _ = std::fs::remove_dir_all(EXTRACT_DIR);
-    let _ = std::fs::remove_dir_all(DATA_STAGE_DIR);
+    discard_dir(EXTRACT_DIR);
+    discard_dir(DATA_STAGE_DIR);
     let titleid = entry.titleid.trim().to_uppercase();
     let data_plan = match entry.data_url.as_deref() {
         Some(data_url) => {
@@ -1539,6 +1639,7 @@ async fn run_vita(
         if try_queue_bg_data(entry, data_url, data_dest).await? {
             return Ok(Progress::DataQueued);
         }
+        crate::app::install_queue::record_pending_data(entry);
         let md5 = fetch_data(data_url, &temp_data_path(entry), tx, cancel).await?;
         extract_after_promote(&temp_data_path(entry), data_dest, md5, tx, cancel).await?;
         if defer {
@@ -1548,25 +1649,14 @@ async fn run_vita(
     }
     Ok(Progress::Done)
 }
-/// Moves every file under `from` into `to`, replacing same-named files. Whole
-/// folders are renamed when absent at the target; copy is the cross-device fallback.
-fn move_tree(from: &Path, to: &Path) -> Result<()> {
-    std::fs::create_dir_all(to).with_context(|| format!("couldn't create {}", to.display()))?;
-    for item in std::fs::read_dir(from)? {
-        let item = item?;
-        let (src, dst) = (item.path(), to.join(item.file_name()));
-        if item.file_type()?.is_dir() {
-            if dst.is_dir() || std::fs::rename(&src, &dst).is_err() {
-                move_tree(&src, &dst)?;
-            }
-        } else {
-            let _ = std::fs::remove_file(&dst);
-            if std::fs::rename(&src, &dst).is_err() {
-                copy_over(&src, &dst)?;
-            }
-        }
+/// GitHub's latest release only when it is newer than the catalog's version: /releases/latest skips
+/// pre-releases, so a catalog on a beta got the older stable build, recorded as the beta
+/// (GreenVita 0.3.10-beta.8 installed 0.3.9, 2026-12-17).
+fn release_url(catalog_url: &str, catalog_version: &str, release: Option<github::LatestRelease>) -> String {
+    match release {
+        Some(release) if catalog_url.is_empty() || github::is_remote_newer(&release.tag, catalog_version) => release.vpk_url,
+        _ => catalog_url.to_owned(),
     }
-    Ok(())
 }
 /// Compares the unpacked eboot with the digest the catalog published, so a
 /// corrupt or swapped download is refused before it replaces a working app.
@@ -2012,8 +2102,9 @@ fn extract_streaming(
             return Err(unsupported("zip64 entry"));
         }
         let name = cd.get(at + 46..at + 46 + name_len).ok_or_else(|| anyhow::anyhow!("the zip index is truncated"))?;
+        let name = String::from_utf8_lossy(name).replace('\\', "/");
         entries.push(Entry {
-            name: String::from_utf8_lossy(name).into_owned(),
+            name,
             method: u16_at(&cd, at + 10),
             crc: u32_at(&cd, at + 16),
             compressed: compressed as u64,
@@ -2022,6 +2113,7 @@ fn extract_streaming(
         });
         at += 46 + name_len + extra_len + comment_len;
     }
+    drop(cd);
     if entries.len() != count as usize {
         return Err(unsupported("central directory doesn't match its entry count"));
     }
@@ -2088,7 +2180,9 @@ fn extract_streaming(
                 pos = entry.offset + 30 + skip + entry.compressed;
 
                 let relative = Path::new(&entry.name);
-                if !relative.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+                if !relative.components().all(|c| {
+                    matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir)
+                }) {
                     bail!("the zip has an unsafe path: {}", entry.name);
                 }
                 let out_path = dest.join(relative);
@@ -2417,6 +2511,63 @@ mod progress_tests {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn uploaded_logs_hold_the_whole_file_and_cut_tails_at_a_line() {
+        let root = std::env::temp_dir().join(format!("vf-logs-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (log, panic) = (root.join("vitaforge.log"), root.join("panic.log"));
+        let line = "2026-12-19 00:00:00 [LOG] something happened while installing\n";
+        std::fs::write(&log, line.repeat(5000)).unwrap();
+        let worker = root.join("worker.log");
+        let written = |log: &std::path::Path| {
+            let mut out = Vec::new();
+            crate::install::write_logs(&mut out, log, &[("panic.log", &panic), ("worker.log", &worker)]);
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(written(&log), format!("== vitaforge.log ==\n{}", line.repeat(5000)));
+        std::fs::write(&panic, "boom\n").unwrap();
+        assert!(written(&log).ends_with("== panic.log ==\nboom\n"));
+        std::fs::write(&worker, "t=1 zipx: create failed 0x80010024\n").unwrap();
+        assert!(written(&log).ends_with("== panic.log ==\nboom\n\n== worker.log ==\nt=1 zipx: create failed 0x80010024\n"));
+        assert!(written(&root.join("absent.log")).starts_with("== vitaforge.log ==\n(missing)\n"));
+        let mut tail = Vec::new();
+        crate::install::copy_tail(&log, 100, &mut tail).unwrap();
+        assert!(tail.starts_with(b"2026-12-19") && tail.len() < 100);
+        // what goes on the wire is gzip of the same text
+        use std::io::Read;
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        crate::install::write_logs(&mut gz, &log, &[("panic.log", &panic), ("worker.log", &worker)]);
+        let mut unpacked = String::new();
+        flate2::read::GzDecoder::new(&gz.finish().unwrap()[..]).read_to_string(&mut unpacked).unwrap();
+        assert_eq!(unpacked, written(&log));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_discarded_dir_is_gone_at_once_and_trashed_in_the_background() {
+        let root = std::env::temp_dir().join(format!("vf-discard-{}", std::process::id()));
+        let (dir, trash) = (root.join("data_stage"), root.join("trash"));
+        std::fs::create_dir_all(dir.join("a/b")).unwrap();
+        std::fs::write(dir.join("a/b/f.bin"), b"x").unwrap();
+        let worker = crate::install::discard_dir_into(&dir, &trash).expect("trash thread");
+        assert!(!dir.exists());
+        worker.join().unwrap();
+        assert!(!trash.exists());
+        assert!(crate::install::discard_dir_into(&dir, &trash).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_github_release_never_replaces_a_newer_catalog_build() {
+        let release = |tag: &str| Some(crate::install::github::LatestRelease { vpk_url: format!("gh/{tag}"), tag: tag.into() });
+        // the GreenVita case: the catalog is on a beta, GitHub's "latest" skips it
+        assert_eq!(crate::install::release_url("cat/beta8", "0.3.10-beta.8", release("v0.3.9")), "cat/beta8");
+        assert_eq!(crate::install::release_url("cat/1.0", "1.0", release("v1.0")), "cat/1.0");
+        assert_eq!(crate::install::release_url("cat/1.0", "1.0", release("v1.1")), "gh/v1.1");
+        assert_eq!(crate::install::release_url("", "1.0", release("v0.9")), "gh/v0.9");
+        assert_eq!(crate::install::release_url("cat/1.0", "1.0", None), "cat/1.0");
+    }
+
+    #[test]
     fn vpk_links_are_told_from_pkgs() {
         assert!(crate::install::is_vpk_url("https://cdn.x/a/PCSF00092.vpk"));
         assert!(crate::install::is_vpk_url("https://cdn.x/a/B.VPK?sig=1"));
@@ -2437,22 +2588,6 @@ mod tests {
         check_free_space, parse_plugin_plan, required_bytes, separate_downloads, sanitize_data_dest, transfer_detail,
         validated_tai_path,
     };
-    #[test]
-    fn move_tree_merges_into_existing_data() {
-        let root = std::env::temp_dir().join(format!("vf_move_tree_{}", std::process::id()));
-        let (stage, dest) = (root.join("stage"), root.join("dest"));
-        std::fs::create_dir_all(stage.join("game/new")).unwrap();
-        std::fs::create_dir_all(dest.join("game")).unwrap();
-        std::fs::write(stage.join("game/a.bin"), "new").unwrap();
-        std::fs::write(stage.join("game/new/b.bin"), "b").unwrap();
-        std::fs::write(dest.join("game/a.bin"), "old").unwrap();
-        std::fs::write(dest.join("game/save.dat"), "keep").unwrap();
-        super::move_tree(&stage, &dest).unwrap();
-        assert_eq!(std::fs::read_to_string(dest.join("game/a.bin")).unwrap(), "new");
-        assert_eq!(std::fs::read_to_string(dest.join("game/new/b.bin")).unwrap(), "b");
-        assert_eq!(std::fs::read_to_string(dest.join("game/save.dat")).unwrap(), "keep");
-        let _ = std::fs::remove_dir_all(&root);
-    }
     #[test]
     fn shows_percent_and_eta_once_there_is_history() {
         assert_eq!(transfer_detail(5 * 1024 * 1024, Some(10 * 1024 * 1024), 10), "50% · 5.0/10.0 MiB · 0.50 MiB/s · ~0:10 left");
@@ -2767,5 +2902,48 @@ mod deferred_data_tests {
         cancel.store(true, Ordering::Relaxed);
         let err = extract_after_promote(&fx.dest(), &fx.app(), None, &tx, &cancel).await.unwrap_err();
         assert_eq!(err.to_string(), CANCELLED_MESSAGE);
+    }
+
+    #[test]
+    fn extract_streaming_normalizes_backslashes_and_rejects_traversal() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("vitaforge-bslash-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let good_zip = dir.join("good.zip");
+        {
+            let mut z = zip::ZipWriter::new(std::fs::File::create(&good_zip).unwrap());
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            z.add_directory("dir\\sub\\", opts).unwrap();
+            z.start_file("dir\\sub\\hello.txt", opts).unwrap();
+            z.write_all(b"world").unwrap();
+            z.start_file("./root.txt", opts).unwrap();
+            z.write_all(b"ok").unwrap();
+            z.finish().unwrap();
+        }
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut written = Vec::new();
+        let mut noop = |_, _, _, _| {};
+        let mut src = std::fs::File::open(&good_zip).unwrap();
+        extract_streaming(&mut src, &out, &cancel, &mut written, &mut noop).unwrap();
+        assert_eq!(std::fs::read(out.join("dir/sub/hello.txt")).unwrap(), b"world");
+        assert_eq!(std::fs::read(out.join("root.txt")).unwrap(), b"ok");
+
+        let bad_zip = dir.join("bad.zip");
+        {
+            let mut z = zip::ZipWriter::new(std::fs::File::create(&bad_zip).unwrap());
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            z.start_file("..\\evil.txt", opts).unwrap();
+            z.write_all(b"nope").unwrap();
+            z.finish().unwrap();
+        }
+        let mut src = std::fs::File::open(&bad_zip).unwrap();
+        let err = extract_streaming(&mut src, &out, &cancel, &mut written, &mut noop)
+            .unwrap_err();
+        assert!(err.to_string().contains("unsafe path"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

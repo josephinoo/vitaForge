@@ -88,6 +88,8 @@ pub fn open(
         ImePurpose::AuthUsername | ImePurpose::AuthPassword | ImePurpose::AuthEmail => SCE_IME_ENTER_LABEL_SEND,
     };
 
+    // SAFETY: SceImeDialogParam is plain data, so zeroes are valid. The title and text buffers live in STATE, untouched until the
+    // dialog ends, and the text buffer has room for max_len + 1.
     let result = unsafe {
         let _ = sceSysmoduleLoadModule(SCE_SYSMODULE_IME);
         let mut param: SceImeDialogParam = core::mem::zeroed();
@@ -129,6 +131,7 @@ pub fn poll() -> Option<ImeResult> {
     if !state.active {
         return None;
     }
+    // SAFETY: the dialog is open (`active`), and SceImeDialogResult is plain data the call only writes to.
     unsafe {
         let status = sceImeDialogGetStatus();
         match status as u32 {
@@ -160,6 +163,7 @@ pub fn close(_video: &sdl2::VideoSubsystem) {
         return;
     };
     if state.active {
+        // SAFETY: the dialog is open (`active`), and is closed once.
         unsafe {
             let _ = sceImeDialogTerm();
         }

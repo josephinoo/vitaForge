@@ -8,6 +8,7 @@ mod sys {
     pub struct Session;
     impl Session {
         pub fn open() -> Result<Self> {
+            // SAFETY: both argument blocks are locals that live through the call that reads them, passed with their real size.
             unsafe {
                 let mut opt_storage = [0u32; 0x100];
                 opt_storage[0] = 0;
@@ -36,12 +37,14 @@ mod sys {
         pub fn is_installed(&self, titleid: &str) -> Option<bool> {
             let path = CString::new(titleid).ok()?;
             let mut res: i32 = 0;
+            // SAFETY: `path` is a live C string and `res` is only written to; the open Session means the promoter is initialised.
             let ret = unsafe { scePromoterUtilityCheckExist(path.as_ptr(), &mut res) };
 
             Some(ret >= 0 && res == 1)
         }
         pub fn delete(&self, titleid: &str) -> Result<()> {
             let id = CString::new(titleid)?;
+            // SAFETY: `id` is a live C string; the open Session means the promoter is initialised.
             let ret = unsafe { scePromoterUtilityDeletePkg(id.as_ptr()) };
             if ret < 0 {
                 bail!("scePromoterUtilityDeletePkg failed (0x{ret:08x})");
@@ -51,6 +54,7 @@ mod sys {
         pub fn promote(&self, dir: &str, mut on_tick: impl FnMut(u32)) -> Result<()> {
             let path = CString::new(dir)?;
             let started_at = std::time::Instant::now();
+            // SAFETY: `path` lives until the promoter reports it is done; `state` and `result` are only written to.
             unsafe {
                 let ret = scePromoterUtilityPromotePkg(path.as_ptr(), 0);
                 if ret < 0 {
@@ -78,6 +82,7 @@ mod sys {
     }
     impl Drop for Session {
         fn drop(&mut self) {
+            // SAFETY: undoes open() once; PROMOTER keeps any other Session from being open. `opt` is live for the call.
             unsafe {
                 scePromoterUtilityExit();
                 sceSysmoduleUnloadModuleInternal(SCE_SYSMODULE_INTERNAL_PROMOTER_UTIL);

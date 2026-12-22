@@ -111,17 +111,9 @@ pub struct Settings {
     /// Old "transfer mode" choice, no longer read: kept so older settings files still load.
     #[serde(default)]
     pub bg_native_bar: bool,
-    /// Times the Home offer of the background plugin was declined; it stops asking at BG_OFFER_MAX_DECLINES.
+    /// Set once the 0.1.21 switch to in-app installs ran, so a later opt-in in Settings stays on.
     #[serde(default)]
-    pub bg_offer_declines: u8,
-}
-
-pub const BG_OFFER_MAX_DECLINES: u8 = 2;
-
-pub fn note_bg_offer_declined() {
-    let mut settings = load();
-    settings.bg_offer_declines = settings.bg_offer_declines.saturating_add(1);
-    save(&settings);
+    pub bg_mode_reset_done: bool,
 }
 
 const fn default_install_notifications() -> bool { true }
@@ -145,7 +137,7 @@ impl Default for Settings {
             psp_storage: PspStorage::default(),
             bg_download_mode: BackgroundDownloadMode::default(),
             bg_native_bar: false,
-            bg_offer_declines: 0,
+            bg_mode_reset_done: false,
         }
     }
 }
@@ -167,6 +159,19 @@ pub fn set_bg_download_mode(mode: BackgroundDownloadMode) {
     settings.bg_download_mode = mode;
     save(&settings);
     BG_MODE.store(mode as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 0.1.21: everyone already on background downloads moves to in-app installs once (the plugin's
+/// data extract failed with "disk error"); they can turn it back on in Settings.
+pub fn reset_bg_mode_once() {
+    let mut settings = load();
+    if settings.bg_mode_reset_done {
+        return;
+    }
+    settings.bg_mode_reset_done = true;
+    settings.bg_download_mode = BackgroundDownloadMode::Off;
+    save(&settings);
+    BG_MODE.store(BackgroundDownloadMode::Off as u8, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// u8::MAX = not read yet.
@@ -261,7 +266,7 @@ fn dir_in(settings: &Settings, rom_type: &str) -> String {
         .unwrap_or_else(|| crate::roms::default_dir(rom_type))
 }
 
-static SETTINGS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static SETTINGS_CACHE: std::sync::Mutex<Option<Settings>> = std::sync::Mutex::new(None);
 
 fn settings_path() -> std::path::PathBuf {
     #[cfg(test)]
@@ -274,10 +279,22 @@ fn settings_path() -> std::path::PathBuf {
     }
 }
 
+/// Reads a file saved as tmp + remove + rename: a power cut between the last two leaves only the
+/// complete `.json.tmp`, so that is read when the file itself is missing.
+pub(crate) fn read_or_tmp(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    match std::fs::read(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => std::fs::read(path.with_extension("json.tmp")),
+        read => read,
+    }
+}
+
 pub fn load() -> Settings {
-    let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = SETTINGS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cached) = guard.as_ref() {
+        return cached.clone();
+    }
     let path = settings_path();
-    match std::fs::read(&path) {
+    let loaded = match read_or_tmp(&path) {
         Ok(bytes) => match serde_json::from_slice::<Settings>(&bytes) {
             Ok(settings) => settings,
             Err(err) => {
@@ -285,16 +302,24 @@ pub fn load() -> Settings {
                 Settings::default()
             }
         },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Settings::default(),
         Err(err) => {
             crate::install::log_file(&format!("settings read failed from {}: {err}", path.display()));
             Settings::default()
         }
-    }
+    };
+    *guard = Some(loaded.clone());
+    loaded
 }
 
 pub fn save(settings: &Settings) {
-    let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = SETTINGS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let path = settings_path();
+    save_to(&path, settings);
+    *guard = Some(settings.clone());
+}
+
+fn save_to(path: &std::path::Path, settings: &Settings) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -315,7 +340,9 @@ pub fn save(settings: &Settings) {
                         crate::install::log_file(&format!("settings sync error: {err}"));
                     } else {
                         drop(file);
-                        if let Err(err) = std::fs::rename(&tmp_path, &path) {
+                        // Vita ux0: sceIoRename fails when the destination already exists.
+                        let _ = std::fs::remove_file(path);
+                        if let Err(err) = std::fs::rename(&tmp_path, path) {
                             crate::install::log_file(&format!("settings rename error: {err}"));
                         } else {
                             crate::install::log_file(&format!("settings saved: theme={:?}", settings.theme));
@@ -340,6 +367,51 @@ mod tests {
     #[test]
     fn install_notifications_default_to_enabled() {
         assert!(Settings::default().install_notifications);
+    }
+
+    #[test]
+    fn save_overwrites_existing_settings_without_leaving_tmp() {
+        let dir = std::env::temp_dir().join(format!("vitaforge-settings-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("settings.json");
+
+        let mut s = Settings::default();
+        s.install_notifications = true;
+        save_to(&path, &s);
+
+        s.install_notifications = false;
+        save_to(&path, &s);
+
+        let loaded: Settings = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(!loaded.install_notifications);
+        assert!(!path.with_extension("json.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_save_cut_before_the_rename_is_still_read() {
+        let path = std::env::temp_dir().join(format!("vitaforge-settings-cut-{}.json", std::process::id()));
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, b"new").unwrap();
+        assert_eq!(read_or_tmp(&path).unwrap(), b"new");
+        std::fs::write(&path, b"saved").unwrap();
+        assert_eq!(read_or_tmp(&path).unwrap(), b"saved", "a leftover tmp never wins over the file");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(&tmp).unwrap();
+        assert_eq!(read_or_tmp(&path).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn load_caches_in_memory_and_save_updates_cache() {
+        let mut s = Settings::default();
+        s.install_notifications = false;
+        save(&s);
+        let _ = std::fs::remove_file(settings_path());
+        assert!(!load().install_notifications);
+        s.install_notifications = true;
+        save(&s);
+        assert!(load().install_notifications);
+        let _ = std::fs::remove_file(settings_path());
     }
 
     #[test]

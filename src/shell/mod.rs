@@ -36,8 +36,8 @@ const UI_SCALE: f32 = 1.3;
 const ACTIVE_FRAME_TIME: Duration = Duration::from_millis(16);
 const STICK_REPEAT_DELAY: Duration = Duration::from_millis(200);
 const STICK_REPEAT_INTERVAL: Duration = Duration::from_millis(70);
-/// Longest nap of the idle loop, so input and background work are still polled often.
-const IDLE_POLL: Duration = Duration::from_millis(50);
+/// Longest nap of the idle loop, so input and background work are still polled every frame.
+const IDLE_POLL: Duration = Duration::from_millis(16);
 /// Latin scripts only: 1024 wide holds every glyph size the UI uses.
 const FONT_ATLAS_SIDE: usize = 1024;
 /// Writes per-phase frame timings to the log. Off in normal builds: it hits ux0: from the render thread.
@@ -53,6 +53,45 @@ struct FrameProf {
     paint: Duration,
     total: Duration,
     frames: u32,
+}
+/// Frames slower than this (two refreshes and a bit) are visible stutter.
+const SLOW_FRAME: Duration = Duration::from_millis(40);
+/// At most one slow-frame line per this long: the log is on ux0: and this is the render thread.
+const SLOW_REPORT_EVERY: Duration = Duration::from_secs(60);
+/// Slow frames since the last log line, so the logs users send show whether and where the UI lags.
+struct SlowFrames {
+    since: Instant,
+    painted: u32,
+    slow: u32,
+    worst: Duration,
+    /// UI layout, tessellation and paint of the worst frame.
+    worst_phases: [Duration; 3],
+}
+impl SlowFrames {
+    fn new(now: Instant) -> Self {
+        Self { since: now, painted: 0, slow: 0, worst: Duration::ZERO, worst_phases: [Duration::ZERO; 3] }
+    }
+    /// Counts a painted frame; hands back a line to log once a minute, if any frame was slow.
+    fn add(&mut self, now: Instant, frame: Duration, phases: [Duration; 3]) -> Option<String> {
+        self.painted += 1;
+        if frame > SLOW_FRAME {
+            self.slow += 1;
+            if frame > self.worst {
+                (self.worst, self.worst_phases) = (frame, phases);
+            }
+        }
+        if now.duration_since(self.since) < SLOW_REPORT_EVERY {
+            return None;
+        }
+        let done = std::mem::replace(self, Self::new(now));
+        let [run, tess, paint] = done.worst_phases.map(|d| d.as_millis());
+        (done.slow > 0).then(|| {
+            format!(
+                "perf/slow: {} of {} frames over {} ms, worst {} ms (ui {run} tess {tess} paint {paint})",
+                done.slow, done.painted, SLOW_FRAME.as_millis(), done.worst.as_millis()
+            )
+        })
+    }
 }
 impl FrameProf {
     fn report(&mut self, frame: Duration) {
@@ -77,6 +116,8 @@ struct ImeSession {
     query_before: String,
 }
 pub fn run(mut app: App) -> Result<()> {
+    let egui_ctx = egui::Context::default();
+    app.icons.preload_home(&egui_ctx);
     crate::install::log_file("boot: SDL init");
     let sdl = sdl2::init().map_err(anyhow::Error::msg)?;
     crate::install::log_file("boot: SDL video init");
@@ -87,8 +128,7 @@ pub fn run(mut app: App) -> Result<()> {
     let mut event_pump = sdl.event_pump().map_err(anyhow::Error::msg)?;
     crate::install::log_file("boot: surface init");
     let mut surface = VitaSurface::new(&video)?;
-    crate::install::log_file("boot: surface ready");
-    let egui_ctx = egui::Context::default();
+    crate::install::log_boot("surface ready");
     crate::app::ui::apply_theme(&egui_ctx);
     let start_time = Instant::now();
     let mut pointer = Pointer::new();
@@ -102,6 +142,7 @@ pub fn run(mut app: App) -> Result<()> {
     let mut stalled_frames = 0u32;
     let mut in_background = false;
     let mut prof = FrameProf::default();
+    let mut slow_frames = SlowFrames::new(Instant::now());
     // Earliest moment egui (or a worker thread) asked for the next frame.
     let wake_at = std::sync::Arc::new(std::sync::Mutex::new(Instant::now()));
     {
@@ -130,6 +171,7 @@ pub fn run(mut app: App) -> Result<()> {
             match event {
                 sdl2::event::Event::Quit { .. } => {
                     #[cfg(target_os = "vita")]
+                    // SAFETY: plain system call, takes no pointers.
                     unsafe {
                         vitasdk_sys::sceKernelExitProcess(0);
                     }
@@ -186,6 +228,7 @@ pub fn run(mut app: App) -> Result<()> {
             app.tick(&egui_ctx)?;
             crate::install::process_pending_bgdl();
             #[cfg(target_os = "vita")]
+            // SAFETY: plain system call, takes no pointers.
             unsafe {
                 vitasdk_sys::sceKernelPowerTick(vitasdk_sys::SCE_KERNEL_POWER_TICK_DEFAULT);
             }
@@ -321,6 +364,7 @@ pub fn run(mut app: App) -> Result<()> {
             if !wait.is_zero() {
                 crate::install::process_pending_bgdl();
                 #[cfg(target_os = "vita")]
+                // SAFETY: plain system call, takes no pointers.
                 unsafe {
                     vitasdk_sys::sceKernelPowerTick(vitasdk_sys::SCE_KERNEL_POWER_TICK_DEFAULT);
                 }
@@ -356,7 +400,8 @@ pub fn run(mut app: App) -> Result<()> {
         let full_output = egui_ctx.run(raw_input, |ctx| {
             ui_commands = build_ui(ctx, &app);
         });
-        prof.run += t_run.elapsed();
+        let run_time = t_run.elapsed();
+        prof.run += run_time;
         if let Some(out) = full_output.viewport_output.get(&egui::ViewportId::ROOT)
             && let Some(at) = Instant::now().checked_add(out.repaint_delay)
         {
@@ -369,7 +414,8 @@ pub fn run(mut app: App) -> Result<()> {
         let t_tess = Instant::now();
         let clipped_primitives =
             egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
-        prof.tess += t_tess.elapsed();
+        let tess_time = t_tess.elapsed();
+        prof.tess += tess_time;
         surface.set_common_dialog(ime.is_some());
         let t_clear = Instant::now();
         surface.draw_scene();
@@ -380,8 +426,13 @@ pub fn run(mut app: App) -> Result<()> {
             &clipped_primitives,
             &full_output.textures_delta,
         )?;
-        prof.paint += t_paint.elapsed();
-        prof.report(frame_start.elapsed());
+        let paint_time = t_paint.elapsed();
+        prof.paint += paint_time;
+        let frame_time = frame_start.elapsed();
+        prof.report(frame_time);
+        if let Some(line) = slow_frames.add(Instant::now(), frame_time, [run_time, tess_time, paint_time]) {
+            crate::install::log_file(&line);
+        }
         app.icons.set_gpu_backlog(surface.pending_texture_uploads());
         let mut dropped = surface.take_dropped_textures();
         if paint_stats.draw_calls == 0 && paint_stats.missing_textures == 0 {
@@ -403,6 +454,7 @@ pub fn run(mut app: App) -> Result<()> {
         }
         crate::install::process_pending_bgdl();
         #[cfg(target_os = "vita")]
+        // SAFETY: plain system call, takes no pointers.
         unsafe {
             vitasdk_sys::sceKernelPowerTick(vitasdk_sys::SCE_KERNEL_POWER_TICK_DEFAULT);
         }
@@ -474,5 +526,30 @@ pub fn run(mut app: App) -> Result<()> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slow_frames_are_logged_once_a_minute_with_the_worst_one() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut slow = SlowFrames::new(start);
+        assert_eq!(slow.add(start, ms(16), [ms(4); 3]), None);
+        assert_eq!(slow.add(start, ms(90), [ms(60), ms(10), ms(20)]), None);
+        assert_eq!(slow.add(start, ms(50), [ms(10); 3]), None);
+        let line = slow.add(start + SLOW_REPORT_EVERY, ms(16), [ms(4); 3]).unwrap();
+        assert_eq!(line, "perf/slow: 2 of 4 frames over 40 ms, worst 90 ms (ui 60 tess 10 paint 20)");
+        // a smooth minute writes nothing
+        assert_eq!(slow.add(start + SLOW_REPORT_EVERY * 2, ms(16), [ms(4); 3]), None);
+    }
+
+
+    #[test]
+    fn idle_poll_stays_within_one_frame() {
+        assert!(IDLE_POLL <= Duration::from_millis(16));
     }
 }

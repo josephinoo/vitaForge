@@ -8,6 +8,7 @@ fn vita_local_datetime() -> Option<vitasdk_sys::SceDateTime> {
     unsafe extern "C" {
         fn sceRtcGetCurrentClockLocalTime(time: *mut vitasdk_sys::SceDateTime) -> core::ffi::c_int;
     }
+    // SAFETY: SceDateTime is plain integers, so all zeroes is valid; the call only writes to it.
     unsafe {
         let mut dt: vitasdk_sys::SceDateTime = core::mem::zeroed();
         if sceRtcGetCurrentClockLocalTime(&mut dt) < 0 {
@@ -109,6 +110,7 @@ pub fn battery_charging() -> bool {
 
 fn battery_charging_uncached() -> bool {
     #[cfg(target_os = "vita")]
+    // SAFETY: plain system call, takes no pointers.
     unsafe {
         vitasdk_sys::scePowerIsBatteryCharging() == 1
     }
@@ -118,6 +120,7 @@ fn battery_charging_uncached() -> bool {
 
 #[cfg(target_os = "vita")]
 fn battery_percent_uncached() -> Option<u8> {
+    // SAFETY: plain system call, takes no pointers.
     let pct = unsafe { vitasdk_sys::scePowerGetBatteryLifePercent() };
     if pct < 0 {
         return None;
@@ -162,6 +165,7 @@ fn storage_uncached(dev: &str) -> Option<(u64, u64)> {
     let mut max_size: u64 = 0;
     let mut free_size: u64 = 0;
     let ret =
+        // SAFETY: `dev` is a live C string; the sizes are only written to.
         unsafe { vitasdk_sys::sceAppMgrGetDevInfo(dev.as_ptr(), &mut max_size, &mut free_size) };
     if ret < 0 || max_size == 0 {
         return None;
@@ -173,23 +177,6 @@ fn storage_uncached(_dev: &str) -> Option<(u64, u64)> {
     None
 }
 
-/// "heap 41/192M · cdram 70M free" for the perf overlay and log. Heap is newlib's
-/// mallinfo (the Rust allocator sits on it); cdram is what vitaGL can still take.
-pub fn memory_summary() -> String {
-    #[cfg(target_os = "vita")]
-    {
-        #[repr(C)]
-        struct MallInfo { arena: usize, ordblks: usize, smblks: usize, hblks: usize, hblkhd: usize, usmblks: usize, fsmblks: usize, uordblks: usize, fordblks: usize, keepcost: usize }
-        unsafe extern "C" { fn mallinfo() -> MallInfo; }
-        let heap = unsafe { mallinfo() };
-        let mut free = vitasdk_sys::SceKernelFreeMemorySizeInfo { size: std::mem::size_of::<vitasdk_sys::SceKernelFreeMemorySizeInfo>() as i32, size_user: 0, size_cdram: 0, size_phycont: 0 };
-        unsafe { vitasdk_sys::sceKernelGetFreeMemorySize(&mut free) };
-        const M: usize = 1024 * 1024;
-        format!("heap {}/{}M · cdram {}M free", heap.uordblks / M, heap.arena / M, free.size_cdram as usize / M)
-    }
-    #[cfg(not(target_os = "vita"))]
-    String::new()
-}
 #[cfg(test)]
 mod tests {
     #[test]

@@ -291,7 +291,17 @@ bugreport-title = O que correu mal?
 bugreport-sent = Relatório enviado. Obrigado!
 bugreport-rate-limited = Demasiados relatórios, tente mais tarde
 bugreport-failed = Não foi possível enviar o relatório
-bugreport-hint = Escolha o problema que teve.
+settings-send-logs = Enviar registos
+settings-send-logs-hint = Envia vitaforge.log e panic.log à equipa do VitaForge para corrigir o seu problema
+logs-sent = Registos enviados. Obrigado!
+logs-failed = Não foi possível enviar os registos
+send-step-collect = A preparar os registos
+send-step-upload = A enviar
+send-step-report = A enviar o relatório
+send-step-attach = A anexar os registos
+send-keep-open = Mantenha o VitaForge aberto até terminar.
+send-ok = OK
+bugreport-hint = Escolha o problema que teve. O seu registo do VitaForge também é enviado.
 bugreport-submit = ENVIAR
 
 # Settings › Plugins
@@ -468,6 +478,8 @@ queue-with-data = App e dados do jogo
 queue-app-only = Só a app
 install-done-toast = { $title } instalado
 saver-queued = Mais { $count } em fila
+update-all-ask-title = Atualizar tudo?
+update-all-ask-body = Atualizações a instalar, uma após a outra: { $count }
 queue-prompt-title = Há outra instalação em curso
 queue-prompt-body = { $title } pode esperar que { $current } termine ou passar à frente na fila.
 queue-prompt-add = Adicionar à fila

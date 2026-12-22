@@ -18,6 +18,7 @@ pub extern "C" fn clear_splashscreen() {}
 #[unsafe(no_mangle)]
 pub extern "C" fn vglGetCaveBuffer(sz: *mut usize) -> *mut c_void {
     if !sz.is_null() {
+        // SAFETY: not null, and vitaGL passes its own size variable.
         unsafe {
             *sz = 0;
         }
@@ -30,6 +31,7 @@ pub fn retain_splash_stubs() {
     clear_splashscreen();
     let mut n = 0usize;
     let _ = vglGetCaveBuffer(&mut n);
+    // SAFETY: only read, before vitaGL (the other user) starts.
     unsafe {
         let _ = is_splashscreen_active;
         let _ = splash_mutex[0];

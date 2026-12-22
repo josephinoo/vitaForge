@@ -140,6 +140,42 @@ pub const PARALLEL_PARTS: usize = 4;
 const MIN_PARALLEL_BYTES: u64 = 1024 * 1024;
 const MID_PARALLEL_BYTES: u64 = 8 * 1024 * 1024;
 
+/// archive.org gives each connection ~170-250 KB/s and its nodes are fetched over plain http (cheap
+/// on the CPU), while the Vita's Wi-Fi reaches ~2 MB/s: big files there get more connections.
+/// The extra ones share the memory of the first four and stop when connections keep failing.
+/// shortcut: 8 is untested on hardware; lower it if the UI suffers during a download.
+const ARCHIVE_CONNECTIONS: usize = 8;
+/// Retries over the whole download, about one per connection, before those past PARALLEL_PARTS stop.
+const MAX_TROUBLES: u32 = 8;
+/// Write buffer per connection, up to PARALLEL_PARTS of them.
+const PART_BUFFER: usize = 512 * 1024;
+const ARCHIVE_WIDE_BYTES: u64 = 64 * 1024 * 1024;
+/// Big files are cut into more pieces than connections: a connection that finishes takes the next
+/// piece instead of idling while the slowest one still holds a quarter of the file.
+const SEGMENT_BYTES: u64 = 8 * 1024 * 1024;
+/// Piece files go up to `.part63`.
+pub const MAX_SEGMENTS: usize = 64;
+
+/// Connections for a file of `total` bytes at `url`.
+pub fn connections_for(url: &str, total: u64) -> usize {
+    if total >= ARCHIVE_WIDE_BYTES && is_archive_host(url) { ARCHIVE_CONNECTIONS } else { adaptive_parts(total) }
+}
+
+fn is_archive_host(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|host| host == "archive.org" || host.ends_with(".archive.org"))
+}
+
+/// Pieces for a file: one per connection for small files, else ~8 MB each (at most MAX_SEGMENTS).
+pub fn segment_count(total: u64, connections: usize) -> usize {
+    if connections < PARALLEL_PARTS {
+        return connections;
+    }
+    (total / SEGMENT_BYTES).clamp(connections as u64, MAX_SEGMENTS as u64) as usize
+}
+
 /// Picks 1 / 2 / PARALLEL_PARTS streams based on remote size so small files avoid range overhead.
 pub fn adaptive_parts(total: u64) -> usize {
     if total < MIN_PARALLEL_BYTES {
@@ -236,21 +272,9 @@ async fn probe_parallel_once(url: &str) -> std::result::Result<ParallelProbe, (b
     })
 }
 
-async fn fetch_range_part(
-    url: &str,
-    validator: Option<&str>,
-    dest: &Path,
-    start: u64,
-    end: u64,
-    received_total: &std::sync::atomic::AtomicU64,
-    last_sent_ms: &std::sync::atomic::AtomicU64,
-    tx: &watch::Sender<crate::install::Progress>,
-    make: fn(u64, Option<u64>, u32) -> crate::install::Progress,
-    started_at: Instant,
-    total: u64,
-    base: u64,
-    cancel: &AtomicBool,
-) -> Result<()> {
+/// Fetches one piece, retrying it; the connection's troubles are counted in `job.troubles`.
+async fn fetch_range_part(job: &Pieces<'_>, dest: &Path, start: u64, end: u64) -> Result<()> {
+    let Pieces { url, validator, total, base, started_at, tx, make, cancel, .. } = *job;
     use futures_util::StreamExt;
     use std::sync::atomic::Ordering;
     let mut last_err = anyhow::anyhow!("range part not attempted");
@@ -262,15 +286,29 @@ async fn fetch_range_part(
     }
     .with_context(|| format!("couldn't open {}", dest.display()))?;
     let mut pos = start + file.metadata()?.len();
-    let mut writer = std::io::BufWriter::with_capacity(512 * 1024, file);
-    for attempt in 0u32..MAX_ATTEMPTS {
+    let mut writer = std::io::BufWriter::with_capacity(job.buffer, file);
+    let (mut tries, mut progress_at) = (0u32, pos);
+    let mut retrying = false;
+    loop {
+        if std::mem::replace(&mut retrying, true) {
+            job.troubles.fetch_add(1, Ordering::Relaxed);
+        }
+        // Bytes arrived since the last try: a blip on a 40-minute download gets a fresh budget
+        // (as the plugin's worker does); 5 stalls in a row without a byte still give up.
+        if pos > progress_at {
+            (tries, progress_at) = (0, pos);
+        }
+        if tries == MAX_ATTEMPTS {
+            return Err(last_err);
+        }
         if cancel.load(Ordering::Relaxed) {
             bail!(crate::install::CANCELLED_MESSAGE);
         }
-        if attempt > 0 {
-            let backoff = Duration::from_secs(2u64.saturating_pow(attempt)).min(MAX_BACKOFF);
+        if tries > 0 {
+            let backoff = Duration::from_secs(2u64.saturating_pow(tries)).min(MAX_BACKOFF);
             tokio::time::sleep(backoff).await;
         }
+        tries += 1;
         if pos > end {
             writer.flush()?;
             return Ok(());
@@ -342,12 +380,13 @@ async fn fetch_range_part(
             let slice = &chunk[..chunk.len().min(remaining)];
             writer.write_all(slice)?;
             pos += slice.len() as u64;
-            let cur = received_total.fetch_add(slice.len() as u64, Ordering::Relaxed)
+            let cur = job.received.fetch_add(slice.len() as u64, Ordering::Relaxed)
                 + slice.len() as u64;
             let elapsed_ms = started_at.elapsed().as_millis() as u64;
-            let prev_ms = last_sent_ms.load(Ordering::Relaxed);
+            let prev_ms = job.last_sent_ms.load(Ordering::Relaxed);
             if elapsed_ms.saturating_sub(prev_ms) >= 250
-                && last_sent_ms
+                && job
+                    .last_sent_ms
                     .compare_exchange(prev_ms, elapsed_ms, Ordering::Relaxed, Ordering::Relaxed)
                     .is_ok()
             {
@@ -367,7 +406,6 @@ async fn fetch_range_part(
             last_err = anyhow::anyhow!("range part cut short at {pos} of {end}");
         }
     }
-    Err(last_err)
 }
 
 /// `https://archive.org/download/<id>/<file>` -> (`id`, `<file>` still percent-encoded).
@@ -466,8 +504,24 @@ pub fn part_path(dest: &Path, i: usize) -> std::path::PathBuf {
         std::path::PathBuf::from(format!("{}.part{i}", dest.display()))
     }
 }
+/// How many pieces `dest` was cut into, so a resume reads them at the offsets they were written for.
+fn layout_path(dest: &Path) -> std::path::PathBuf {
+    std::path::PathBuf::from(format!("{}.parts", dest.display()))
+}
+/// The piece count on disk: the `.parts` note, else (downloads before 0.1.21, which created
+/// every part file at once) the part files present. None: no pieces at all.
+fn saved_segments(dest: &Path) -> Option<usize> {
+    if let Some(n) = std::fs::read_to_string(layout_path(dest)).ok().and_then(|s| s.trim().parse::<usize>().ok()) {
+        return Some(n.clamp(1, MAX_SEGMENTS));
+    }
+    part_path(dest, 1)
+        .exists()
+        .then(|| (1..MAX_SEGMENTS).take_while(|&i| part_path(dest, i).exists()).count() + 1)
+}
 pub fn remove_parts(dest: &Path) {
-    for i in 1..PARALLEL_PARTS {
+    let _ = std::fs::remove_file(layout_path(dest));
+    // Scan every possible segment: dynamic piece assignment can leave sparse .part files.
+    for i in 1..MAX_SEGMENTS {
         let _ = std::fs::remove_file(part_path(dest, i));
     }
 }
@@ -476,9 +530,7 @@ fn downloaded_len_of(dest: &Path, i: usize) -> u64 {
     std::fs::metadata(part_path(dest, i)).map(|m| m.len()).unwrap_or(0)
 }
 pub fn downloaded_len(dest: &Path) -> u64 {
-    (0..PARALLEL_PARTS)
-        .map(|i| std::fs::metadata(part_path(dest, i)).map(|m| m.len()).unwrap_or(0))
-        .sum()
+    (0..MAX_SEGMENTS).map(|i| downloaded_len_of(dest, i)).sum()
 }
 /// Streams `paths` in order through `sink`, reporting whole-percent progress.
 fn stream_files(
@@ -532,40 +584,51 @@ fn join_parts(dest: &Path, starts: &[u64], on_percent: impl FnMut(u32)) -> Resul
 /// Reads `dest` and its `.partN` files as the one file they make up. Part i
 /// sits at byte i * len(dest); `dest` is always exactly part 0 here, because
 /// fetch_file_from finishes any half-done join before handing parts over.
+/// Only one piece file is open at a time: a 1.4 GB download is 64 of them.
 pub struct PartsReader {
-    files: Vec<(std::fs::File, u64, u64, u64)>,
+    /// (path, start, len) per piece.
+    parts: Vec<(std::path::PathBuf, u64, u64)>,
+    /// (piece index, its file, the file's read position).
+    open: Option<(usize, std::fs::File, u64)>,
     pos: u64,
     total: u64,
 }
 impl PartsReader {
     pub fn open(dest: &Path) -> std::io::Result<Self> {
-        let lens: Vec<u64> = (0..PARALLEL_PARTS).map(|i| downloaded_len_of(dest, i)).collect();
-        let mut files = vec![(std::fs::File::open(dest)?, 0, lens[0], 0)];
-        // 1, 2 or 4 parts (adaptive_parts): count the part files actually on disk.
-        let parts = (1..PARALLEL_PARTS).take_while(|&i| part_path(dest, i).exists()).count() + 1;
-        if parts > 1 {
-            // dest is exactly part 0 (fetch_file_from finishes half-done joins), so its length is the chunk;
-            // the last part may be longer (split_ranges gives it the remainder).
-            let chunk = lens[0];
-            for i in 1..parts {
-                files.push((std::fs::File::open(part_path(dest, i))?, i as u64 * chunk, lens[i], 0));
+        let first = std::fs::File::open(dest)?;
+        let count = saved_segments(dest).unwrap_or(1);
+        // dest is exactly piece 0 (fetch_file_from finishes half-done joins), so its length is the chunk;
+        // the last piece may be longer (split_ranges gives it the remainder).
+        let chunk = downloaded_len_of(dest, 0);
+        let mut parts = Vec::with_capacity(count);
+        for i in 0..count {
+            let path = part_path(dest, i);
+            if !path.exists() {
+                return Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("{} is missing", path.display())));
             }
+            let len = downloaded_len_of(dest, i);
+            parts.push((path, i as u64 * chunk, len));
         }
-        let total = files.iter().map(|(_, start, len, _)| start + len).max().unwrap_or(0);
-        Ok(Self { files, pos: 0, total })
+        let total = parts.iter().map(|(_, start, len)| start + len).max().unwrap_or(0);
+        Ok(Self { parts, open: Some((0, first, 0)), pos: 0, total })
     }
 }
 impl std::io::Read for PartsReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let pos = self.pos;
-        let Some((file, start, len, cursor)) = self.files.iter_mut().find(|(_, s, l, _)| pos >= *s && pos < *s + *l) else {
+        let Some(index) = self.parts.iter().position(|(_, s, l)| pos >= *s && pos < *s + *l) else {
             return Ok(0);
         };
-        let off = pos - *start;
+        let (start, len) = (self.parts[index].1, self.parts[index].2);
+        if self.open.as_ref().is_none_or(|(open, _, _)| *open != index) {
+            self.open = Some((index, std::fs::File::open(&self.parts[index].0)?, 0));
+        }
+        let Some((_, file, cursor)) = self.open.as_mut() else { return Ok(0) };
+        let off = pos - start;
         if *cursor != off {
             file.seek(SeekFrom::Start(off))?;
         }
-        let want = buf.len().min((*len - off) as usize);
+        let want = buf.len().min((len - off) as usize);
         let n = file.read(&mut buf[..want])?;
         *cursor = off + n as u64;
         self.pos += n as u64;
@@ -784,21 +847,21 @@ async fn fetch_file_from(
     join: bool,
 ) -> Result<()> {
     wait_for_network(tx, cancel, crate::net::is_online).await?;
-    // A probe lost to a network hiccup would cost the whole file its 4 connections: try it 3 times.
-    let mut probe = None;
-    for attempt in 0..3u64 {
-        if attempt > 0 {
-            tokio::time::sleep(Duration::from_secs(attempt)).await;
-        }
-        probe = or_cancelled(cancel, async { Ok(probe_parallel(url).await) }).await?;
-        if probe.is_some() {
-            break;
-        }
-    }
+    // probe_parallel already retries retryable failures internally (3 attempts).
+    let probe = or_cancelled(cancel, async { Ok(probe_parallel(url).await) }).await?;
     if probe.is_none() {
         crate::install::log_file("parallel: range probe failed, using one connection");
     }
-    let part_count = probe.as_ref().map_or(PARALLEL_PARTS, |p| adaptive_parts(p.total));
+    let connections = probe.as_ref().map_or(PARALLEL_PARTS, |p| connections_for(url, p.total));
+    // The layout already on disk wins over today's choice, or a resume reads pieces at the wrong offsets.
+    let part_count = probe.as_ref().map_or(PARALLEL_PARTS, |p| {
+        saved_segments(dest).unwrap_or_else(|| {
+            // a single-stream partial must fit in piece 0, so it is cut into fewer, bigger pieces
+            let have = downloaded_len_of(dest, 0);
+            let most = if have == 0 { MAX_SEGMENTS } else { (p.total / have).max(1) as usize };
+            segment_count(p.total, connections).min(most)
+        })
+    });
     let ranges = probe.as_ref().map(|p| split_ranges(p.total, part_count));
     // A single-stream partial longer than part 0 can't be split; finish it as one stream.
     let fits = ranges.as_ref().is_some_and(|r| {
@@ -828,36 +891,26 @@ async fn fetch_file_from(
     }
     if let (Some(probe), Some(ranges), true) = (probe, ranges, fits) {
         let base = downloaded_len(dest);
-        crate::install::log_file(&format!("parallel: {part_count} part files, resuming at {base} bytes"));
-        let received = std::sync::atomic::AtomicU64::new(base);
-        let last_sent_ms = std::sync::atomic::AtomicU64::new(0);
+        let connections = connections.min(ranges.len());
+        crate::install::log_file(&format!(
+            "parallel: {connections} connections over {} pieces, resuming at {base} bytes",
+            ranges.len()
+        ));
+        // Without the note a resume could count the pieces wrong and mix them up: don't start.
+        std::fs::write(layout_path(dest), ranges.len().to_string()).context("couldn't save the download's piece layout")?;
         let started_at = Instant::now();
-        let parts: Vec<_> = (0..part_count).map(|i| part_path(dest, i)).collect();
         let starts: Vec<u64> = ranges.iter().map(|r| r.0).collect();
-        let validator = probe.validator.as_deref();
-        let futs = ranges.into_iter().zip(&parts).map(|((start, end), part)| {
-            fetch_range_part(
-                &probe.final_url,
-                validator,
-                part,
-                start,
-                end,
-                &received,
-                &last_sent_ms,
-                tx,
-                make,
-                started_at,
-                probe.total,
-                base,
-                cancel,
-            )
-        });
-        // Parts are kept on error so the next try resumes each one.
-        or_cancelled(cancel, futures_util::future::try_join_all(futs)).await?;
-        // Feeds the 2-vs-4-connection decision in adaptive_parts: compare MB/s per part count in the log.
+        // archive.org: the node the probe landed on (its redirect may pick another, whose ETag differs).
+        // Elsewhere the link itself: GitHub's redirect target is signed for 5 minutes, and with pieces
+        // a connection still starts new requests long after the probe.
+        let piece_url = if is_archive_host(&probe.final_url) { probe.final_url.as_str() } else { url };
+        let job = Pieces { validator: probe.validator.as_deref(), ..Pieces::new(piece_url, dest, (probe.total, base), connections, tx, make, cancel) };
+        // Pieces are kept on error so the next try resumes each one.
+        or_cancelled(cancel, fetch_pieces(&job, &ranges)).await?;
+        // Feeds the connection-count decision in connections_for: compare MB/s per count in the log.
         let secs = started_at.elapsed().as_secs_f64().max(0.001);
         crate::install::log_file(&format!(
-            "perf/download {part_count} parts: {:.1} MB in {secs:.1}s = {:.2} MB/s",
+            "perf/download {connections} connections: {:.1} MB in {secs:.1}s = {:.2} MB/s",
             (probe.total - base) as f64 / 1048576.0,
             (probe.total - base) as f64 / 1048576.0 / secs
         ));
@@ -886,6 +939,76 @@ async fn fetch_file_from(
     let mut sink = FileSink::open(dest)?;
     let mut reporter = ProgressReporter::new(tx, make);
     or_cancelled(cancel, fetch_to(url, &mut sink, &mut reporter, cancel)).await
+}
+
+/// One parallel download: what every piece request shares.
+struct Pieces<'a> {
+    url: &'a str,
+    validator: Option<&'a str>,
+    dest: &'a Path,
+    total: u64,
+    base: u64,
+    started_at: Instant,
+    tx: &'a watch::Sender<crate::install::Progress>,
+    make: fn(u64, Option<u64>, u32) -> crate::install::Progress,
+    cancel: &'a AtomicBool,
+    connections: usize,
+    /// Write buffer of each connection: 8 connections use no more memory than 4.
+    buffer: usize,
+    received: std::sync::atomic::AtomicU64,
+    last_sent_ms: std::sync::atomic::AtomicU64,
+    /// Retries so far, over all connections.
+    troubles: std::sync::atomic::AtomicU32,
+}
+
+impl<'a> Pieces<'a> {
+    fn new(
+        url: &'a str,
+        dest: &'a Path,
+        (total, base): (u64, u64),
+        connections: usize,
+        tx: &'a watch::Sender<crate::install::Progress>,
+        make: fn(u64, Option<u64>, u32) -> crate::install::Progress,
+        cancel: &'a AtomicBool,
+    ) -> Self {
+        Self {
+            url,
+            validator: None,
+            dest,
+            total,
+            base,
+            started_at: Instant::now(),
+            tx,
+            make,
+            cancel,
+            connections,
+            buffer: PARALLEL_PARTS * PART_BUFFER / connections.max(PARALLEL_PARTS),
+            received: std::sync::atomic::AtomicU64::new(base),
+            last_sent_ms: Default::default(),
+            troubles: Default::default(),
+        }
+    }
+}
+
+/// The workers take the pieces in order: one that finishes starts the next piece still
+/// waiting, so a slow connection only delays its own piece, not a quarter of the file.
+/// Those past PARALLEL_PARTS stop after MAX_TROUBLES retries: the server or the Wi-Fi can't keep up.
+async fn fetch_pieces(job: &Pieces<'_>, ranges: &[(u64, u64)]) -> Result<()> {
+    use std::sync::atomic::Ordering;
+    let next = &std::sync::atomic::AtomicUsize::new(0);
+    let workers = (0..job.connections.max(1)).map(|worker| async move {
+        loop {
+            if worker >= PARALLEL_PARTS && job.troubles.load(Ordering::Relaxed) >= MAX_TROUBLES {
+                crate::install::log_file(&format!("parallel: connection {worker} stops, too many retries"));
+                return Ok::<(), anyhow::Error>(());
+            }
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(&(start, end)) = ranges.get(index) else { return Ok(()) };
+            fetch_range_part(job, &part_path(job.dest, index), start, end).await?;
+        }
+    });
+    futures_util::future::try_join_all(workers).await?;
+    Ok(())
 }
 
 const NETWORK_WAIT: Duration = Duration::from_secs(600);
@@ -924,15 +1047,24 @@ pub async fn fetch_to(
 ) -> Result<()> {
     use futures_util::StreamExt;
     let mut last_err = anyhow::anyhow!("download not attempted");
-    for attempt in 0u32..MAX_ATTEMPTS {
+    let (mut tries, mut progress_at) = (0u32, sink.resume_offset());
+    loop {
+        // As in fetch_range_part: only tries in a row that brought nothing count against the budget.
+        if sink.resume_offset() > progress_at {
+            (tries, progress_at) = (0, sink.resume_offset());
+        }
+        if tries == MAX_ATTEMPTS {
+            return Err(last_err);
+        }
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             bail!(crate::install::CANCELLED_MESSAGE);
         }
-        if attempt > 0 {
-            let backoff = Duration::from_secs(2u64.saturating_pow(attempt)).min(MAX_BACKOFF);
+        if tries > 0 {
+            let backoff = Duration::from_secs(2u64.saturating_pow(tries)).min(MAX_BACKOFF);
             tokio::time::sleep(backoff).await;
-            eprintln!("retrying download (attempt {}): {url}", attempt + 1);
+            eprintln!("retrying download (attempt {}): {url}", tries + 1);
         }
+        tries += 1;
         wait_for_network(rep.tx, cancel, crate::net::is_online).await?;
         let start = sink.resume_offset();
         let mut request = crate::net::client().get(url);
@@ -1014,7 +1146,6 @@ pub async fn fetch_to(
             return Ok(());
         }
     }
-    Err(last_err)
 }
 #[cfg(test)]
 mod vitadb_tests {
@@ -1201,5 +1332,194 @@ mod tests {
         assert_eq!(extract_validator(&h).as_deref(), Some("\"abc\""));
         h.insert(reqwest::header::ETAG, "W/\"weak\"".parse().unwrap());
         assert_eq!(extract_validator(&h).as_deref(), Some("Wed, 21 Oct 2026 07:28:00 GMT"));
+    }
+}
+#[cfg(test)]
+mod pieces_tests {
+    use super::*;
+    use std::io::{BufRead, Read};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn archive_files_get_more_connections_and_big_files_more_pieces() {
+        let mb = 1024 * 1024;
+        assert_eq!(connections_for("http://ia800500.us.archive.org/1/items/x/a.zip", 1400 * mb), ARCHIVE_CONNECTIONS);
+        assert_eq!(connections_for("https://archive.org/download/x/a.zip", 1400 * mb), ARCHIVE_CONNECTIONS);
+        assert_eq!(connections_for("https://archive.org/download/x/a.zip", 20 * mb), PARALLEL_PARTS);
+        assert_eq!(connections_for("https://github.com/a/b/releases/download/v1/a.vpk", 1400 * mb), PARALLEL_PARTS);
+        assert_eq!(connections_for("https://notarchive.org.evil/a.zip", 1400 * mb), PARALLEL_PARTS);
+        // small files keep one piece per connection, as before
+        assert_eq!(segment_count(2 * mb, 2), 2);
+        assert_eq!(segment_count(12 * mb, 4), 4);
+        assert_eq!(segment_count(140 * mb, 8), 17);
+        assert_eq!(segment_count(1400 * mb, 8), MAX_SEGMENTS);
+    }
+
+    #[test]
+    fn many_pieces_read_back_as_one_file_and_are_all_removed() {
+        let dest = std::env::temp_dir().join(format!("vf_pieces_{}", std::process::id()));
+        let body: Vec<u8> = (0..10_003u32).map(|i| (i % 251) as u8).collect();
+        let ranges = split_ranges(body.len() as u64, 10);
+        for (i, (start, end)) in ranges.iter().enumerate() {
+            std::fs::write(part_path(&dest, i), &body[*start as usize..=*end as usize]).unwrap();
+        }
+        std::fs::write(layout_path(&dest), "10").unwrap();
+        assert_eq!(saved_segments(&dest), Some(10));
+        assert_eq!(downloaded_len(&dest), body.len() as u64);
+        let mut reader = PartsReader::open(&dest).unwrap();
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).unwrap();
+        assert_eq!(out, body);
+        // the zip reader jumps to the index at the end and back
+        let mut tail = [0u8; 3];
+        reader.seek(SeekFrom::End(-3)).unwrap();
+        reader.read_exact(&mut tail).unwrap();
+        assert_eq!(tail, body[body.len() - 3..]);
+        reader.seek(SeekFrom::Start(5)).unwrap();
+        reader.read_exact(&mut tail).unwrap();
+        assert_eq!(tail, body[5..8]);
+        remove_parts(&dest);
+        assert!(!layout_path(&dest).exists() && !part_path(&dest, 9).exists());
+        assert_eq!(saved_segments(&dest), None);
+        let _ = std::fs::remove_file(&dest);
+    }
+
+    #[test]
+    fn downloads_from_before_the_note_keep_their_four_parts() {
+        let dest = std::env::temp_dir().join(format!("vf_legacy_{}", std::process::id()));
+        std::fs::write(&dest, b"aa").unwrap();
+        for i in 1..4 {
+            std::fs::write(part_path(&dest, i), b"bb").unwrap();
+        }
+        assert_eq!(saved_segments(&dest), Some(4));
+        remove_parts(&dest);
+        let _ = std::fs::remove_file(&dest);
+    }
+
+    /// Serves `body` with Range support; the first `cuts` requests for piece 0 send half and hang up.
+    fn range_server(body: Arc<Vec<u8>>, piece0_end: u64, cuts: usize) -> (String, Arc<AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file.zip", listener.local_addr().unwrap());
+        let (active, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let cuts = Arc::new(AtomicUsize::new(cuts));
+        let most_out = most.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (body, active, most, cuts) = (body.clone(), active.clone(), most.clone(), cuts.clone());
+                std::thread::spawn(move || {
+                    let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                    let (mut start, mut end) = (0u64, body.len() as u64 - 1);
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if let Some(range) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                            let (a, b) = range.trim().split_once('-').unwrap();
+                            start = a.parse().unwrap();
+                            end = b.parse().unwrap_or(end);
+                        }
+                    }
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(15));
+                    let piece = &body[start as usize..=end as usize];
+                    let cut = start <= piece0_end && cuts.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |c| c.checked_sub(1)).is_ok();
+                    let sent = if cut { &piece[..piece.len().div_ceil(2)] } else { piece };
+                    let mut out = stream;
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len(),
+                        piece.len()
+                    );
+                    let _ = out.write_all(head.as_bytes()).and_then(|()| out.write_all(sent));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        (url, most_out)
+    }
+
+    #[tokio::test]
+    async fn pieces_go_to_free_connections_and_a_flaky_piece_keeps_retrying_while_it_advances() {
+        let body: Arc<Vec<u8>> = Arc::new((0..200_000u32).map(|i| (i * 7 % 256) as u8).collect());
+        let ranges = split_ranges(body.len() as u64, 10);
+        // 7 cuts of piece 0, each bringing half of what was left: more than MAX_ATTEMPTS, all with progress
+        let (url, most) = range_server(body.clone(), ranges[0].1, 7);
+        let dest = std::env::temp_dir().join(format!("vf_pieces_net_{}", std::process::id()));
+        let _ = std::fs::remove_file(&dest);
+        remove_parts(&dest);
+        let (tx, _rx) = watch::channel(crate::install::Progress::Resolving);
+        let make: fn(u64, Option<u64>, u32) -> crate::install::Progress =
+            |received, total, elapsed_secs| crate::install::Progress::Downloading { received, total, elapsed_secs };
+        let cancel = AtomicBool::new(false);
+        let job = Pieces::new(&url, &dest, (body.len() as u64, 0), 3, &tx, make, &cancel);
+        fetch_pieces(&job, &ranges).await.unwrap();
+        assert_eq!(job.troubles.load(Ordering::SeqCst), 7);
+        assert!(most.load(Ordering::SeqCst) <= 3, "{} requests at once", most.load(Ordering::SeqCst));
+        std::fs::write(layout_path(&dest), "10").unwrap();
+        let mut out = Vec::new();
+        PartsReader::open(&dest).unwrap().read_to_end(&mut out).unwrap();
+        assert!(out == *body, "the pieces don't make up the file");
+        remove_parts(&dest);
+        let _ = std::fs::remove_file(&dest);
+    }
+
+    #[tokio::test]
+    async fn the_extra_connections_stop_when_the_download_keeps_failing() {
+        let body: Arc<Vec<u8>> = Arc::new((0..200_000u32).map(|i| (i * 7 % 256) as u8).collect());
+        let ranges = split_ranges(body.len() as u64, 24);
+        let make: fn(u64, Option<u64>, u32) -> crate::install::Progress =
+            |received, total, elapsed_secs| crate::install::Progress::Downloading { received, total, elapsed_secs };
+        let (tx, _rx) = watch::channel(crate::install::Progress::Resolving);
+        let cancel = AtomicBool::new(false);
+        for troubles in [0, MAX_TROUBLES] {
+            let (url, most) = range_server(body.clone(), 0, 0);
+            let dest = std::env::temp_dir().join(format!("vf_trouble_{troubles}_{}", std::process::id()));
+            let job = Pieces::new(&url, &dest, (body.len() as u64, 0), 8, &tx, make, &cancel);
+            assert_eq!(job.buffer * 8, PART_BUFFER * PARALLEL_PARTS);
+            job.troubles.store(troubles, Ordering::SeqCst);
+            fetch_pieces(&job, &ranges).await.unwrap();
+            let most = most.load(Ordering::SeqCst);
+            assert_eq!(most > PARALLEL_PARTS, troubles == 0, "{most} at once after {troubles} retries");
+            std::fs::write(layout_path(&dest), "24").unwrap();
+            let mut out = Vec::new();
+            PartsReader::open(&dest).unwrap().read_to_end(&mut out).unwrap();
+            assert!(out == *body);
+            remove_parts(&dest);
+            let _ = std::fs::remove_file(&dest);
+        }
+    }
+
+    #[test]
+    fn sparse_parts_are_counted_and_removed() {
+        let dest = std::env::temp_dir().join(format!("vf_sparse_parts_{}", std::process::id()));
+        let _ = std::fs::remove_file(&dest);
+        remove_parts(&dest);
+        std::fs::write(&dest, b"123").unwrap();
+        // Deliberately skip part 1 to simulate a dynamic segment failing before creation.
+        std::fs::write(part_path(&dest, 2), b"4567").unwrap();
+        assert_eq!(downloaded_len(&dest), 7);
+        remove_parts(&dest);
+        assert!(!part_path(&dest, 2).exists());
+        let _ = std::fs::remove_file(&dest);
+    }
+
+
+    #[tokio::test]
+    async fn a_download_that_cannot_save_its_layout_does_not_start() {
+        let body: Arc<Vec<u8>> = Arc::new(vec![7; 2 * MIN_PARALLEL_BYTES as usize]);
+        let (url, _) = range_server(body, 0, 0);
+        let dest = std::env::temp_dir().join(format!("vf_layout_{}", std::process::id()));
+        let _ = std::fs::remove_file(&dest);
+        std::fs::create_dir_all(layout_path(&dest)).unwrap(); // a folder there makes the write fail
+        let (tx, _rx) = watch::channel(crate::install::Progress::Resolving);
+        let make: fn(u64, Option<u64>, u32) -> crate::install::Progress =
+            |received, total, elapsed_secs| crate::install::Progress::Downloading { received, total, elapsed_secs };
+        let err = fetch_file_from(&url, &dest, &tx, make, &AtomicBool::new(false), true).await.unwrap_err();
+        assert!(err.to_string().contains("piece layout"), "{err:#}");
+        assert_eq!(downloaded_len(&dest), 0);
+        std::fs::remove_dir(layout_path(&dest)).unwrap();
     }
 }

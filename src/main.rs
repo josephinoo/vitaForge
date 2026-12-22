@@ -37,6 +37,7 @@ fn install_panic_hook() {
 }
 #[cfg(target_os = "vita")]
 fn preload_ime_module() {
+    // SAFETY: plain system call, takes no pointers.
     unsafe {
         let _ = vitasdk_sys::sceSysmoduleLoadModule(vitasdk_sys::SCE_SYSMODULE_IME);
     }
@@ -44,6 +45,7 @@ fn preload_ime_module() {
 /// User-mode maximums (500 MHz ARM needs a kernel plugin).
 #[cfg(target_os = "vita")]
 pub(crate) fn boost_clocks() {
+    // SAFETY: plain system call, takes no pointers.
     unsafe {
         vitasdk_sys::scePowerSetArmClockFrequency(444);
         vitasdk_sys::scePowerSetBusClockFrequency(222);
@@ -56,6 +58,7 @@ pub(crate) fn boost_clocks() {}
 /// Behind LiveArea nothing is drawn: drop to the system defaults to save battery.
 #[cfg(target_os = "vita")]
 pub(crate) fn idle_clocks() {
+    // SAFETY: plain system call, takes no pointers.
     unsafe {
         vitasdk_sys::scePowerSetArmClockFrequency(333);
         vitasdk_sys::scePowerSetGpuClockFrequency(111);
@@ -67,15 +70,18 @@ pub(crate) fn idle_clocks() {}
 /// Network, decoding and file work runs one step below the UI thread (the way
 /// VitaOS runs its image loader), so a burst of icon decodes cannot take the
 /// CPU from a frame that is about to be drawn.
+/// Valid VitaOS user thread priority range is 64..=191 (lower = higher priority; default is 160).
+/// 0x1000_0100 is a creation sentinel, not a base mask for sceKernelChangeThreadPriority.
+const BELOW_UI_PRIORITY: i32 = 176;
 #[cfg(target_os = "vita")]
-fn lower_background_priority() {
-    const BELOW_UI: i32 = 0x1000_0110;
+pub(crate) fn lower_background_priority() {
+    // SAFETY: plain system call; 0 means the calling thread.
     unsafe {
-        vitasdk_sys::sceKernelChangeThreadPriority(0, BELOW_UI);
+        vitasdk_sys::sceKernelChangeThreadPriority(0, BELOW_UI_PRIORITY);
     }
 }
 #[cfg(not(target_os = "vita"))]
-fn lower_background_priority() {}
+pub(crate) fn lower_background_priority() {}
 
 fn main() -> anyhow::Result<()> {
     #[cfg(target_os = "vita")]
@@ -90,6 +96,7 @@ fn main() -> anyhow::Result<()> {
 
 fn run() -> anyhow::Result<()> {
     boost_clocks();
+    install::log_boot("launched"); // starts the clock for the other marks
     #[cfg(target_os = "vita")]
     preload_ime_module();
     install::log_file(&format!(
@@ -113,12 +120,27 @@ fn run() -> anyhow::Result<()> {
     let _guard = runtime.enter();
     // Emulators expect their ROM folder to exist before the first launch, not before our first frame.
     runtime.spawn_blocking(|| {
+        // Home may show before the installed scan, which used to be what filled this in.
+        app::sysinfo::storage_fresh("ux0:");
         for console in &roms::ROM_CONSOLES {
             let _ = std::fs::create_dir_all(roms::storage_dir_for(console.code));
         }
+        install::purge_leftovers();
     });
+    data::settings::reset_bg_mode_once();
     install::log_file("boot: creating app");
     let app = App::new()?;
     install::log_file("boot: entering shell");
     shell::run(app)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BELOW_UI_PRIORITY;
+
+    #[test]
+    fn background_priority_is_valid_vita_user_priority_below_default() {
+        assert!((64..=191).contains(&BELOW_UI_PRIORITY));
+        assert!(BELOW_UI_PRIORITY > 160);
+    }
 }

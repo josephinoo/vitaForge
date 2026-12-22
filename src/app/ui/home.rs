@@ -18,7 +18,7 @@ pub(crate) fn current_slide() -> usize {
 }
 
 const BANNER: f32 = 124.0;
-const SLIDES: usize = 5;
+pub(crate) const SLIDES: usize = 5;
 const SLIDE_SECS: f64 = 6.0;
 const FADE_SECS: f64 = 0.6;
 /// How much the art drifts closer while its slide is up.

@@ -36,8 +36,11 @@ void sys_vstrncat(char* dst, size_t n, const char* format, ...);
 void pkg2zip_set_root_prefix(const char* prefix);
 void pkg2zip_close_all(void);
 
-/* Returns 0 on success, -1 on error. last error in pkg2zip_last_error(). */
-int pkg2zip_setjmp_begin(void);
+#include <setjmp.h>
+/* Call setjmp(pkg2zip_jmp) directly in the caller frame after pkg2zip_setjmp_prep();
+ * returning from a wrapper that calls setjmp is undefined behavior in C. */
+extern jmp_buf pkg2zip_jmp;
+void pkg2zip_setjmp_prep(void);
 void pkg2zip_setjmp_end(void);
 const char* pkg2zip_last_error(void);
 

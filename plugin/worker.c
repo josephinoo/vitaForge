@@ -348,13 +348,15 @@ static int verify_md5(const char *path)
 	int fd = plat_open(path, PLAT_R);
 	if (fd < 0) { plat_free(buf); return -1; }
 	md5_init(&m);
-	for (int n; (n = plat_read(fd, buf, MD5_BUF)) > 0;) {
+	int n;
+	while ((n = plat_read(fd, buf, MD5_BUF)) > 0) {
 		md5_update(&m, buf, (size_t)n);
 		plat_sleep_ms(4);
 		if (cancel_requested()) { plat_close(fd); plat_free(buf); return 2; }
 	}
 	plat_close(fd);
 	plat_free(buf);
+	if (n < 0) return -1;
 	md5_hex(&m, hex);
 	for (int i = 0; i < 32; i++) /* case-insensitive compare */
 		if ((hex[i] | 0x20) != (C.job.md5[i] | 0x20)) return 1;
@@ -446,7 +448,10 @@ static void run_job(void)
 			plat_log("dl_get start try", tries);
 			rc = dl_get(C.job.url, part, dl_cb, NULL, &http);
 			plat_log("dl_get rc", rc);
-			if (rc == DL_OK || rc == DL_E_HTTP || rc == DL_E_CANCEL || rc == DL_E_IO) break;
+			if (rc == DL_OK || rc == DL_E_HTTP || rc == DL_E_CANCEL) break;
+			/* a card error is retried too: standby invalidates the open .part. Unless the card is full. */
+			int64_t free_b = plat_free_space(C.job.dest);
+			if (rc == DL_E_IO && free_b >= 0 && free_b < 1048576) break;
 			/* Forward progress resets the retry budget so sleep/Wi-Fi blips on big files never give up early. */
 			if (C.st.downloaded > before) tries = 0;
 			else tries++;
@@ -474,6 +479,10 @@ static void run_job(void)
 	if (C.job.md5[0]) {
 		set(JS_VERIFYING, NULL);
 		int v = verify_md5(C.job.dest);
+		for (int t = 0; v < 0 && t < 3; t++) { /* a read error (standby) must not throw the download away */
+			plat_sleep_ms(2000);
+			v = verify_md5(C.job.dest);
+		}
 		if (v == 2) goto interrupted;
 		if (v) { plat_remove(C.job.dest); set(JS_FAILED, v < 0 ? "couldn't read the download" : "md5 mismatch: download is corrupt"); return; }
 	}

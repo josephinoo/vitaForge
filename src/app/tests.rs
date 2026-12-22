@@ -312,6 +312,26 @@ pub(crate) mod sort_tests {
         assert_eq!(state.apps[state.filtered_indices[0]].id, "2");
     }
 
+    #[test]
+    fn a_finished_scan_keeps_the_selected_app_in_the_library() {
+        let installed = crate::install::installed::InstalledIndex::new();
+        let app = |id: &str| AppEntry { titleid: format!("SCAN0000{id}"), ..entry(id, "vitadb", 0, 0, 0.0, "") };
+        let mut state = CatalogState::new(vec![app("1"), app("2")]);
+        state.tab = StoreTab::Library;
+        for app in &state.apps {
+            installed.mark_installed(&crate::install::installed::index_key(app));
+        }
+        state.reapply_install_filter(&installed);
+        assert_eq!(state.filtered_indices.len(), 2);
+        state.selected = 1;
+        state.scroll_reset = false;
+        let (kept, gone) = (state.selected_app_id().unwrap(), state.apps[state.filtered_indices[0]].clone());
+        installed.mark_removed(&crate::install::installed::index_key(&gone));
+        state.reapply_install_filter(&installed);
+        assert_eq!((state.selected, state.selected_app_id()), (0, Some(kept)));
+        assert!(!state.scroll_reset, "the list must not jump to the top");
+    }
+
 }
 
 mod precache_tests {

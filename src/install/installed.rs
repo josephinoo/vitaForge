@@ -121,6 +121,7 @@ pub(crate) fn format_ymd(unix_secs: u64) -> String {
 }
 #[derive(Clone)]
 pub struct InstalledIndex {
+    listed: Arc<AtomicBool>,
     generation: Arc<std::sync::atomic::AtomicU64>,
     states: Arc<Mutex<HashMap<String, InstallState>>>,
     scanned_at: Arc<Mutex<Option<Instant>>>,
@@ -195,6 +196,7 @@ impl InstalledIndex {
         };
         let counts = count_states(&cached_states);
         Self {
+            listed: Arc::new(AtomicBool::new(!cached_states.is_empty())),
             states: Arc::new(Mutex::new(cached_states)),
             scanned_at: Arc::new(Mutex::new(None)),
             scanning: Arc::new(AtomicBool::new(false)),
@@ -209,10 +211,6 @@ impl InstalledIndex {
     /// change with the same counts, and `updatable_count` kept a stale 0 (2026-12-08).
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
-    }
-    /// A full scan has finished since the last forced refresh (the loading screen waits on it).
-    pub fn scanned(&self) -> bool {
-        !self.scanning.load(Ordering::Acquire) && self.scanned_at.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
     fn set_counts(&self, states: &HashMap<String, InstallState>) {
         *self.counts.lock().unwrap_or_else(|e| e.into_inner()) = count_states(states);
@@ -275,6 +273,10 @@ impl InstalledIndex {
             ctx.request_repaint();
         });
         Some(InstalledVersionInfo::default())
+    }
+    /// Home can show: last session's states are loaded, or this scan has listed what is installed.
+    pub fn has_states(&self) -> bool {
+        self.listed.load(Ordering::Acquire)
     }
     pub fn is_scanning(&self) -> bool {
         self.scanning.load(Ordering::Acquire)
@@ -346,6 +348,9 @@ impl InstalledIndex {
         true
     }
     fn publish_themes(&self, themes: &[AppEntry]) {
+        if themes.is_empty() {
+            return; // not loaded yet: they check themselves in add_themes
+        }
         let found: Vec<(String, InstallState)> = themes
             .iter()
             .map(|t| (index_key(t), super::theme::state(t)))
@@ -363,23 +368,30 @@ impl InstalledIndex {
     }
     /// Themes that just arrived (a new page): check only those, without a full rescan.
     pub fn add_themes(&self, themes: &[AppEntry]) {
-        let found: Vec<(String, InstallState)> = themes
-            .iter()
-            .map(|t| (index_key(t), super::theme::state(t)))
-            .filter(|(_, s)| *s != InstallState::Absent)
-            .collect();
-        if found.is_empty() {
+        let found: Vec<(String, InstallState)> = themes.iter().map(|t| (index_key(t), super::theme::state(t))).collect();
+        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let mut changed = false;
+        for (key, state) in found {
+            let old = if state == InstallState::Absent { states.remove(&key) } else { states.insert(key, state) };
+            changed |= old.unwrap_or(InstallState::Absent) != state;
+        }
+        if !changed {
             return;
         }
-        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        states.extend(found);
         self.set_counts(&states);
         save_installed_cache(&states);
     }
-    fn publish(&self, found: HashMap<String, InstallState>, authoritative: bool) {
+    fn publish(&self, mut found: HashMap<String, InstallState>, authoritative: bool) {
         let snapshot = {
             let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
             if authoritative {
+                // The listing only knows "installed": what was outdated stays so until its hash is checked,
+                // or every pending update would vanish from the screen for the length of the scan.
+                for (key, state) in &mut found {
+                    if states.get(key) == Some(&InstallState::Outdated) {
+                        *state = InstallState::Outdated;
+                    }
+                }
                 // The folder scan knows nothing about plugins: keep what the registry said.
                 states.retain(|key, _| key.starts_with(PLUGIN_KEY_PREFIX) || key.starts_with(THEME_KEY_PREFIX));
                 states.extend(found);
@@ -389,6 +401,7 @@ impl InstalledIndex {
             self.set_counts(&states);
             states.clone()
         };
+        self.listed.store(true, Ordering::Release);
         save_installed_cache(&snapshot);
     }
     pub fn mark_removed(&self, key: &str) {
@@ -440,6 +453,7 @@ impl InstalledIndex {
         if key.is_empty() {
             return;
         }
+        self.version_cache.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         states.insert(key.to_owned(), InstallState::Installed);
         self.set_counts(&states);
@@ -670,6 +684,7 @@ fn scan(
             _ => "asked",
         }
     ));
+    from_ledger.retain(|key, _| !found.contains_key(key)); // already published above
     if !from_ledger.is_empty() {
         publish(from_ledger, false);
     }
@@ -853,6 +868,7 @@ pub mod vita_fs {
             return Err(-1);
         };
         let mut names = Vec::new();
+        // SAFETY: `path` is a live C string, SceIoDirent is plain data so zeroes are valid, and `fd` is open until sceIoDclose.
         unsafe {
             let fd = vitasdk_sys::sceIoDopen(path.as_ptr());
             if fd < 0 {
@@ -879,19 +895,23 @@ pub mod vita_fs {
         let Ok(path) = CString::new(path) else {
             return -1;
         };
+        // SAFETY: SceIoStat is plain integers, so all zeroes is valid.
         let mut stat: vitasdk_sys::SceIoStat = unsafe { std::mem::zeroed() };
+        // SAFETY: `path` is a live C string and `stat` is only written to.
         unsafe { vitasdk_sys::sceIoGetstat(path.as_ptr(), &mut stat) }
     }
     pub fn mkdir(path: &str, mode: i32) -> i32 {
         let Ok(path) = CString::new(path) else {
             return -1;
         };
+        // SAFETY: `path` is a live C string.
         unsafe { vitasdk_sys::sceIoMkdir(path.as_ptr(), mode as vitasdk_sys::SceMode) }
     }
     pub fn rmdir(path: &str) -> i32 {
         let Ok(path) = CString::new(path) else {
             return -1;
         };
+        // SAFETY: `path` is a live C string.
         unsafe { vitasdk_sys::sceIoRmdir(path.as_ptr()) }
     }
     fn name_of(dirent: &vitasdk_sys::SceIoDirent) -> String {
@@ -1085,6 +1105,19 @@ mod tests {
     }
     use std::collections::HashMap;
     #[test]
+    fn a_pending_update_survives_the_listing_until_its_hash_is_checked() {
+        let index = super::InstalledIndex::new();
+        let one = |state| HashMap::from([("a".to_owned(), state)]);
+        index.publish(one(InstallState::Outdated), false);
+        index.publish(one(InstallState::Installed), true); // the listing
+        assert_eq!(index.state_by_key("a"), InstallState::Outdated);
+        assert!(index.has_states());
+        index.publish(one(InstallState::Installed), false); // the hash check
+        assert_eq!(index.state_by_key("a"), InstallState::Installed);
+        index.publish(HashMap::new(), true); // uninstalled
+        assert_eq!(index.state_by_key("a"), InstallState::Absent);
+    }
+    #[test]
     fn generation_moves_even_when_the_totals_do_not() {
         let index = super::InstalledIndex::new();
         let g0 = index.generation();
@@ -1095,15 +1128,6 @@ mod tests {
         index.publish(HashMap::from([("b".to_owned(), InstallState::Outdated)]), true);
         assert_eq!(index.counts(), c1, "same totals");
         assert!(index.generation() > g1, "but a new generation");
-    }
-    #[test]
-    fn scanned_is_false_until_a_scan_finishes() {
-        let index = super::InstalledIndex::new();
-        assert!(!index.scanned());
-        *index.scanned_at.lock().unwrap() = Some(std::time::Instant::now());
-        assert!(index.scanned());
-        index.scanning.store(true, std::sync::atomic::Ordering::Release);
-        assert!(!index.scanned(), "a rescan in flight");
     }
     #[test]
     fn resolve_version_prefers_newer_sfo_in_same_format() {
@@ -1306,5 +1330,22 @@ mod clash_tests {
         assert_eq!(super::clash_name("Alpha", &a, &apps), None);
         assert_eq!(super::clash_name("Unknown", &b, &apps), None);
         assert_eq!(super::clash_name("", &b, &apps), None);
+    }
+
+    #[test]
+    fn mark_installed_evicts_cached_version() {
+        let idx = super::InstalledIndex::new();
+        idx.version_cache
+            .lock()
+            .unwrap()
+            .insert(
+                "TESTKEY01".into(),
+                super::InstalledVersionInfo {
+                    app_ver: Some("1.0.0".into()),
+                    installed_at: None,
+                },
+            );
+        idx.mark_installed("TESTKEY01");
+        assert!(!idx.version_cache.lock().unwrap().contains_key("TESTKEY01"));
     }
 }

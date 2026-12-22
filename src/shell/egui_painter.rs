@@ -461,6 +461,7 @@ impl SdlEguiPainter {
             if self.hero_free_pool.len() < HERO_FREE_POOL_CAP {
                 self.hero_free_pool.push(texture);
             } else {
+                // SAFETY: owned here and already out of the texture map; the canvas it came from outlives the painter.
                 unsafe { texture.destroy() };
             }
             self.defer_or_give_up(texture_id, size, None, pixels, 0);
@@ -532,6 +533,7 @@ impl SdlEguiPainter {
             if self.icon_free_pool.len() < ICON_FREE_POOL_CAP {
                 self.icon_free_pool.push(texture);
             } else {
+                // SAFETY: owned here and already out of the texture map; the canvas it came from outlives the painter.
                 unsafe { texture.destroy() };
             }
             self.defer_or_give_up(texture_id, size, None, pixels, 0);
@@ -556,6 +558,7 @@ impl SdlEguiPainter {
             .collect();
         for id in &stale {
             if let Some(texture) = self.textures.remove(id) {
+                // SAFETY: owned here and already out of the texture map; the canvas it came from outlives the painter.
                 unsafe { texture.texture.destroy() };
             }
         }
@@ -566,6 +569,7 @@ impl SdlEguiPainter {
     fn release_pools(&mut self) -> usize {
         let freed = self.icon_free_pool.len() + self.hero_free_pool.len();
         for texture in self.icon_free_pool.drain(..) {
+            // SAFETY: owned here and already out of the texture map; the canvas it came from outlives the painter.
             unsafe { texture.destroy() };
         }
         for texture in self.hero_free_pool.drain(..) {
@@ -586,6 +590,7 @@ impl SdlEguiPainter {
         {
             self.hero_free_pool.push(texture);
         } else {
+            // SAFETY: owned here and already out of the texture map; the canvas it came from outlives the painter.
             unsafe { texture.destroy() };
         }
     }
@@ -725,6 +730,7 @@ impl SdlEguiPainter {
                 width * 4,
             ) {
                 eprintln!("couldn't upload a texture, will retry: {err}");
+                // SAFETY: owned here and already out of the texture map; the canvas it came from outlives the painter.
                 unsafe { texture.destroy() };
                 self.defer_or_give_up(texture_id, size, pos, pixels, attempts);
                 return;
@@ -736,6 +742,7 @@ impl SdlEguiPainter {
                     uv_scale: egui::vec2(1.0, 1.0),
                 },
             ) {
+                // SAFETY: owned here and already out of the texture map; the canvas it came from outlives the painter.
                 unsafe { previous.texture.destroy() };
             }
             return;
@@ -759,6 +766,7 @@ impl SdlEguiPainter {
     fn fill_sdl_rgba(image: &egui::ImageData, out: &mut Vec<u8>) {
         match image {
             egui::ImageData::Color(image) => {
+                // SAFETY: Color32 is repr(C) over four bytes, so the pixels read as 4 * len bytes; the slice dies before `image`.
                 let bytes: &[u8] = unsafe {
                     std::slice::from_raw_parts(
                         image.pixels.as_ptr() as *const u8,
@@ -832,6 +840,7 @@ impl SdlEguiPainter {
 impl Drop for SdlEguiPainter {
     fn drop(&mut self) {
         for (_, texture) in self.textures.drain() {
+            // SAFETY: owned here and already out of the texture map; the canvas it came from outlives the painter.
             unsafe { texture.texture.destroy() };
         }
         for texture in self.icon_free_pool.drain(..) {

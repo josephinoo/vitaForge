@@ -8,6 +8,7 @@ pub mod home;
 pub mod loading;
 pub mod news;
 pub mod roms;
+pub mod send;
 pub mod settings;
 pub mod sidebar;
 pub mod theme;
@@ -116,36 +117,38 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
                 });
             let mut commands = detail_screen(
                 ctx,
-                &app.icons,
-                &app.installed,
-                app.lang,
-                entry,
-                progress.as_ref(),
-                foreground,
-                app.cancel_armed(),
-                *scroll_delta,
-                comments,
-                *comments_loaded,
-                app.verification.as_ref().filter(|(id, _)| *id == entry.id).map(|(_, v)| v),
-                *comment_entry_requested,
-                *lightbox,
-                *data_prompt,
-                *data_language,
-                *data_step,
-                *uninstall_prompt,
-                clash_prompt.is_some() || app.downloads_modal,
-                app.report_notice.as_deref(),
-                &previous.apps,
-                app.install
+                detail::DetailScreen {
+                    icons: &app.icons,
+                    installed: &app.installed,
+                    lang: app.lang,
+                    entry,
+                    install: progress.as_ref(),
+                    install_modal: foreground,
+                    cancel_armed: app.cancel_armed(),
+                    scroll_delta: *scroll_delta,
+                    comments,
+                    comments_loaded: *comments_loaded,
+                    verification: app.verification.as_ref().filter(|(id, _)| *id == entry.id).map(|(_, v)| v),
+                    comment_entry_requested: *comment_entry_requested,
+                    lightbox: *lightbox,
+                    data_prompt: *data_prompt,
+                    data_language: *data_language,
+                    data_step: *data_step,
+                    uninstall_prompt: *uninstall_prompt,
+                    other_modal: clash_prompt.is_some() || app.downloads_modal,
+                    report_notice: app.report_notice.as_deref(),
+                    apps: &previous.apps,
+                    dep_job: app.install
                     .as_ref()
                     .filter(|job| job.app_id != entry.id)
                     .map(|job| (job.app_id.as_str(), &job.progress)),
-                *detail_focus,
-                *verified_tab,
-                app.report_modal,
-                app.report_choice,
-                app.verify_modal.as_ref(),
-                app.is_dimmed(),
+                    detail_focus: *detail_focus,
+                    verified_tab: *verified_tab,
+                    report_modal: app.report_modal,
+                    report_choice: app.report_choice,
+                    verify_modal: app.verify_modal.as_ref(),
+                    dimmed: app.is_dimmed(),
+                },
             );
             if let Some(other) = clash_prompt {
                 detail::clash_modal(ctx, app.lang, other, &mut commands);
@@ -200,6 +203,9 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
         let current = app.install.as_ref().map_or("", |job| job.title.as_str());
         queue_prompt_modal(ctx, app.lang, &entry.name, current, &mut commands);
     }
+    if let Some(count) = app.update_all_prompt {
+        update_all_modal(ctx, app.lang, count, &mut commands);
+    }
     if let Some(view) = app.news_view {
         news::news_modal(ctx, app.lang, &app.news, &app.news_seen.read, view, &mut commands);
     }
@@ -212,6 +218,9 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
     }
     if app.bg_plugin_prompt.is_some() {
         bg_plugin_modal(ctx, app.lang, crate::install::bg_plugin::status(), &mut commands);
+    }
+    if let Some(job) = &app.send_job {
+        send::modal(ctx, app.lang, job, &mut commands);
     }
     app.icons.maintain(ctx);
     if app.icons.rate_limited_for().is_some() {
@@ -257,6 +266,30 @@ fn shown_progress(job: &crate::app::InstallJob) -> &crate::install::Progress {
     } else {
         &job.progress
     }
+}
+
+/// "Update all" pressed: nothing starts until ✕.
+fn update_all_modal(ctx: &egui::Context, lang: Language, count: usize, commands: &mut Vec<AppCommand>) {
+    use crate::input::InputCommand;
+    news::scrim(ctx, "update_all_scrim", commands);
+    news::card(ctx, "update_all_prompt", pal().accent, 380.0, |ui| {
+        ui.vertical_centered(|ui| {
+            ui.label(egui::RichText::new(lang.tr("update-all-ask-title")).size(theme::FONT_LARGE).strong().color(pal().text));
+            ui.add_space(8.0);
+            let body = lang.tr_args("update-all-ask-body", &[("count", &count.to_string())]);
+            ui.label(egui::RichText::new(body).size(FONT_BODY).color(pal().text_dim));
+            ui.add_space(18.0);
+            crate::app::ui::widgets::centered_row(ui, |ui| {
+                if self::detail::prompt_chip(ui, Glyph::Cross, lang.update(), true) {
+                    commands.push(AppCommand::Input(InputCommand::Confirm));
+                }
+                ui.add_space(10.0);
+                if self::detail::prompt_chip(ui, Glyph::Circle, lang.cancel_btn(), false) {
+                    commands.push(AppCommand::Input(InputCommand::Back));
+                }
+            });
+        });
+    });
 }
 
 /// Install pressed while another runs: queue it (✕), put it first (△) or drop it (○).
@@ -537,48 +570,50 @@ fn catalog_view(
     };
     catalog_screen(
         ctx,
-        &app.icons,
-        &app.installed,
-        app.lang,
-        &catalog.apps,
-        &catalog.filtered_indices,
-        &catalog.search_query,
-        catalog.search_requested,
-        catalog.category_filter,
-        catalog.content_type_group,
-        catalog.favorites_filter,
-        catalog.genre_filter.as_deref(),
-        catalog.sort_order,
-        catalog.sort_direction,
-        catalog
+        CatalogScreen {
+            icons: &app.icons,
+            installed: &app.installed,
+            lang: app.lang,
+            apps: &catalog.apps,
+            filtered_indices: &catalog.filtered_indices,
+            search_query: &catalog.search_query,
+            search_active: catalog.search_requested,
+            category_filter: catalog.category_filter,
+            content_type_group: catalog.content_type_group,
+            favorites_filter: catalog.favorites_filter,
+            genre_filter: catalog.genre_filter.as_deref(),
+            sort_order: catalog.sort_order,
+            sort_direction: catalog.sort_direction,
+            selected: catalog
             .selection_active
             .then_some(catalog.selected)
             .filter(|_| catalog.focus_pane == crate::app::FocusPane::Grid),
-        catalog.scroll_to_selected,
-        catalog.scroll_reset,
-        &catalog.group_category_counts,
-        catalog.group_total,
-        &catalog.genre_counts,
-        catalog.tab,
-        catalog.shows_sidebar(),
-        catalog.focus_pane == crate::app::FocusPane::Sidebar,
-        match catalog.focus_pane {
+            scroll_to_selected: catalog.scroll_to_selected,
+            scroll_reset: catalog.scroll_reset,
+            category_counts: &catalog.group_category_counts,
+            group_total: catalog.group_total,
+            genre_counts: &catalog.genre_counts,
+            tab: catalog.tab,
+            show_sidebar: catalog.shows_sidebar(),
+            sidebar_focus: catalog.focus_pane == crate::app::FocusPane::Sidebar,
+            home_focus: match catalog.focus_pane {
             crate::app::FocusPane::HomeLead(lead) => Some(lead),
             _ => None,
         },
-        catalog.sidebar_cursor,
-        &update_all,
-        matches!(app.state, crate::app::AppState::Settings { .. }),
-        match &app.state {
+            sidebar_cursor: catalog.sidebar_cursor,
+            update_all: &update_all,
+            settings_open: matches!(app.state, crate::app::AppState::Settings { .. }),
+            settings_level: match &app.state {
             crate::app::AppState::Settings { nav, .. } if nav.sub.is_some() || nav.moving => SettingsLevel::SubPage,
             crate::app::AppState::Settings { nav, .. } if nav.rail => SettingsLevel::Rail,
             _ => SettingsLevel::Rows,
         },
-        app.self_update_prompt,
-        app.filter_picker.is_some(),
-        app.roms.view(),
-        app.app_jobs(),
-        (!app.news.is_empty()).then(|| app.unread_news()),
+            self_update_prompt: app.self_update_prompt,
+            picking: app.filter_picker.is_some(),
+            roms_view_data: app.roms.view(),
+            app_jobs: app.app_jobs(),
+            news_unread: (!app.news.is_empty()).then(|| app.unread_news()),
+        },
     )
 }
 
@@ -590,42 +625,51 @@ enum SettingsLevel {
     SubPage,
 }
 
-fn catalog_screen(
-    ctx: &egui::Context,
-    icons: &IconCache,
-    installed: &InstalledIndex,
+/// What the catalog page draws this frame.
+struct CatalogScreen<'a> {
+    icons: &'a IconCache,
+    installed: &'a InstalledIndex,
     lang: Language,
-    apps: &[crate::data::AppEntry],
-    filtered_indices: &[usize],
-    search_query: &str,
+    apps: &'a [crate::data::AppEntry],
+    filtered_indices: &'a [usize],
+    search_query: &'a str,
     search_active: bool,
     category_filter: Option<Category>,
     content_type_group: ContentTypeGroup,
     favorites_filter: bool,
-    genre_filter: Option<&str>,
+    genre_filter: Option<&'a str>,
     sort_order: SortOrder,
     sort_direction: crate::data::SortDirection,
     selected: Option<usize>,
     scroll_to_selected: bool,
     scroll_reset: bool,
-    category_counts: &[(Category, usize)],
+    category_counts: &'a [(Category, usize)],
     group_total: usize,
-    genre_counts: &[(String, usize)],
+    genre_counts: &'a [(String, usize)],
     tab: StoreTab,
     show_sidebar: bool,
     sidebar_focus: bool,
     home_focus: Option<crate::app::HomeLeadFocus>,
     sidebar_cursor: usize,
-    update_all: &UpdateAllUi,
+    update_all: &'a UpdateAllUi,
     settings_open: bool,
     settings_level: SettingsLevel,
     self_update_prompt: bool,
     picking: bool,
-    roms_view_data: self::roms::RomsView<'_>,
+    roms_view_data: self::roms::RomsView<'a>,
     app_jobs: Option<(usize, Option<f32>)>,
-    // None: nothing published in this language; Some(unread)
+    /// None: nothing published in this language; Some(unread)
     news_unread: Option<usize>,
-) -> Vec<AppCommand> {
+}
+
+fn catalog_screen(ctx: &egui::Context, view: CatalogScreen<'_>) -> Vec<AppCommand> {
+    let CatalogScreen {
+        icons, installed, lang, apps, filtered_indices, search_query, search_active, category_filter,
+        content_type_group, favorites_filter, genre_filter, sort_order, sort_direction, selected,
+        scroll_to_selected, scroll_reset, category_counts, group_total, genre_counts, tab, show_sidebar,
+        sidebar_focus, home_focus, sidebar_cursor, update_all, settings_open, settings_level,
+        self_update_prompt, picking, roms_view_data, app_jobs, news_unread,
+    } = view;
     let mut commands = Vec::new();
     let update_all_hint = match update_all {
         UpdateAllUi::Available(count) if tab == StoreTab::Updates => lang.update_all(*count),
@@ -946,4 +990,31 @@ fn update_all_bar(ui: &mut egui::Ui, lang: Language, update_all: &UpdateAllUi, l
         }
     });
     ui.add_space(8.0);
+}
+
+#[cfg(test)]
+mod update_all_tests {
+    use crate::input::{AppCommand, InputCommand};
+
+    #[test]
+    fn tapping_outside_the_question_says_no_and_only_cross_says_yes() {
+        let ctx = egui::Context::default();
+        super::apply_theme(&ctx);
+        let at = egui::pos2(5.0, 5.0);
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let mut commands = Vec::new();
+        for events in [vec![], vec![egui::Event::PointerMoved(at)], vec![button(true)], vec![button(false)]] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(738.0, 418.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| super::update_all_modal(ctx, crate::app::Language::English, 3, &mut commands));
+        }
+        let answers: Vec<_> = commands.iter().map(crate::app::update_all_answer).collect();
+        assert_eq!(answers, [Some(false)]);
+        assert_eq!(crate::app::update_all_answer(&AppCommand::Input(InputCommand::Confirm)), Some(true));
+        // pressing the button that opened it again must not start the batch
+        assert_eq!(crate::app::update_all_answer(&AppCommand::UpdateAll), None);
+    }
 }

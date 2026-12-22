@@ -30,7 +30,7 @@ void pkg2zip_close_all(void)
     }
 }
 static char g_last_error[512];
-static jmp_buf g_jmp;
+jmp_buf pkg2zip_jmp;
 static int g_jmp_ready = 0;
 static uint64_t g_progress_size;
 static uint32_t g_progress_next;
@@ -48,11 +48,10 @@ void pkg2zip_set_root_prefix(const char* prefix)
     g_prefix[sizeof(g_prefix) - 1] = 0;
 }
 
-int pkg2zip_setjmp_begin(void)
+void pkg2zip_setjmp_prep(void)
 {
     g_jmp_ready = 1;
     g_last_error[0] = 0;
-    return setjmp(g_jmp);
 }
 
 void pkg2zip_setjmp_end(void)
@@ -96,7 +95,7 @@ void sys_error(const char* msg, ...)
     va_end(arg);
     sceClibPrintf("[pkg2zip] ERROR: %s", g_last_error);
     if (g_jmp_ready) {
-        longjmp(g_jmp, 1);
+        longjmp(pkg2zip_jmp, 1);
     }
     abort();
 }
