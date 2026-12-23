@@ -421,3 +421,15 @@ mod home_tests {
         }
     }
 }
+
+#[test]
+fn the_splash_waits_for_everything_but_never_forever() {
+    let secs = std::time::Duration::from_secs;
+    assert!(home_ready(secs(1), false, true, true, true));
+    assert!(!home_ready(secs(5), true, true, true, true), "still scanning");
+    assert!(!home_ready(secs(5), false, true, false, true), "catalog not checked yet");
+    assert!(!home_ready(secs(5), false, true, true, false), "themes on their way");
+    assert!(home_ready(secs(10), false, true, true, false), "the themes site is down");
+    assert!(home_ready(secs(1), false, false, false, false), "offline: nothing to wait for");
+    assert!(home_ready(secs(30), true, true, false, false), "the limit wins");
+}

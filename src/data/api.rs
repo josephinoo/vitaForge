@@ -736,6 +736,13 @@ pub async fn fetch_newer_catalog(have: &CatalogVersionInfo) -> anyhow::Result<Op
     fetch_snapshot(remote).await.map(Some)
 }
 
+/// Whether the catalog on the card needs no download: it is the server's, or the server can't be asked.
+pub async fn saved_catalog_is_current() -> bool {
+    let saved = tokio::task::spawn_blocking(load_cached_version_blocking).await.unwrap_or(None);
+    let Some(saved) = saved else { return false };
+    fetch_remote_version_with_retry().await.map_or(true, |remote| !needs_download(&saved, &remote))
+}
+
 fn needs_download(have: &CatalogVersionInfo, remote: &CatalogVersionInfo) -> bool {
     (have.version, have.total_apps) != (remote.version, remote.total_apps)
 }

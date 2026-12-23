@@ -33,8 +33,16 @@ pub(super) fn tile_art_url(app: &AppEntry) -> Option<&str> {
 }
 
 const MAX_PRECACHE_PER_LAUNCH: usize = 150;
-/// Home never waits longer than this for the first installed scan.
-const PENDING_SCAN_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
+/// The splash stays up until everything Home lists is in; a slow network can't hold it past this.
+const BOOT_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Themes come from another site, which may be down: the splash gives them less.
+const BOOT_THEMES_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Whether Home can replace the splash. Swapping 8000+ entries or adding the themes under a visible
+/// Home froze it for up to 2 s, so the catalog check, the scan and the themes finish first.
+fn home_ready(waited: std::time::Duration, scanning: bool, online: bool, catalog_checked: bool, themes_in: bool) -> bool {
+    let network_done = catalog_checked && (themes_in || waited >= BOOT_THEMES_LIMIT);
+    waited >= BOOT_WAIT_LIMIT || (!scanning && (network_done || !online))
+}
 const CATALOG_REFRESH_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
 const CATALOG_RETRY_EMPTY_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
 fn precache_art_urls(apps: &[AppEntry]) -> Vec<String> {
@@ -179,7 +187,9 @@ pub struct App {
     themes_reorder: bool,
     themes_sort: data::psvt::Sort,
     load_started_at: std::time::Instant,
-    /// The catalog is ready but Home waits for the first installed scan, so its counts appear complete.
+    /// The memory holds an older catalog than the card: the next refresh reads it all again.
+    catalog_stale: bool,
+    /// The saved catalog is read, but Home waits for the rest (see `home_ready`).
     pub pending_catalog: Option<(CatalogState, std::time::Instant)>,
     self_update_rx: Option<oneshot::Receiver<SelfUpdateInfo>>,
     comments_rx: Option<oneshot::Receiver<(String, Vec<data::api::Comment>)>>,
@@ -372,15 +382,9 @@ fn spawn_boot_catalog() -> (oneshot::Receiver<Vec<AppEntry>>, oneshot::Receiver<
 const AFTER_HOME: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl App {
-    /// Themes, news and the store's own update: nothing on the first screen needs them, so they don't
+    /// News and the store's own update: nothing on the first screen needs them, so they don't
     /// compete with it for the Wi-Fi and the CPU.
     fn start_after_home(&mut self) {
-        // Themes are a bonus from another site: they join when they arrive (see page_themes).
-        let (tx, rx) = oneshot::channel();
-        self.themes_rx = Some(rx);
-        tokio::spawn(async move {
-            let _ = tx.send(Some(data::psvt::fetch().await));
-        });
         self.news_rx = Some(spawn_news());
         let (tx, rx) = oneshot::channel();
         self.self_update_rx = Some(rx);
@@ -423,6 +427,7 @@ impl App {
             themes_reorder: false,
             themes_sort: data::psvt::Sort::default(),
             load_started_at: std::time::Instant::now(),
+            catalog_stale: false,
             pending_catalog: None,
             self_update_rx: None,
             comments_rx: None,
@@ -509,9 +514,14 @@ impl App {
             roms: RomsUiState::new(),
         })
     }
-    fn spawn_catalog_fetch(&mut self) {
+    /// `if_newer`: only a small version request when the saved catalog is still the server's.
+    fn spawn_catalog_fetch(&mut self, if_newer: bool) {
         let (tx, rx) = oneshot::channel();
         tokio::spawn(async move {
+            if if_newer && data::api::saved_catalog_is_current().await {
+                let _ = tx.send(CatalogSource::Unchanged { checked: true });
+                return;
+            }
             let result = match data::source::fetch_live().await {
                 Ok(apps) if !apps.is_empty() => CatalogSource::Live(apps),
                 Ok(_) => CatalogSource::Failed,
@@ -525,6 +535,11 @@ impl App {
         });
         self.load_rx = Some(rx);
         self.load_started_at = std::time::Instant::now();
+    }
+    /// Which of these themes are installed: two file opens each, so not on the UI thread.
+    fn check_themes(&self, themes: Vec<AppEntry>) {
+        let installed = self.installed.clone();
+        tokio::task::spawn_blocking(move || installed.add_themes(&themes));
     }
     /// Scrolling toward the end of the Themes tab pulls the next psvt.ovh page.
     fn page_themes(&mut self, ctx: &egui::Context) {
@@ -550,8 +565,8 @@ impl App {
                     // A page or search results: append only what's new; no catalog-wide rescan.
                     catalog.append_themes(themes)
                 };
-                self.installed.add_themes(&fresh);
                 self.icons.precache_background(precache_art_urls(&fresh));
+                self.check_themes(fresh);
                 ctx.request_repaint();
             }
         }
@@ -703,8 +718,22 @@ impl App {
         }
         self.icons.publish_completed(ctx);
         self.roms.poll();
+        if let (Some(rx), Some((catalog, _))) = (&mut self.themes_rx, &mut self.pending_catalog)
+            && let Ok(themes) = rx.try_recv()
+        {
+            self.themes_rx = None;
+            let fresh = catalog.append_themes(themes.unwrap_or_default());
+            self.icons.precache_background(precache_art_urls(&fresh));
+            self.check_themes(fresh);
+        }
         if let Some((_, since)) = &self.pending_catalog
-            && (self.installed.has_states() || !self.installed.is_scanning() || since.elapsed() >= PENDING_SCAN_LIMIT)
+            && home_ready(
+                since.elapsed(),
+                self.installed.is_scanning(),
+                crate::net::is_online(),
+                self.load_rx.is_none(),
+                self.themes_rx.is_none(),
+            )
             && matches!(self.state, AppState::Loading)
         {
             let (catalog, _) = self.pending_catalog.take().expect("checked above");
@@ -962,7 +991,9 @@ impl App {
             && std::time::Instant::now() >= self.refresh_due_at
         {
             self.refresh_due_at = std::time::Instant::now() + CATALOG_REFRESH_EVERY;
-            self.spawn_catalog_fetch();
+            // Reading 8000+ unchanged entries again just to compare them froze Home every 10 minutes.
+            let stale = std::mem::take(&mut self.catalog_stale);
+            self.spawn_catalog_fetch(!stale && !matches!(&self.state, AppState::Catalog(c) if c.apps.is_empty()));
         }
         if matches!(self.state, AppState::Loading)
             && self.pending_catalog.is_none()
@@ -982,10 +1013,12 @@ impl App {
             Ok(CatalogSource::Unchanged { checked }) => {
                 self.load_rx = None;
                 self.scanned_saved &= !checked;
+                self.catalog_stale |= !checked;
             }
             Ok(CatalogSource::Live(mut apps)) => {
                 self.load_rx = None;
                 if self.install_busy() {
+                    self.catalog_stale = true;
                     self.refresh_due_at = std::time::Instant::now() + std::time::Duration::from_secs(30);
                 } else {
                     // The boot fetch comes without themes: keep the ones already loaded.
@@ -1056,7 +1089,6 @@ impl App {
         }
         Ok(())
     }
-    /// Starts the installed scan and keeps the splash up until it ends (see `pending_catalog`).
     fn maybe_offer_bg_plugin(&mut self, ctx: &egui::Context) {
         use crate::data::settings::BackgroundDownloadMode;
         use crate::install::bg_plugin::{self, PluginStatus};
@@ -1085,10 +1117,18 @@ impl App {
             ctx.request_repaint();
         }
     }
+    /// Starts the installed scan and the themes, and keeps the splash up until they end (see `home_ready`).
     fn hold_for_scan(&mut self, ctx: &egui::Context, catalog: CatalogState) {
         self.installed.force_refresh(ctx, &catalog.apps);
         // This scan is the boot scan: don't run a second one once Home shows.
         self.needs_installed_rescan = false;
+        if self.pending_catalog.is_none() {
+            let (tx, rx) = oneshot::channel();
+            self.themes_rx = Some(rx);
+            tokio::spawn(async move {
+                let _ = tx.send(Some(data::psvt::fetch().await));
+            });
+        }
         let since = self.pending_catalog.take().map_or_else(std::time::Instant::now, |(_, at)| at);
         self.pending_catalog = Some((catalog, since));
         ctx.request_repaint();
@@ -2631,7 +2671,7 @@ impl App {
             }
             AppCommand::ClearCatalogCache => {
                 let _ = data::cache_manager::clear_catalog_cache();
-                self.spawn_catalog_fetch();
+                self.spawn_catalog_fetch(false);
                 self.refresh_cache_stats();
                 self.cache_notice = Some(self.lang.settings_cleared_catalog().to_owned());
             }
@@ -2644,7 +2684,7 @@ impl App {
                 let freed = data::cache_manager::purge_all_cache();
                 self.icons.clear_disk_index();
                 self.icons_need_clear = true;
-                self.spawn_catalog_fetch();
+                self.spawn_catalog_fetch(false);
                 self.refresh_cache_stats();
                 self.cache_notice =
                     Some(self.lang.settings_purged_all(&data::cache_manager::format_bytes(freed)));
