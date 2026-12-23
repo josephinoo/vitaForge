@@ -11,8 +11,11 @@
 #include <time.h>
 #include <unistd.h>
 
+/* PLAT_DEEP=<text>: creating a path that contains it fails as a too deep one does on the Vita */
+static int refused(const char *p) { const char *e = getenv("PLAT_DEEP"); return e && strstr(p, e); }
 int plat_open(const char *p, int m)
 {
+	if (m != PLAT_R && refused(p)) return PLAT_EINVAL;
 	int fl = m == PLAT_R ? O_RDONLY : m == PLAT_W ? O_WRONLY | O_CREAT | O_TRUNC
 	       : m == PLAT_WX ? O_WRONLY | O_CREAT | O_EXCL : O_WRONLY | O_CREAT | O_APPEND;
 	int fd = open(p, fl, 0644);

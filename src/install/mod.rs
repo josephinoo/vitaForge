@@ -25,7 +25,10 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{oneshot, watch};
 const WORK_DIR: &str = "ux0:data/vitaforge";
 const TEMP_VPK: &str = "ux0:data/vitaforge/tmp.vpk";
-const EXTRACT_DIR: &str = "ux0:data/vitaforge/vpk_install";
+/// As shallow as ux0:app/<id>, where the promoter moves it: see [`too_deep`].
+const EXTRACT_DIR: &str = "ux0:data/vitaforge_vpk";
+/// Where 0.1.22 and older unpacked a VPK.
+const LEGACY_EXTRACT_DIR: &str = "ux0:data/vitaforge/vpk_install";
 /// Pre-per-game single slot; removed on sight so it can't eat 3 GB forever.
 const LEGACY_TEMP_DATA: &str = "ux0:data/vitaforge/tmp_data.zip";
 /// Each game's data download lives in its own folder, so starting another
@@ -292,6 +295,29 @@ pub fn log_file(msg: &str) {
 pub(crate) fn ensure_dir(path: impl AsRef<Path>) -> std::io::Result<()> {
     let path = path.as_ref();
     accept_existing(path, std::fs::create_dir_all(path))
+}
+/// The Vita refuses (EINVAL) any file under 10 or more folders, and no game could open it there
+/// either. Data zips carry a few such leftovers (Mono's Compat.browser), and one used to fail the
+/// whole install (report 363). ENOENT: its folder was refused first.
+fn too_deep(path: &Path, err: &std::io::Error) -> bool {
+    const EINVAL: i32 = 22;
+    path.components().count() > 10
+        && (err.raw_os_error() == Some(EINVAL) || err.kind() == std::io::ErrorKind::NotFound)
+}
+/// [`ensure_dir`] for a zip's folders: one the Vita can't hold is left out.
+fn ensure_zip_dir(path: &Path) -> std::io::Result<()> {
+    ensure_dir(path).or_else(|err| if too_deep(path, &err) { Ok(()) } else { Err(err) })
+}
+/// Creates a zip's file, or None when it sits too deep for the Vita.
+fn create_zip_file(path: &Path) -> Result<Option<std::fs::File>> {
+    match std::fs::File::create(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(err) if too_deep(path, &err) => {
+            log_file(&format!("skipped {}: too many folders deep for the Vita", path.display()));
+            Ok(None)
+        }
+        Err(err) => Err(err).with_context(|| format!("couldn't write {}", path.display())),
+    }
 }
 fn accept_existing(path: &Path, made: std::io::Result<()>) -> std::io::Result<()> {
     made.or_else(|err| {
@@ -602,8 +628,9 @@ fn empty_trash(trash: &Path) -> Option<std::thread::JoinHandle<()>> {
         .ok()
 }
 
-/// Boot: finishes a cleanup a kill interrupted, and drops 0.1.20's data_stage (no longer written).
+/// Boot: finishes a cleanup a kill interrupted, and drops the folders older versions unpacked into.
 pub fn purge_leftovers() {
+    discard_dir(LEGACY_EXTRACT_DIR);
     if discard_dir_into(Path::new(DATA_STAGE_DIR), Path::new(TRASH_DIR)).is_none() && Path::new(TRASH_DIR).exists() {
         empty_trash(Path::new(TRASH_DIR));
     }
@@ -2164,8 +2191,7 @@ fn extract_streaming(
             for chunk in rx {
                 match chunk {
                     Chunk::Open(path) => {
-                        out = Some(std::fs::File::create(&path)
-                            .with_context(|| format!("couldn't write {}", path.display()))?);
+                        out = create_zip_file(&path)?;
                     }
                     Chunk::Data(data, n) => {
                         if let Some(out) = out.as_mut() {
@@ -2202,14 +2228,14 @@ fn extract_streaming(
                 if entry.name.ends_with('/') {
                     std::io::copy(&mut raw, &mut std::io::sink())?;
                     if created_dirs.insert(out_path.clone()) {
-                        crate::install::ensure_dir(&out_path)?;
+                        ensure_zip_dir(&out_path)?;
                     }
                     continue;
                 }
                 if let Some(parent) = out_path.parent()
                     && !created_dirs.contains(parent)
                 {
-                    crate::install::ensure_dir(parent)?;
+                    ensure_zip_dir(parent)?;
                     created_dirs.insert(parent.to_path_buf());
                 }
                 written.push(out_path.clone());
@@ -2298,18 +2324,17 @@ fn extract_indexed(
         let out_path: PathBuf = dest.join(relative);
         if entry.is_dir() {
             if created_dirs.insert(out_path.clone()) {
-                crate::install::ensure_dir(&out_path)?;
+                ensure_zip_dir(&out_path)?;
             }
             continue;
         }
         if let Some(parent) = out_path.parent()
             && !created_dirs.contains(parent)
         {
-            crate::install::ensure_dir(parent)?;
+            ensure_zip_dir(parent)?;
             created_dirs.insert(parent.to_path_buf());
         }
-        let mut out = std::fs::File::create(&out_path)
-            .with_context(|| format!("couldn't write {}", out_path.display()))?;
+        let Some(mut out) = create_zip_file(&out_path)? else { continue };
         written.push(out_path.clone());
         loop {
             let n = entry.read(&mut copy_buf)?;
@@ -2331,6 +2356,16 @@ fn extract_indexed(
 #[cfg(test)]
 mod parts_extract_tests {
     use super::*;
+
+    #[test]
+    fn only_paths_past_the_vitas_folder_limit_are_skipped() {
+        let einval = std::io::Error::from_raw_os_error(22);
+        let deep = Path::new("ux0:data/implosion/assets/bin/Data/Managed/etc/mono/2.0/Browsers/Compat.browser");
+        assert!(too_deep(deep, &einval));
+        assert!(!too_deep(deep, &std::io::Error::from_raw_os_error(28)), "a full card must still fail");
+        assert!(!too_deep(Path::new("ux0:data/implosion/assets/bin/Data/Managed/etc/mono/2.0/web.config"), &einval));
+    }
+
     use md5::{Digest, Md5};
     use std::io::Write;
 

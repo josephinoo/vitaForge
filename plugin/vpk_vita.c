@@ -13,7 +13,8 @@
 #include <stdint.h>
 #include <string.h>
 
-#define VPK_STAGE "ux0:data/vitaforge/bg_vpk_stage"
+/* as shallow as ux0:app/<id>: the Vita refuses files under 10 or more folders */
+#define VPK_STAGE "ux0:data/vitaforge_bgvpk"
 
 static int path_exists(const char *p)
 {

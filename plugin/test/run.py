@@ -207,6 +207,13 @@ d = os.path.join(root, "out_cancel_ow"); os.makedirs(d)
 open(d + "/c.bin", "wb").write(b"old data")
 check("cancel on update: old file intact", run(zp, d, 1, "cancel") == -6 and open(d + "/c.bin", "rb").read() == b"old data" and not vfparts(d))
 
+# a file under more folders than the Vita allows is left out
+deep = "/".join("abcdefghij") + "/deep.txt"
+zp = mk("deep", [(deep, b"x"), ("ok.txt", b"ok")])
+d = os.path.join(root, "out_deep")
+env = dict(os.environ, PLAT_DEEP="deep.txt")
+check("too deep: skipped, the rest extracted", subprocess.run([CLI, zp, d, "2"], capture_output=True, text=True, env=env).stdout.strip() == "0" and open(d + "/ok.txt").read() == "ok" and not os.path.exists(os.path.join(d, deep)))
+
 shutil.rmtree(root)
 print("zipx: all passed" if not fails else f"zipx: {fails} FAILED")
 sys.exit(1 if fails else 0)

@@ -199,13 +199,24 @@ static struct { unsigned char *in, *out; z_stream zs; int zready; } X;
 static char made_dirs[8][256]; /* recent parents made, so their files skip mkdir_p (zips alternate folders) */
 static unsigned made_next;
 
+/* The Vita can't hold a file under 10 or more folders, and no game could open it there either: leave
+ * it out instead of failing the whole zip (Mono's Compat.browser in Implosion's data, report 363). */
+static int too_deep(const char *path, int code)
+{
+	int slashes = 0;
+	for (const char *p = path; *p; p++) slashes += *p == '/';
+	if (code != PLAT_EINVAL || slashes < 10) return 0;
+	io_fail("zipx: skipped, too deep", code, path);
+	return 1;
+}
+
 static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
                        uint64_t *done, uint64_t total, zipx_progress cb, void *user)
 {
 	if (name_buf[e->name_len - 1] == '/') { /* directory entry */
 		if (join(dir, name_buf, "")) return ZIPX_E_PATH;
 		int r = plat_mkdir_p(path_buf);
-		return r ? io_fail("zipx: mkdir failed", r, path_buf) : ZIPX_OK;
+		return r && !too_deep(path_buf, r) ? io_fail("zipx: mkdir failed", r, path_buf) : ZIPX_OK;
 	}
 	if (join(dir, name_buf, "")) return ZIPX_E_PATH;
 	/* make the parent directory */
@@ -222,6 +233,7 @@ static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
 			if (!r && strlen(path_buf) < sizeof(made_dirs[0])) strcpy(made_dirs[made_next++ & 7], path_buf);
 		}
 		path_buf[last - 1] = '/';
+		if (r && too_deep(path_buf, r)) { *done += e->usize; return ZIPX_OK; }
 		if (r) return io_fail("zipx: mkdir failed", r, path_buf);
 	}
 	char final_path[sizeof(path_buf)];
@@ -255,6 +267,7 @@ static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
 		}
 	} else out = plat_open(part_path, PLAT_W);
 	ACC(meta, plat_us() - m0);
+	if (out < 0 && too_deep(part_path, out)) { *done += e->usize; return ZIPX_OK; }
 	if (out < 0) return io_fail("zipx: create failed", out, part_path);
 	unsigned char *in_buf = X.in, *out_buf = X.out;
 	int rc = ZIPX_OK;
