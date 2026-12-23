@@ -1,5 +1,8 @@
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+use rustls::DigitallySignedStruct;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 mod dns;
 #[cfg(test)]
 mod runtime_tests;
@@ -14,8 +17,8 @@ fn build_client() -> reqwest::Client {
         .read_timeout(READ_TIMEOUT)
         .pool_max_idle_per_host(8)
         .tcp_keepalive(Duration::from_secs(60))
-        .dns_resolver(std::sync::Arc::new(dns::Dns))
-        .use_preconfigured_tls(tls_config())
+        .dns_resolver(Arc::new(dns::Dns))
+        .use_preconfigured_tls(tls_config(Arc::new(rustls::time_provider::DefaultTimeProvider)))
         .build()
         .expect("failed to build the shared http client")
 }
@@ -73,7 +76,7 @@ pub fn is_online() -> bool {
 
 /// The Vita's Cortex-A9 has no AES instructions, so software ChaCha20 is
 /// several times faster than AES-GCM; offer it first (archive.org honours it).
-fn tls_config() -> rustls::ClientConfig {
+fn tls_config(clock: Arc<dyn rustls::time_provider::TimeProvider>) -> rustls::ClientConfig {
     use rustls::CipherSuite::*;
     let mut provider = rustls::crypto::ring::default_provider();
     provider.cipher_suites.sort_by_key(|s| {
@@ -87,9 +90,92 @@ fn tls_config() -> rustls::ClientConfig {
     let roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
-    rustls::ClientConfig::builder_with_provider(provider.into())
+    let provider = Arc::new(provider);
+    let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(roots.into(), provider.clone())
+        .build()
+        .expect("the bundled root certificates are valid");
+    rustls::ClientConfig::builder_with_details(provider, clock)
         .with_safe_default_protocol_versions()
         .expect("ring supports the default TLS versions")
-        .with_root_certificates(roots)
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(WrongClockVerifier(verifier)))
         .with_no_client_auth()
+}
+
+/// The normal verifier, except on a console whose clock is impossible (before this build): a Vita
+/// with a dead clock battery boots in 2015, where every certificate is "not valid yet" and nothing
+/// downloads (reports 360, 372). The signature chain and the host name are still checked.
+#[derive(Debug)]
+struct WrongClockVerifier(Arc<rustls::client::WebPkiServerVerifier>);
+
+impl rustls::client::danger::ServerCertVerifier for WrongClockVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let built = env!("BUILD_EPOCH").parse().unwrap_or(0);
+        if now.as_secs() >= built {
+            return self.0.verify_server_cert(end_entity, intermediates, server_name, ocsp, now);
+        }
+        // Certificates issued after this build move the date forward, once per link of the chain.
+        let mut now = UnixTime::since_unix_epoch(Duration::from_secs(built));
+        for _ in 0..intermediates.len() + 1 {
+            match self.0.verify_server_cert(end_entity, intermediates, server_name, ocsp, now) {
+                Err(rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidYetContext {
+                    not_before, ..
+                })) => now = not_before,
+                verdict => return verdict,
+            }
+        }
+        self.0.verify_server_cert(end_entity, intermediates, server_name, ocsp, now)
+    }
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_tls12_signature(message, cert, dss)
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_tls13_signature(message, cert, dss)
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.supported_verify_schemes()
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct Year2015;
+    impl rustls::time_provider::TimeProvider for Year2015 {
+        fn current_time(&self) -> Option<UnixTime> {
+            Some(UnixTime::since_unix_epoch(Duration::from_secs(1_420_072_009)))
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the network"]
+    async fn a_clock_stuck_in_2015_still_checks_the_chain_and_the_name() {
+        let client = reqwest::Client::builder().use_preconfigured_tls(tls_config(Arc::new(Year2015))).build().unwrap();
+        for url in ["https://github.com", "https://archive.org", "https://vitaforge.josephinoo.dev"] {
+            client.head(url).send().await.unwrap_or_else(|e| panic!("{url}: {e:?}"));
+        }
+        for url in ["https://wrong.host.badssl.com", "https://self-signed.badssl.com", "https://expired.badssl.com"] {
+            let err = client.head(url).send().await.expect_err(url);
+            assert!(format!("{err:?}").contains("InvalidCertificate"), "{url}: {err:?}");
+        }
+    }
 }
