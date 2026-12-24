@@ -585,8 +585,8 @@ impl CatalogState {
             self.resort();
         } else {
             self.recompute_group_counts();
+            self.refresh_filter(); // Home filters inside `resort`: once is enough
         }
-        self.refresh_filter();
         if !self.filtered_indices.is_empty() {
             let saved = ContentTypeGroup::ALL
                 .iter()

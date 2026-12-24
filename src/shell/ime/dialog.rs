@@ -111,7 +111,11 @@ pub fn open(
         );
         param.languagesForced = 0;
         param.dialogMode = SCE_IME_DIALOG_DIALOG_MODE_WITH_CANCEL;
-        param.textBoxMode = SCE_IME_DIALOG_TEXTBOX_MODE_WITH_CLEAR;
+        param.textBoxMode = if purpose == ImePurpose::AuthPassword {
+            SCE_IME_DIALOG_TEXTBOX_MODE_PASSWORD
+        } else {
+            SCE_IME_DIALOG_TEXTBOX_MODE_WITH_CLEAR
+        };
         param.enterLabel = enter_label as SceUChar8;
         sceImeDialogInit(&param)
     };
