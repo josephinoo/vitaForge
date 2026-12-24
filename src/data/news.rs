@@ -94,7 +94,9 @@ fn seen_path() -> PathBuf {
 
 impl Seen {
     pub fn load() -> Self {
-        std::fs::read(seen_path()).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+        let read = |path: PathBuf| std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        // the .tmp is what's left when power went out between the remove and the rename in `save`
+        read(seen_path()).or_else(|| read(seen_path().with_extension("json.tmp"))).unwrap_or_default()
     }
 
     /// Drops ids the server no longer sends, so the file can't grow forever, then saves.
@@ -109,6 +111,8 @@ impl Seen {
                 crate::install::ensure_dir(parent)?;
             }
             std::fs::write(&tmp, serde_json::to_vec(self)?)?;
+            // ux0 won't rename over an existing file
+            let _ = std::fs::remove_file(&path);
             std::fs::rename(&tmp, &path)?;
             Ok(())
         })();

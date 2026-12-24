@@ -71,7 +71,17 @@ fn write_atomically(path: &Path, text: &str) -> Result<()> {
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
     }
-    std::fs::rename(&temporary, path).context("couldn't replace config.txt")?;
+    if std::fs::rename(&temporary, path).is_err() {
+        // Some partitions won't rename over an existing file: move it aside, and back if that fails too.
+        let old = PathBuf::from(format!("{}.vitaforge.old", path.display()));
+        let _ = std::fs::remove_file(&old);
+        std::fs::rename(path, &old).context("couldn't move config.txt aside")?;
+        if let Err(err) = std::fs::rename(&temporary, path) {
+            let _ = std::fs::rename(&old, path);
+            return Err(err).context("couldn't replace config.txt");
+        }
+        let _ = std::fs::remove_file(&old);
+    }
     if read_or_empty(path)? != text {
         bail!("config.txt didn't read back as written");
     }
@@ -96,6 +106,17 @@ impl Store {
         self.ux0.exists() && self.ur0.exists()
     }
 
+    /// A power cut between the two renames of `write_atomically` leaves config.txt under its
+    /// `.vitaforge.old` name: put it back before anything reads "no config".
+    fn recover(&self) {
+        for path in [&self.ux0, &self.ur0] {
+            let old = PathBuf::from(format!("{}.vitaforge.old", path.display()));
+            if !path.exists() && old.exists() {
+                let _ = std::fs::rename(&old, path);
+            }
+        }
+    }
+
     pub fn load(&self) -> Result<TaiConfig> {
         Ok(TaiConfig::parse(&read_or_empty(self.active_path())?))
     }
@@ -104,6 +125,7 @@ impl Store {
     /// changed, after copying the old text into the backups folder.
     pub fn edit<T>(&self, reason: &str, change: impl FnOnce(&mut TaiConfig) -> Result<T>) -> Result<(T, bool)> {
         let _guard = TAI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        self.recover();
         let path = self.active_path().to_path_buf();
         let before = read_or_empty(&path)?;
         let mut config = TaiConfig::parse(&before);

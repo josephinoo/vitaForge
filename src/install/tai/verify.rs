@@ -51,7 +51,10 @@ pub fn install_module(staged: &Path, target: &Path, expected_size: Option<u64>) 
     }
     let incoming = sibling(target, ".vitaforge.new");
     let _ = std::fs::remove_file(&incoming);
-    std::fs::copy(staged, &incoming).with_context(|| format!("couldn't write {}", target.display()))?;
+    // On the card before the old module moves: taiHEN loads this at boot, a power cut must not leave it half written.
+    std::fs::copy(staged, &incoming)
+        .and_then(|_| std::fs::OpenOptions::new().write(true).open(&incoming)?.sync_all())
+        .with_context(|| format!("couldn't write {}", target.display()))?;
     let old = if target.exists() {
         let old = sibling(target, ".vitaforge.old");
         let _ = std::fs::remove_file(&old);
