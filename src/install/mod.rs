@@ -276,17 +276,13 @@ pub fn log_file(msg: &str) {
     if log.is_none() {
         let _ = std::fs::create_dir_all("ux0:data/vitaforge");
         // The log only ever grew. Past 2 MB it becomes vitaforge.log.old (one kept) and a new one starts.
-        const LOG: &str = "ux0:data/vitaforge/vitaforge.log";
-        if std::fs::metadata(LOG).is_ok_and(|m| m.len() > 2 * 1024 * 1024) {
-            let old = format!("{LOG}.old");
+        const LOG_PATH: &str = "ux0:data/vitaforge/vitaforge.log";
+        if std::fs::metadata(LOG_PATH).is_ok_and(|m| m.len() > 2 * 1024 * 1024) {
+            let old = format!("{LOG_PATH}.old");
             let _ = std::fs::remove_file(&old);
-            let _ = std::fs::rename(LOG, &old);
+            let _ = std::fs::rename(LOG_PATH, &old);
         }
-        *log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("ux0:data/vitaforge/vitaforge.log")
-            .ok();
+        *log = std::fs::OpenOptions::new().create(true).append(true).open(LOG_PATH).ok();
     }
     if let Some(f) = log.as_mut() {
         use std::io::Write;
