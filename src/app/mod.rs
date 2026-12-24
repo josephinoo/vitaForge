@@ -1082,6 +1082,9 @@ impl App {
                             apps.len(),
                         ));
                         self.hold_for_scan(ctx, CatalogState::new(apps));
+                    } else {
+                        // No cache to show: without this the file was read again on every frame until the fetch ended.
+                        self.load_started_at = std::time::Instant::now();
                     }
                 }
             }
