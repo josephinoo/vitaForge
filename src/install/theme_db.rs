@@ -447,10 +447,16 @@ fn edit_copy(change: impl FnOnce(&sys::Db) -> Result<()>, check: impl FnOnce(&sy
         Ok(())
     })(); // the connection is closed here, before the file is copied
     let result = edited.and_then(|_| {
-        std::fs::copy(WORK_DB, APP_DB).context("couldn't write app.db")?;
-        check(&sys::Db::open(APP_DB)?).inspect_err(|_| {
-            let _ = std::fs::copy(&backup, APP_DB);
-        })
+        if shell_is_writing() {
+            bail!("the system is updating its theme list right now; try again in a moment");
+        }
+        // The copy truncates app.db first: any failure from here on, not only a bad check, restores the backup.
+        std::fs::copy(WORK_DB, APP_DB)
+            .context("couldn't write app.db")
+            .and_then(|_| check(&sys::Db::open(APP_DB)?))
+            .inspect_err(|_| {
+                let _ = std::fs::copy(&backup, APP_DB);
+            })
     });
     clean();
     result
