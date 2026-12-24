@@ -174,11 +174,7 @@ static int rc_number(lzrc_decode* rc, uint8_t *prob, uint32_t n)
 static int lzrc_decompress(void* out, int out_len, const void* in, int in_len)
 {
     lzrc_decode rc;
-    if (in_len < 5)
-    {
-        sys_error("ERROR: truncated lzrc data\n");
-    }
-    rc_init(&rc, out, out_len, in, in_len);
+    rc_init(&rc, out, out_len, in, in_len); // refuses fewer than the 5 header bytes
 
     if (rc.lc & 0x80)
     {
