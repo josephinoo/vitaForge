@@ -64,7 +64,8 @@ fn parse_index(text: &str) -> impl Iterator<Item = (String, u64, Option<u64>)> +
         let digest = parts.next()?;
         let used = parts.next()?.parse().ok()?;
         let size = parts.next().and_then(|s| s.parse().ok());
-        (digest.len() == 32).then(|| (digest.to_owned(), used, size))
+        // `file_path` slices the digest: a damaged index must not bring in multi-byte text
+        (digest.len() == 32 && digest.bytes().all(|b| b.is_ascii_hexdigit())).then(|| (digest.to_owned(), used, size))
     })
 }
 

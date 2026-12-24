@@ -78,7 +78,9 @@ pub struct AudioEngine {
 impl AudioEngine {
     pub fn new(enabled: bool) -> Self {
         let (tx, rx) = mpsc::channel::<Sfx>();
-        std::thread::spawn(move || {
+        // std's default stack is 2 MB and the Vita commits all of it for a thread that lives as long as the app.
+        // This one only parses the WAVs (on the heap) and feeds the audio port.
+        let _ = std::thread::Builder::new().name("audio".into()).stack_size(256 * 1024).spawn(move || {
             let mut sounds = HashMap::new();
             load(
                 &mut sounds,

@@ -497,8 +497,10 @@ pub fn start_bgdl(title: &str, url: &str, rif: Option<&[u8]>, bgdl_type: u32) ->
         log_bgdl(&format!(
             "change_state #1 res={res_change:#010x}, result={result:#010x}, bgdlid={bgdlid}"
         ));
-        // usagi-pkgj also treats a negative DC0 pointer written back by the shell as a failure
-        if res_change < 0 || result < 0 || bgdlid < 0 || ((*init).addr_dc0 as isize) < 0 {
+        // usagi-pkgj also treats a negative DC0 pointer written back by the shell as a failure. Only when it
+        // changed: our own heap can sit above 0x80000000, which reads as negative on every good call.
+        let written_back = (*init).addr_dc0;
+        if res_change < 0 || result < 0 || bgdlid < 0 || (written_back != addr_dc0 && (written_back as isize) < 0) {
             let err_msg = format!(
                 "SceDownload change_state failed. res:{res_change:#010x} result:{result:#010x} bgdlid:{bgdlid}"
             );

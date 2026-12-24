@@ -316,7 +316,7 @@ pub(crate) fn detail_screen(ctx: &egui::Context, view: DetailScreen<'_>) -> Vec<
                         ui.add_space((1.0 - enter_t) * 16.0);
                     }
                     if entry.platform == Platform::Theme || entry.source_catalog == "roms" {
-                        theme_detail(ui, icons, lang, entry, state, install, viewport_w, &mut commands);
+                        theme_detail(ui, icons, lang, entry, state, install, install_modal, viewport_w, &mut commands);
                         return;
                     }
                     let gap = 18.0;
@@ -335,6 +335,7 @@ pub(crate) fn detail_screen(ctx: &egui::Context, view: DetailScreen<'_>) -> Vec<
                                     entry,
                                     state,
                                     install,
+                                    install_modal,
                                     report_notice,
                                     detail_focus,
                                     verification,
@@ -1749,6 +1750,7 @@ fn left_column(
     entry: &crate::data::AppEntry,
     state: InstallState,
     install: Option<&crate::install::Progress>,
+    install_modal: bool,
     report_notice: Option<&str>,
     detail_focus: DetailFocus,
     verification: Option<&crate::data::api::Verification>,
@@ -1878,15 +1880,15 @@ fn left_column(
     ui.add_space(12.0);
     stats_row(ui, lang, entry, verification);
     ui.add_space(12.0);
-    // A running install is represented by the modal above the detail view.
-    // Do not replace this action with a progress bar in the background.
-    if install.is_none() {
+    // This page's own install shows in the modal above. A queued or background job has no modal,
+    // so it shows here: without it the page had no button at all.
+    if !install_modal {
         install_action(
             ui,
             lang,
             entry,
             state,
-            None,
+            install,
             detail_focus == DetailFocus::Primary,
             commands,
         );
@@ -2373,6 +2375,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_background_job_shows_on_the_page_instead_of_no_button() {
+        let ctx = egui::Context::default();
+        super::apply_theme(&ctx);
+        let icons = super::IconCache::new();
+        let installed = super::InstalledIndex::default();
+        let mut entry = crate::app::sort_tests::entry("demo", "vitadb", 0, 1024, 0.0, "");
+        let job = crate::install::Progress::DataQueued;
+        let label = job.label_for(super::Language::English);
+        for platform in [crate::data::Platform::Vita, crate::data::Platform::Theme] {
+            entry.platform = platform;
+            // the first frame is the fade-in at zero opacity: look once it has finished
+            let frame = |time: f64| ctx.run(egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 544.0))),
+                ..Default::default()
+            }, |ctx| {
+                let _ = super::detail_screen(ctx, super::DetailScreen { install: Some(&job), ..page(&icons, &installed, &entry) });
+            });
+            for i in 0..60 {
+                let _ = frame(i as f64 * 0.016);
+            }
+            let output = frame(1.0);
+            let shown = output.shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Text(t) if t.galley.text() == label));
+            assert!(shown, "{platform:?} page shows no state for its background job");
+        }
+    }
+
+    #[tokio::test]
     async fn a_finger_drag_scrolls_the_page() {
         let ctx = egui::Context::default();
         super::apply_theme(&ctx);
@@ -2697,6 +2727,7 @@ fn theme_detail(
     entry: &crate::data::AppEntry,
     state: InstallState,
     install: Option<&crate::install::Progress>,
+    install_modal: bool,
     width: f32,
     commands: &mut Vec<AppCommand>,
 ) {
@@ -2742,8 +2773,8 @@ fn theme_detail(
             ui.add_space(12.0);
             theme_stats(ui, lang, entry);
             ui.add_space(14.0);
-            if install.is_none() {
-                install_action(ui, lang, entry, state, None, true, commands);
+            if !install_modal {
+                install_action(ui, lang, entry, state, install, true, commands);
                 ui.add_space(6.0);
             }
             if entry.platform == crate::data::Platform::Theme && state != InstallState::Absent {

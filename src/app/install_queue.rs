@@ -108,7 +108,7 @@ fn save_to(path: &Path, entries: &[AppEntry]) -> anyhow::Result<()> {
         }
     }
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        crate::install::ensure_dir(parent)?;
     }
     // tmp + remove + rename: Vita ux0 sceIoRename does not overwrite an existing target.
     let tmp = path.with_extension("json.tmp");

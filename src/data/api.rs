@@ -307,6 +307,10 @@ fn slim_entry_strings(entry: &mut AppEntry) {
     entry.genres.shrink_to_fit();
     entry.overview.shrink_to_fit();
 }
+/// The title id is joined into `ux0:app/<id>` and friends, folders that get deleted on uninstall.
+fn safe_title_id(id: &str) -> bool {
+    !id.contains(['/', '\\', ':', '\0']) && !id.trim().chars().all(|c| c == '.')
+}
 impl RawApp {
     
     fn into_app_entry(self) -> Option<AppEntry> {
@@ -318,7 +322,7 @@ impl RawApp {
             return None;
         }
         let category = Category::from_api(&self.category, &self.kind);
-        let titleid = self.title_id.unwrap_or_default();
+        let titleid = self.title_id.filter(|id| safe_title_id(id)).unwrap_or_default();
         let author = self.author
             .map(|a| if a.trim().is_empty() { "unknown".to_owned() } else { a })
             .unwrap_or_else(|| "unknown".to_owned());
@@ -736,6 +740,13 @@ pub async fn fetch_newer_catalog(have: &CatalogVersionInfo) -> anyhow::Result<Op
     fetch_snapshot(remote).await.map(Some)
 }
 
+/// Whether the catalog on the card needs no download: it is the server's, or the server can't be asked.
+pub async fn saved_catalog_is_current() -> bool {
+    let saved = tokio::task::spawn_blocking(load_cached_version_blocking).await.unwrap_or(None);
+    let Some(saved) = saved else { return false };
+    fetch_remote_version_with_retry().await.map_or(true, |remote| !needs_download(&saved, &remote))
+}
+
 fn needs_download(have: &CatalogVersionInfo, remote: &CatalogVersionInfo) -> bool {
     (have.version, have.total_apps) != (remote.version, remote.total_apps)
 }
@@ -834,11 +845,11 @@ pub async fn fetch_news() -> anyhow::Result<Vec<super::news::Item>> {
     Ok(request(reqwest::Method::GET, "/news").send().await?.error_for_status()?.json().await?)
 }
 pub async fn fetch_social(app_id: &str) -> anyhow::Result<Social> {
-    Ok(send_authed(|| request(reqwest::Method::GET, &format!("/apps/{app_id}"))).await?.json().await?)
+    Ok(send_authed(|| request(reqwest::Method::GET, &format!("/apps/{app_id}"))).await?.error_for_status()?.json().await?)
 }
 pub async fn fetch_comments(app_id: &str) -> anyhow::Result<Vec<Comment>> {
     let mut comments: Vec<Comment> =
-        request(reqwest::Method::GET, &format!("/apps/{app_id}/comments")).send().await?.json().await?;
+        request(reqwest::Method::GET, &format!("/apps/{app_id}/comments")).send().await?.error_for_status()?.json().await?;
     for comment in &mut comments {
         crate::app::text::sanitize(&mut comment.author_name);
         crate::app::text::sanitize(&mut comment.content);

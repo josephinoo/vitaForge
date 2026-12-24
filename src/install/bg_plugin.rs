@@ -117,7 +117,7 @@ pub fn install_or_update() -> Result<()> {
     }
     let dst = Path::new(INSTALLED_PATH);
     if let Some(parent) = dst.parent() {
-        std::fs::create_dir_all(parent).context("couldn't create ur0:tai")?;
+        crate::install::ensure_dir(parent).context("couldn't create ur0:tai")?;
     }
     let swap = tai::verify::install_module(src, dst, None)
         .context("failed to stage vitaforge_bg.suprx")?;

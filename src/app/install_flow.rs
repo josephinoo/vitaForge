@@ -133,11 +133,11 @@ impl App {
     /// What is left to do (the running install first), written only when it changed.
     pub(super) fn save_install_queue(&mut self) {
         let running = self.install.as_ref().filter(|job| !job.progress.is_finished()).and_then(|job| job.queued_entry.as_ref());
-        let pending: Vec<&AppEntry> = running.into_iter().chain(&self.install_queue).collect();
-        let ids: Vec<String> = pending.iter().map(|e| e.id.clone()).collect();
-        if ids != self.queue_saved {
-            install_queue::save(&pending.into_iter().cloned().collect::<Vec<_>>());
-            self.queue_saved = ids;
+        // Runs every frame: compare in place, allocate only when the queue really changed.
+        let pending = || running.into_iter().chain(&self.install_queue);
+        if !pending().map(|e| e.id.as_str()).eq(self.queue_saved.iter().map(String::as_str)) {
+            install_queue::save(&pending().cloned().collect::<Vec<_>>());
+            self.queue_saved = pending().map(|e| e.id.clone()).collect();
         }
     }
     /// Rows for the Downloads modal: the app's own installs, then the plugin's.

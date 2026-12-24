@@ -1,9 +1,11 @@
 #include "tls_http.h"
+#include "plat.h"
 
 #include <bearssl.h>
 #include <psp2/io/fcntl.h>
 #include <psp2/kernel/clib.h>
 #include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/rng.h>
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/net/net.h>
 
@@ -375,6 +377,15 @@ typedef struct {
     char nextUrl[2048];
 } OpenScratch;
 
+/* archive.org or a subdomain, not evilarchive.org or archive.org.evil.com. */
+static int is_archive_host(const char* host) {
+    static const char kDomain[] = "archive.org";
+    size_t n = strlen(host), d = sizeof(kDomain) - 1;
+    if (n < d || (n > d && host[n - d - 1] != '.')) return 0;
+    const char* tail = host + n - d;
+    return find_ci(tail, kDomain) == tail;
+}
+
 /* Sends one HTTP/1.1 request on an open stream. Safe while an earlier body is still unread
  * (pipelining): the TLS buffer is bidirectional. Returns 1 on success. */
 static int http_send_req(DaemonHttpStream* s,
@@ -384,7 +395,7 @@ static int http_send_req(DaemonHttpStream* s,
                          const char* rangeHdr,
                          int keepAliveReq,
                          int* outErr) {
-    int isIaHost = (find_ci(host, "archive.org") != NULL);
+    int isIaHost = is_archive_host(host);
     const char* uaStr = isIaHost ? "internetarchive/4.1.0 (VitaForge)" : "VitaForge";
     const char* connStr = keepAliveReq ? "keep-alive" : "close";
     char iaCookie[384];
@@ -725,6 +736,14 @@ static DaemonHttpStream* open_ex_internal(const char* url,
                 for (int b = 0; b < 8; ++b) {
                     entropy[i * 8 + b] = (uint8_t)(z >> (b * 8));
                 }
+            }
+            /* Everything above can be guessed; the system generator is what makes the keys secret. */
+            uint8_t rnd[32];
+            int rngRc = sceKernelGetRandomNumber(rnd, sizeof(rnd));
+            if (rngRc >= 0) {
+                for (size_t b = 0; b < sizeof(entropy); ++b) entropy[b] ^= rnd[b];
+            } else {
+                plat_log("tls: system rng failed", rngRc);
             }
             br_ssl_engine_inject_entropy(&s->sc.eng, entropy, sizeof(entropy));
             br_ssl_client_reset(&s->sc, sc->host, 0);

@@ -291,6 +291,10 @@ mod sys {
             // SAFETY: `c` is a live C string and `db` is only written to.
             let rc = unsafe { sqlite3_open(c.as_ptr(), &mut db) };
             if rc != 0 || db.is_null() {
+                if !db.is_null() {
+                    // SAFETY: SQLite hands back a handle even when the open fails, and it must still be closed.
+                    unsafe { sqlite3_close(db) };
+                }
                 bail!("couldn't open {path} (sqlite {rc})");
             }
             Ok(Db(db))
@@ -379,7 +383,7 @@ mod sys {
 fn backup_app_db() -> Result<String> {
     use anyhow::Context;
     const DIR: &str = "ux0:data/vitaforge/backups";
-    std::fs::create_dir_all(DIR)?;
+    crate::install::ensure_dir(DIR)?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
     let copy = format!("{DIR}/app.db.{stamp}");
     std::fs::copy(APP_DB, &copy).context("couldn't back up app.db")?;
@@ -447,10 +451,16 @@ fn edit_copy(change: impl FnOnce(&sys::Db) -> Result<()>, check: impl FnOnce(&sy
         Ok(())
     })(); // the connection is closed here, before the file is copied
     let result = edited.and_then(|_| {
-        std::fs::copy(WORK_DB, APP_DB).context("couldn't write app.db")?;
-        check(&sys::Db::open(APP_DB)?).inspect_err(|_| {
-            let _ = std::fs::copy(&backup, APP_DB);
-        })
+        if shell_is_writing() {
+            bail!("the system is updating its theme list right now; try again in a moment");
+        }
+        // The copy truncates app.db first: any failure from here on, not only a bad check, restores the backup.
+        std::fs::copy(WORK_DB, APP_DB)
+            .context("couldn't write app.db")
+            .and_then(|_| check(&sys::Db::open(APP_DB)?))
+            .inspect_err(|_| {
+                let _ = std::fs::copy(&backup, APP_DB);
+            })
     });
     clean();
     result

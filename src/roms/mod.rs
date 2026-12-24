@@ -248,7 +248,7 @@ pub async fn download_rom(
     tx: &watch::Sender<crate::install::Progress>,
     cancel: &AtomicBool,
 ) -> Result<PathBuf> {
-    std::fs::create_dir_all(storage_dir)
+    crate::install::ensure_dir(storage_dir)
         .with_context(|| format!("failed to create {}", storage_dir.display()))?;
 
     let file_name = Path::new(&entry.filename)
@@ -341,25 +341,34 @@ pub fn extract_rom_zip(
         let out_file = std::fs::File::create(&target)
             .with_context(|| format!("failed to create {}", target.display()))?;
         let mut out = std::io::BufWriter::with_capacity(512 * 1024, out_file);
-        loop {
-            let n = entry.read(&mut buf)?;
-            if n == 0 {
-                break;
+        let copied = (|| -> Result<()> {
+            loop {
+                let n = entry.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                out.write_all(&buf[..n])?;
+                done_bytes += n as u64;
+                let done_mib = (done_bytes / MIB) as u32;
+                if done_mib != last_reported_mib {
+                    last_reported_mib = done_mib;
+                    let _ = tx.send(crate::install::Progress::Extracting {
+                        done: done_mib,
+                        total: total_mib,
+                        file: (i + 1) as u32,
+                        files: total_files,
+                    });
+                }
             }
-            out.write_all(&buf[..n])?;
-            done_bytes += n as u64;
-            let done_mib = (done_bytes / MIB) as u32;
-            if done_mib != last_reported_mib {
-                last_reported_mib = done_mib;
-                let _ = tx.send(crate::install::Progress::Extracting {
-                    done: done_mib,
-                    total: total_mib,
-                    file: (i + 1) as u32,
-                    files: total_files,
-                });
-            }
+            out.flush()?;
+            Ok(())
+        })();
+        drop(out); // closed first: an open file can't be deleted
+        if let Err(err) = copied {
+            // half a ROM would be listed as a playable one
+            let _ = std::fs::remove_file(&target);
+            return Err(err);
         }
-        out.flush()?;
         if first_rom.is_none() {
             first_rom = Some(target);
         }

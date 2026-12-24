@@ -40,6 +40,7 @@ fn main() {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    println!("cargo:rustc-env=BUILD_EPOCH={seconds}");
     let days = seconds / 86_400;
     let day_of_month = day_of_month(days);
     let hour = (seconds % 86_400) / 3600;

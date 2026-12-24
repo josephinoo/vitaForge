@@ -121,7 +121,6 @@ pub(crate) fn format_ymd(unix_secs: u64) -> String {
 }
 #[derive(Clone)]
 pub struct InstalledIndex {
-    listed: Arc<AtomicBool>,
     generation: Arc<std::sync::atomic::AtomicU64>,
     states: Arc<Mutex<HashMap<String, InstallState>>>,
     scanned_at: Arc<Mutex<Option<Instant>>>,
@@ -196,7 +195,6 @@ impl InstalledIndex {
         };
         let counts = count_states(&cached_states);
         Self {
-            listed: Arc::new(AtomicBool::new(!cached_states.is_empty())),
             states: Arc::new(Mutex::new(cached_states)),
             scanned_at: Arc::new(Mutex::new(None)),
             scanning: Arc::new(AtomicBool::new(false)),
@@ -273,10 +271,6 @@ impl InstalledIndex {
             ctx.request_repaint();
         });
         Some(InstalledVersionInfo::default())
-    }
-    /// Home can show: last session's states are loaded, or this scan has listed what is installed.
-    pub fn has_states(&self) -> bool {
-        self.listed.load(Ordering::Acquire)
     }
     pub fn is_scanning(&self) -> bool {
         self.scanning.load(Ordering::Acquire)
@@ -401,7 +395,6 @@ impl InstalledIndex {
             self.set_counts(&states);
             states.clone()
         };
-        self.listed.store(true, Ordering::Release);
         save_installed_cache(&snapshot);
     }
     pub fn mark_removed(&self, key: &str) {
@@ -1066,14 +1059,8 @@ fn compare(actual: &str, expected: &str) -> InstallState {
 }
 fn read_hash_file(path: &Path) -> Option<String> {
     let text = std::fs::read_to_string(path).ok()?;
-    let trimmed = text.trim();
-    if trimmed.len() >= HASH_LEN {
-        let candidate = &trimmed[..HASH_LEN];
-        if candidate.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Some(candidate.to_lowercase());
-        }
-    }
-    None
+    let candidate = text.trim().get(..HASH_LEN)?;
+    candidate.chars().all(|c| c.is_ascii_hexdigit()).then(|| candidate.to_lowercase())
 }
 pub(super) fn md5_file(path: &Path) -> Option<String> {
     let mut file = std::fs::File::open(path).ok()?;
@@ -1111,7 +1098,6 @@ mod tests {
         index.publish(one(InstallState::Outdated), false);
         index.publish(one(InstallState::Installed), true); // the listing
         assert_eq!(index.state_by_key("a"), InstallState::Outdated);
-        assert!(index.has_states());
         index.publish(one(InstallState::Installed), false); // the hash check
         assert_eq!(index.state_by_key("a"), InstallState::Installed);
         index.publish(HashMap::new(), true); // uninstalled

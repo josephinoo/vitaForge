@@ -822,7 +822,7 @@ fn decode_scaled(bytes: &[u8]) -> Option<egui::ColorImage> {
     let w = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?) as usize;
     let h = u32::from_le_bytes(bytes.get(8..12)?.try_into().ok()?) as usize;
     let body = &bytes[12..];
-    if w == 0 || h == 0 || body.len() != w * h * 4 {
+    if w == 0 || h == 0 || w.checked_mul(h).and_then(|n| n.checked_mul(4)) != Some(body.len()) {
         return None;
     }
     let pixels = body.chunks_exact(4).map(|c| egui::Color32::from_rgba_premultiplied(c[0], c[1], c[2], c[3])).collect();
@@ -1075,11 +1075,21 @@ async fn fetch_bytes(url: &str) -> FetchOutcome {
         eprintln!("{url} is too large for an image ({:?} bytes)", res.content_length());
         return FetchOutcome::Failed { gone: true };
     }
-    match res.bytes().await {
-        Ok(bytes) => FetchOutcome::Ok(bytes),
-        Err(err) => {
-            eprintln!("the body of {url} never arrived: {err}");
-            FetchOutcome::Failed { gone: false }
+    // Chunked and gzip answers have no Content-Length, so the cap is applied to what arrives too.
+    let mut res = res;
+    let mut body = Vec::with_capacity(res.content_length().unwrap_or(0) as usize);
+    loop {
+        match res.chunk().await {
+            Ok(Some(chunk)) if (body.len() + chunk.len()) as u64 > MAX_IMAGE_BYTES => {
+                eprintln!("{url} is too large for an image");
+                return FetchOutcome::Failed { gone: true };
+            }
+            Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+            Ok(None) => return FetchOutcome::Ok(body.into()),
+            Err(err) => {
+                eprintln!("the body of {url} never arrived: {err}");
+                return FetchOutcome::Failed { gone: false };
+            }
         }
     }
 }
@@ -1104,7 +1114,8 @@ unsafe extern "C" {
     fn vita_free_png_pixels(pixels: *mut u8);
 
     #[allow(non_upper_case_globals)]
-    static vita_jpeg_last_used_hw: i32;
+    // `mut`: the C decoder writes it on every call
+    static mut vita_jpeg_last_used_hw: i32;
 }
 
 fn downsample_box_slice(src: &[u8], src_w: usize, src_h: usize, max_side: usize) -> (Vec<u8>, usize, usize) {
@@ -1219,13 +1230,20 @@ fn try_decode_fast_native(bytes: &[u8], max_side: u32) -> Option<egui::ColorImag
     None
 }
 
+/// Largest picture worth decoding (50 MB as RGBA). Same value as MAX_PIXELS in `vita_hw_img.c`.
+const MAX_IMAGE_PIXELS: u64 = 4096 * 3072;
+
 fn decode_image(bytes: &[u8], max_side: u32) -> Option<egui::ColorImage> {
     #[cfg(target_os = "vita")]
     if let Some(color_img) = try_decode_fast_native(bytes, max_side) {
         return Some(color_img);
     }
 
-    let reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
+    // A tiny file can declare a huge picture; the default limit (512 MB) is past the whole heap.
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_IMAGE_PIXELS * 4);
+    reader.limits(limits);
     let decoded = match reader.decode() {
         Ok(decoded) => decoded,
         Err(err) => {
