@@ -64,6 +64,7 @@ static int read_fail(int r, int64_t off)
 
 static int read_at(int fd, int64_t off, void *buf, uint32_t n)
 {
+	if (off < 0 || off > INT64_MAX - WIN) return -1; /* offsets come from the zip */
 	if (!W[0].buf || !W[1].buf || n > WIN_MAX_REQ) return raw_read_at(fd, off, buf, n);
 	for (int i = 0; i < 2; i++)
 		if (W[i].len && off >= W[i].off && off + n <= W[i].off + W[i].len) {
