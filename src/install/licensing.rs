@@ -44,6 +44,14 @@ fn extract_content_id_from_url(url: &str) -> Option<String> {
     None
 }
 pub fn resolve_content_id(entry: &crate::data::AppEntry) -> Result<String> {
+    let id = content_id_for(entry)?;
+    // It names the license file (`<id>.rif`): nothing that could step out of the license folder.
+    if !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        bail!("the content ID for '{}' has characters a content ID can't have", entry.name);
+    }
+    Ok(id)
+}
+fn content_id_for(entry: &crate::data::AppEntry) -> Result<String> {
     if let Some(id) = entry.content_id.as_deref().filter(|s| !s.is_empty()) {
         return Ok(id.to_owned());
     }

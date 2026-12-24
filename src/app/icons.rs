@@ -1114,7 +1114,8 @@ unsafe extern "C" {
     fn vita_free_png_pixels(pixels: *mut u8);
 
     #[allow(non_upper_case_globals)]
-    static vita_jpeg_last_used_hw: i32;
+    // `mut`: the C decoder writes it on every call
+    static mut vita_jpeg_last_used_hw: i32;
 }
 
 fn downsample_box_slice(src: &[u8], src_w: usize, src_h: usize, max_side: usize) -> (Vec<u8>, usize, usize) {
