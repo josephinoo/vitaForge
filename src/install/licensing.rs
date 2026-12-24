@@ -28,7 +28,7 @@ fn extract_content_id_from_url(url: &str) -> Option<String> {
         return None;
     }
     for i in 0..=bytes.len() - 36 {
-        let sub = &url[i..i + 36];
+        let Some(sub) = url.get(i..i + 36) else { continue };
         let sub_bytes = sub.as_bytes();
         if sub_bytes[6] == b'-'
             && sub_bytes[16] == b'_'
@@ -125,6 +125,13 @@ pub fn get_license_for_entry(entry: &crate::data::AppEntry) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn content_id_is_found_next_to_non_ascii_text() {
+        let id = "UP0001-PCSE00001_00-0000000000000000";
+        assert_eq!(super::extract_content_id_from_url(&format!("http://x/\u{e9}/{id}/\u{e9}")).as_deref(), Some(id));
+        assert_eq!(super::extract_content_id_from_url(&"\u{e9}".repeat(40)), None);
+    }
+
     #[test]
     fn a_zrif_longer_than_a_license_is_refused_instead_of_overrunning_the_decoder() {
         assert_eq!(super::decode_zrif(&"A".repeat(1 << 20)), None);
