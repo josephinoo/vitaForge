@@ -291,6 +291,10 @@ mod sys {
             // SAFETY: `c` is a live C string and `db` is only written to.
             let rc = unsafe { sqlite3_open(c.as_ptr(), &mut db) };
             if rc != 0 || db.is_null() {
+                if !db.is_null() {
+                    // SAFETY: SQLite hands back a handle even when the open fails, and it must still be closed.
+                    unsafe { sqlite3_close(db) };
+                }
                 bail!("couldn't open {path} (sqlite {rc})");
             }
             Ok(Db(db))
