@@ -25,16 +25,18 @@ typedef enum {
 
 static void parse_sfo_content(const uint8_t* sfo, uint32_t sfo_size, char* category, char* title)
 {
-    if (get32le(sfo) != 0x46535000)
+    if (sfo_size < 20 || get32le(sfo) != 0x46535000)
         sys_error("ERROR: incorrect sfo signature\n");
     uint32_t keys = get32le(sfo + 8);
     uint32_t values = get32le(sfo + 12);
     uint32_t count = get32le(sfo + 16);
     int title_index = -1;
     int category_index = -1;
+    if (count > (sfo_size - 20) / 16) sys_error("ERROR: sfo information is too small\n");
     for (uint32_t i = 0; i < count; i++) {
-        if (i * 16 + 20 + 2 > sfo_size) sys_error("ERROR: sfo information is too small\n");
-        char* key = (char*)sfo + keys + get16le(sfo + i * 16 + 20);
+        uint64_t key_at = (uint64_t)keys + get16le(sfo + i * 16 + 20);
+        if (key_at >= sfo_size || !memchr(sfo + key_at, 0, sfo_size - (size_t)key_at)) sys_error("ERROR: bad sfo key\n");
+        const char* key = (const char*)sfo + key_at;
         if (strcmp(key, "TITLE") == 0) {
             if (title_index < 0) title_index = (int)i;
         } else if (strcmp(key, "STITLE") == 0) {
@@ -44,20 +46,23 @@ static void parse_sfo_content(const uint8_t* sfo, uint32_t sfo_size, char* categ
         }
     }
     if (title_index < 0) sys_error("ERROR: cannot find title from sfo\n");
-    char* value = (char*)sfo + values + get32le(sfo + title_index * 16 + 20 + 12);
-    size_t i, max = 255;
-    for (i = 0; i < max && *value; i++, value++) {
-        if ((*value >= 32 && *value < 127 && strchr("<>\"/\\|?*", *value) == NULL) || (uint8_t)*value >= 128) {
-            if (*value == ':') { *title++ = ' '; *title++ = '-'; max--; }
-            else *title++ = *value;
-        } else if (*value == 10) *title++ = ' ';
+    /* title and category are 256-byte buffers; every read stays inside sfo */
+    uint64_t at = (uint64_t)values + get32le(sfo + title_index * 16 + 20 + 12);
+    size_t out = 0;
+    for (; at < sfo_size && sfo[at] && out < 254; at++) {
+        uint8_t c = sfo[at];
+        if ((c >= 32 && c < 127 && strchr("<>\"/\\|?*", c) == NULL) || c >= 128) {
+            if (c == ':') { title[out++] = ' '; title[out++] = '-'; }
+            else title[out++] = (char)c;
+        } else if (c == 10) title[out++] = ' ';
     }
-    *title = 0;
+    title[out] = 0;
+    out = 0;
     if (category_index >= 0) {
-        value = (char*)sfo + values + get32le(sfo + category_index * 16 + 20 + 12);
-        while (*value) *category++ = *value++;
+        at = (uint64_t)values + get32le(sfo + category_index * 16 + 20 + 12);
+        for (; at < sfo_size && sfo[at] && out < 255; at++) category[out++] = (char)sfo[at];
     }
-    *category = 0;
+    category[out] = 0;
 }
 
 static void find_psp_sfo(const aes128_key* key, const aes128_key* ps3_key, const uint8_t* iv, sys_file pkg, uint64_t pkg_size, uint64_t enc_offset, uint64_t items_offset, uint32_t item_count, char* category, char* title)
