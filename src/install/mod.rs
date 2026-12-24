@@ -275,6 +275,13 @@ pub fn log_file(msg: &str) {
     let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
     if log.is_none() {
         let _ = std::fs::create_dir_all("ux0:data/vitaforge");
+        // The log only ever grew. Past 2 MB it becomes vitaforge.log.old (one kept) and a new one starts.
+        const LOG: &str = "ux0:data/vitaforge/vitaforge.log";
+        if std::fs::metadata(LOG).is_ok_and(|m| m.len() > 2 * 1024 * 1024) {
+            let old = format!("{LOG}.old");
+            let _ = std::fs::remove_file(&old);
+            let _ = std::fs::rename(LOG, &old);
+        }
         *log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -590,7 +597,7 @@ pub fn write_report(entry: &AppEntry, reason: &str) -> Result<String> {
 }
 /// Moves a leftover folder aside at once and deletes it on its own thread: deleting a
 /// killed 1.4 GB data extract in place held installs at "Resolving" for up to 30 min.
-fn discard_dir(path: &str) {
+pub(crate) fn discard_dir(path: &str) {
     discard_dir_into(Path::new(path), Path::new(TRASH_DIR));
 }
 
