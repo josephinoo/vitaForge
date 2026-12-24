@@ -172,6 +172,15 @@ for label, after in [("download", 100000), ("extraction", 300000)]:
     run_standby(q, after)
     check(f"standby during {label}: completes", state(q, "j19")["status"] == "completed" and open(w + "/out/d/b.bin", "rb").read() == big)
 
+# 20. a long history of finished jobs left in the queue must not hide the waiting ones
+q, w = new_case()
+for i in range(100):
+    job(q, w, f"a{i:03}", "file://" + good, size=good_size)
+    open(f"{q}a{i:03}.state", "w").write("status=completed\n")
+job(q, w, "b000", "file://" + good, size=good_size)
+run(q, ticks=5)
+check("history: a new job runs past 100 finished ones", os.path.exists(q + "b000.state") and state(q, "b000")["status"] == "completed")
+
 shutil.rmtree(root)
 print("worker: all passed" if not fails else f"worker: {fails} FAILED")
 sys.exit(1 if fails else 0)

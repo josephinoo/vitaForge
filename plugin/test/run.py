@@ -52,6 +52,15 @@ zp = mk("trunc", files)
 open(zp, "wb").write(open(zp, "rb").read()[:-40])
 check("truncated: format error (-2)", run(zp, os.path.join(root, "out_trunc")) == -2)
 
+# ZIP64 entry whose local header offset is past any file: used to read outside the window buffer
+import struct
+for lho in (0x7FFFFFFFFFFFFFF0, 0xFFFFFFFFFFFFFFF0, 1 << 40):
+    extra = struct.pack("<HHQ", 1, 8, lho)
+    cd = struct.pack("<IHHHHHHIIIHHHHHII", 0x02014b50, 45, 45, 0, 0, 0, 0, 0, 1, 1, 1, len(extra), 0, 0, 0, 0, 0xFFFFFFFF) + b"a" + extra
+    zp = os.path.join(root, "lho.zip")
+    open(zp, "wb").write(b"\0" * 64 + cd + struct.pack("<IHHHHIIH", 0x06054b50, 0, 0, 1, 1, len(cd), 64, 0))
+    check(f"zip64 bad offset {lho:#x}: format error (-2)", run(zp, os.path.join(root, "out_lho")) == -2)
+
 # Not a zip / missing file
 open(os.path.join(root, "junk.zip"), "wb").write(b"not a zip" * 20)
 check("junk: format error (-2)", run(os.path.join(root, "junk.zip"), os.path.join(root, "out_junk")) == -2)

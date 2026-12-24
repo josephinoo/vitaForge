@@ -24,8 +24,10 @@ typedef struct {
 static ctx_t C;
 static char found[64][64]; /* ids discovered in one scan (queue is small) */
 static int nfound;
+/* ponytail: past MAX_DONE + 64 finished jobs left in the queue new ones can starve again; the app should purge them */
+#define MAX_DONE 256
 /* Jobs already completed/failed/cancelled: never touched again, so skip their file reads every tick. */
-static char done_ids[64][64];
+static char done_ids[MAX_DONE][64];
 static int ndone, done_next;
 
 static int is_done(const char *id)
@@ -39,8 +41,8 @@ static void mark_done(const char *id)
 	if (is_done(id)) return;
 	strncpy(done_ids[done_next], id, 63); /* ring: a forgotten id just costs one re-read */
 	done_ids[done_next][63] = 0;
-	done_next = (done_next + 1) % 64;
-	if (ndone < 64) ndone++;
+	done_next = (done_next + 1) % MAX_DONE;
+	if (ndone < MAX_DONE) ndone++;
 }
 
 static void scan_cb(const char *name, void *u)
@@ -49,7 +51,8 @@ static void scan_cb(const char *name, void *u)
 	size_t n = strlen(name);
 	if (n > 4 && n < 64 && !strcmp(name + n - 4, ".job") && nfound < 64) {
 		memcpy(found[nfound], name, n - 4);
-		found[nfound++][n - 4] = 0;
+		found[nfound][n - 4] = 0;
+		if (!is_done(found[nfound])) nfound++; /* finished jobs must not fill the list and hide waiting ones */
 	}
 }
 
