@@ -1059,14 +1059,8 @@ fn compare(actual: &str, expected: &str) -> InstallState {
 }
 fn read_hash_file(path: &Path) -> Option<String> {
     let text = std::fs::read_to_string(path).ok()?;
-    let trimmed = text.trim();
-    if trimmed.len() >= HASH_LEN {
-        let candidate = &trimmed[..HASH_LEN];
-        if candidate.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Some(candidate.to_lowercase());
-        }
-    }
-    None
+    let candidate = text.trim().get(..HASH_LEN)?;
+    candidate.chars().all(|c| c.is_ascii_hexdigit()).then(|| candidate.to_lowercase())
 }
 pub(super) fn md5_file(path: &Path) -> Option<String> {
     let mut file = std::fs::File::open(path).ok()?;

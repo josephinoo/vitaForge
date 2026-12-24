@@ -3,8 +3,7 @@ use std::sync::OnceLock;
 const CLIENT_ID_PATH: &str = "ux0:data/vitaforge/client_id";
 
 pub fn display_name() -> String {
-    let id = get();
-    format!("VitaGuest-{}", &id[..id.len().min(4)])
+    format!("VitaGuest-{}", get().chars().take(4).collect::<String>())
 }
 pub fn get() -> &'static str {
     static ID: OnceLock<String> = OnceLock::new();
