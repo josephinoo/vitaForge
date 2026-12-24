@@ -433,7 +433,7 @@ mod keep_awake {
     }
 
     #[cfg(target_os = "vita")]
-    fn tick() {
+    pub fn tick() {
         use vitasdk_sys::*;
         // SAFETY: plain system call, takes no pointers.
         unsafe {
@@ -763,7 +763,17 @@ async fn install_pbp_pkg(
     let stage = format!("{mount}data/vitaforge/psp_stage/");
     let _ = std::fs::remove_dir_all(&stage);
     // On this thread, not a blocking worker: pkg2zip needs the install thread's 1 MB stack.
+    // That blocks this runtime for minutes, `keep_awake`'s own timer included, so tick from here.
+    #[cfg(target_os = "vita")]
+    let mut last_tick = std::time::Instant::now();
     let unpacked = pkg2zip::unpack(&pkg_path.to_string_lossy(), &stage, &mut |done, total| {
+        #[cfg(target_os = "vita")]
+        {
+            if last_tick.elapsed() >= std::time::Duration::from_secs(5) {
+                last_tick = std::time::Instant::now();
+                keep_awake::tick();
+            }
+        }
         let _ = tx.send(Progress::Extracting { done: (done / 1024) as u32, total: (total / 1024) as u32, file: 0, files: 0 });
         cancel.load(Ordering::Relaxed)
     })
@@ -2126,6 +2136,10 @@ fn extract_streaming(
     if count == 0xFFFF || cd_size == u32::MAX || cd_offset == u32::MAX {
         return Err(unsupported("zip64"));
     }
+    // The size comes from the file: 65535 entries fit well under the cap, a damaged zip asks for gigabytes.
+    if cd_offset as u64 + cd_size as u64 > total_bytes || cd_size as u64 > 64 * MB {
+        bail!("the zip index is corrupted");
+    }
     source.seek(SeekFrom::Start(cd_offset as u64))?;
     let mut cd = vec![0u8; cd_size as usize];
     source.read_exact(&mut cd)?;
@@ -2263,6 +2277,9 @@ fn extract_streaming(
                     }
                     crc.update(&buf[..n]);
                     size += n as u64;
+                    if size > entry.size {
+                        bail!("the game data was corrupted ({} is larger than declared), please try again", entry.name);
+                    }
                     if tx.send(Chunk::Data(buf, n)).is_err() {
                         return Ok(());
                     }
