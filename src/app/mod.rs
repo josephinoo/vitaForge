@@ -3072,14 +3072,7 @@ impl App {
 
 /// Preselects the extra language matching the app's UI language, else the default (0).
 fn preferred_data_language(app: &AppEntry, ui: crate::app::i18n::Language) -> usize {
-    use crate::app::i18n::Language;
-    let code = match ui {
-        Language::English => "en",
-        Language::Spanish => "es",
-        Language::French => "fr",
-        Language::Italian => "it",
-        Language::Portuguese => "pt",
-    };
+    let code = ui.code();
     app.game_data_languages
         .iter()
         .position(|l| l.language.split('-').next() == Some(code))

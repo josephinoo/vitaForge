@@ -4,6 +4,7 @@ const ES_ES_FTL: &str = include_str!("i18n/es-ES.ftl");
 const FR_FR_FTL: &str = include_str!("i18n/fr-FR.ftl");
 const IT_IT_FTL: &str = include_str!("i18n/it-IT.ftl");
 const PT_PT_FTL: &str = include_str!("i18n/pt-PT.ftl");
+const ZH_CN_FTL: &str = include_str!("i18n/zh-CN.ftl");
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Language {
     English,
@@ -11,9 +12,10 @@ pub enum Language {
     French,
     Italian,
     Portuguese,
+    Chinese,
 }
 impl Language {
-    pub const ALL: [Self; 5] = [Self::Spanish, Self::English, Self::French, Self::Italian, Self::Portuguese];
+    pub const ALL: [Self; 6] = [Self::Spanish, Self::English, Self::French, Self::Italian, Self::Portuguese, Self::Chinese];
     pub fn label(self) -> &'static str {
         match self {
             Self::Spanish => "Español",
@@ -21,6 +23,7 @@ impl Language {
             Self::French => "Français",
             Self::Italian => "Italiano",
             Self::Portuguese => "Português",
+            Self::Chinese => "简体中文",
         }
     }
     /// The language key news are published under ("es", "en"...).
@@ -31,6 +34,7 @@ impl Language {
             Self::French => "fr",
             Self::Italian => "it",
             Self::Portuguese => "pt",
+            Self::Chinese => "zh",
         }
     }
     pub fn detect() -> Self {
@@ -49,6 +53,8 @@ impl Language {
                         vitasdk_sys::SCE_SYSTEM_PARAM_LANG_ITALIAN => return Language::Italian,
                         vitasdk_sys::SCE_SYSTEM_PARAM_LANG_PORTUGUESE_PT
                         | vitasdk_sys::SCE_SYSTEM_PARAM_LANG_PORTUGUESE_BR => return Language::Portuguese,
+                        vitasdk_sys::SCE_SYSTEM_PARAM_LANG_CHINESE_S
+                        | vitasdk_sys::SCE_SYSTEM_PARAM_LANG_CHINESE_T => return Language::Chinese,
                         _ => {}
                     }
                 }
@@ -60,6 +66,7 @@ impl Language {
                 Some("fr") => return Language::French,
                 Some("it") => return Language::Italian,
                 Some("pt") => return Language::Portuguese,
+                Some("zh") => return Language::Chinese,
                 _ => {}
             }
         }
@@ -72,6 +79,7 @@ impl Language {
             static FR: LocalizedStrings = LocalizedStrings::resolve(&build_bundle("fr-FR", FR_FR_FTL));
             static IT: LocalizedStrings = LocalizedStrings::resolve(&build_bundle("it-IT", IT_IT_FTL));
             static PT: LocalizedStrings = LocalizedStrings::resolve(&build_bundle("pt-PT", PT_PT_FTL));
+            static ZH: LocalizedStrings = LocalizedStrings::resolve(&build_bundle("zh-CN", ZH_CN_FTL));
         }
         match self {
             Language::English => EN.with(f),
@@ -79,6 +87,7 @@ impl Language {
             Language::French => FR.with(f),
             Language::Italian => IT.with(f),
             Language::Portuguese => PT.with(f),
+            Language::Chinese => ZH.with(f),
         }
     }
     fn with_bundle<R>(self, f: impl FnOnce(&FluentBundle<FluentResource>) -> R) -> R {
@@ -88,6 +97,7 @@ impl Language {
             static FR_BUNDLE: FluentBundle<FluentResource> = build_bundle("fr-FR", FR_FR_FTL);
             static IT_BUNDLE: FluentBundle<FluentResource> = build_bundle("it-IT", IT_IT_FTL);
             static PT_BUNDLE: FluentBundle<FluentResource> = build_bundle("pt-PT", PT_PT_FTL);
+            static ZH_BUNDLE: FluentBundle<FluentResource> = build_bundle("zh-CN", ZH_CN_FTL);
         }
         match self {
             Language::English => EN_BUNDLE.with(f),
@@ -95,6 +105,7 @@ impl Language {
             Language::French => FR_BUNDLE.with(f),
             Language::Italian => IT_BUNDLE.with(f),
             Language::Portuguese => PT_BUNDLE.with(f),
+            Language::Chinese => ZH_BUNDLE.with(f),
         }
     }
     pub fn tr(self, id: &str) -> String {
@@ -1256,7 +1267,13 @@ mod tests {
     #[test]
     fn every_language_translates_every_message() {
         let english = ids(EN_US_FTL);
-        for (locale, ftl) in [("es-ES", ES_ES_FTL), ("fr-FR", FR_FR_FTL), ("it-IT", IT_IT_FTL), ("pt-PT", PT_PT_FTL)] {
+        for (locale, ftl) in [
+            ("es-ES", ES_ES_FTL),
+            ("fr-FR", FR_FR_FTL),
+            ("it-IT", IT_IT_FTL),
+            ("pt-PT", PT_PT_FTL),
+            ("zh-CN", ZH_CN_FTL),
+        ] {
             let present = ids(ftl);
             let missing: Vec<_> = english.iter().filter(|id| !present.contains(id)).collect();
             assert!(missing.is_empty(), "{locale} is missing {missing:?}");
@@ -1264,6 +1281,8 @@ mod tests {
         for lang in Language::ALL {
             assert!(!lang.tr("progress-extracting").is_empty());
             assert!(lang.tr_args("notify-install-failed", &[("title", "X"), ("reason", "y")]).contains('X'));
+            assert_eq!(lang.tr("weekdays-short").split_whitespace().count(), 7, "{lang:?} weekdays-short");
+            assert_eq!(lang.tr("months-short").split_whitespace().count(), 12, "{lang:?} months-short");
             for (code, _) in crate::data::api::REPORT_CATEGORIES {
                 let id = format!("report-cat-{code}");
                 let text = lang.tr(&id);
