@@ -71,10 +71,20 @@ fn compute() -> PluginStatus {
     if bg_jobs::native_ready(queue_dir, now) {
         return PluginStatus::Active;
     }
-    if installed {
+    // Without an active line taiHEN never loads it, however many reboots: offer the install again.
+    // An unreadable config.txt proves nothing, so it keeps the old answer.
+    if installed && tai::store::Store::system().load().map_or(true, |config| is_enabled(&config)) {
         return PluginStatus::NeedsReboot;
     }
     PluginStatus::NotInstalled
+}
+
+/// Whether `config.txt` loads the plugin: a commented-out line or one in another section doesn't.
+fn is_enabled(config: &tai::config::TaiConfig) -> bool {
+    config
+        .entries()
+        .iter()
+        .any(|e| e.enabled && e.section.as_deref() == Some(SECTION) && e.path.eq_ignore_ascii_case(INSTALLED_PATH))
 }
 
 fn differs(bundled: &str, installed: &str) -> bool {
@@ -124,11 +134,7 @@ pub fn install_or_update() -> Result<()> {
 
     let store = tai::store::Store::system();
     let res = store.edit("install vitaforge_bg.suprx", |config| {
-        let already_listed = config
-            .entries()
-            .iter()
-            .any(|e| e.path.eq_ignore_ascii_case(INSTALLED_PATH));
-        if !already_listed {
+        if !is_enabled(config) {
             config.add(SECTION, INSTALLED_PATH, |_| false);
         }
         Ok(())
@@ -165,4 +171,21 @@ pub fn uninstall() -> Result<()> {
     let _ = std::fs::remove_file(ICON_INSTALLED);
     super::log_file("Uninstalled vitaforge_bg.suprx");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_active_line_under_main_counts_as_enabled() {
+        let enabled = |text: &str| is_enabled(&tai::config::TaiConfig::parse(text));
+        assert!(enabled("*main\nur0:tai/vitaforge_bg.suprx\n"));
+        assert!(!enabled("*main\nur0:tai/henkaku.suprx\n"));
+        assert!(!enabled("*ALL\nur0:tai/vitaforge_bg.suprx\n"));
+        let mut config = tai::config::TaiConfig::parse("*main\n# ur0:tai/vitaforge_bg.suprx\n");
+        assert!(!is_enabled(&config), "a commented-out line is never loaded");
+        config.add(SECTION, INSTALLED_PATH, |_| false);
+        assert_eq!(config.render(), "*main\nur0:tai/vitaforge_bg.suprx\n");
+    }
 }
