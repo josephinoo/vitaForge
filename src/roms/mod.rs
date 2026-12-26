@@ -1,5 +1,5 @@
 //! VitaForge ROMs catalog & downloader for Azahar (`ux0:data/azahar/roms/`).
-//! Fetches gzipped snapshots from `https://vitaforge.josephinoo.dev/api/v1/roms/snapshot?type=3ds`
+//! Fetches gzipped snapshots from `<api_url>/roms/snapshot?type=3ds`
 //! with ETag (`If-None-Match`) caching, and reuses `crate::install::download::fetch_file`.
 
 use anyhow::{Context, Result, bail};
@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use tokio::sync::watch;
 
-pub const SNAPSHOT_API_BASE: &str = "https://vitaforge.josephinoo.dev/api/v1/roms/snapshot";
 pub const DEFAULT_ROM_TYPE: &str = "3ds";
 pub struct RomConsole {
     pub code: &'static str,
@@ -186,18 +185,17 @@ pub enum SnapshotFetch {
 }
 
 pub fn snapshot_url(rom_type: &str) -> String {
-    format!("{SNAPSHOT_API_BASE}?type={rom_type}")
+    format!("{}/roms/snapshot?type={rom_type}", crate::data::api::api_url().trim_end_matches('/'))
 }
 
-/// Catalog size without downloading the snapshot: a one-item page carries `total`.
-pub async fn fetch_total(rom_type: &str) -> Result<usize> {
+async fn fetch_total_once(rom_type: &str) -> Result<usize> {
     #[derive(Deserialize)]
     struct Page {
         total: usize,
     }
-    let base = SNAPSHOT_API_BASE.trim_end_matches("/snapshot");
+    let base = crate::data::api::api_url().trim_end_matches('/');
     let page: Page = crate::net::client()
-        .get(format!("{base}?type={rom_type}&limit=1"))
+        .get(format!("{base}/roms?type={rom_type}&limit=1"))
         .header("X-Client-ID", crate::data::client_id::get())
         .timeout(std::time::Duration::from_secs(15))
         .send()
@@ -208,13 +206,22 @@ pub async fn fetch_total(rom_type: &str) -> Result<usize> {
     Ok(page.total)
 }
 
+/// Catalog size without downloading the snapshot: a one-item page carries `total`.
+pub async fn fetch_total(rom_type: &str) -> Result<usize> {
+    match fetch_total_once(rom_type).await {
+        Ok(total) => Ok(total),
+        Err(first) if crate::data::api::switch_to_fallback() => fetch_total_once(rom_type).await.or(Err(first)),
+        Err(first) => Err(first),
+    }
+}
+
 pub fn parse_snapshot(json: &[u8]) -> Result<Vec<RomEntry>> {
     let parsed: SnapshotResponse =
         serde_json::from_slice(json).context("invalid VitaForge ROMs snapshot JSON")?;
     Ok(parsed.data)
 }
 
-pub async fn fetch_snapshot(rom_type: &str, etag: Option<&str>) -> Result<SnapshotFetch> {
+async fn fetch_snapshot_once(rom_type: &str, etag: Option<&str>) -> Result<SnapshotFetch> {
     let url = snapshot_url(rom_type);
     let mut req = crate::net::client().get(&url);
     if let Some(tag) = etag {
@@ -238,6 +245,16 @@ pub async fn fetch_snapshot(rom_type: &str, etag: Option<&str>) -> Result<Snapsh
         entries,
         etag: new_etag,
     })
+}
+
+pub async fn fetch_snapshot(rom_type: &str, etag: Option<&str>) -> Result<SnapshotFetch> {
+    match fetch_snapshot_once(rom_type, etag).await {
+        Ok(fetch) => Ok(fetch),
+        Err(first) if crate::data::api::switch_to_fallback() => {
+            fetch_snapshot_once(rom_type, etag).await.or(Err(first))
+        }
+        Err(first) => Err(first),
+    }
 }
 
 /// Downloads a ROM using `crate::install::download::fetch_file`
@@ -430,7 +447,7 @@ mod tests {
         assert_eq!(entries[1].icon_url, None);
         assert_eq!(
             snapshot_url(DEFAULT_ROM_TYPE),
-            "https://vitaforge.josephinoo.dev/api/v1/roms/snapshot?type=3ds"
+            format!("{}/roms/snapshot?type=3ds", crate::data::api::api_url().trim_end_matches('/'))
         );
     }
 }

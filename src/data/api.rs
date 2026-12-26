@@ -842,7 +842,14 @@ pub struct Social {
 }
 /// Everything published under News; one request when the app opens. Shape: `docs/news.md`.
 pub async fn fetch_news() -> anyhow::Result<Vec<super::news::Item>> {
-    Ok(request(reqwest::Method::GET, "/news").send().await?.error_for_status()?.json().await?)
+    async fn once() -> anyhow::Result<Vec<super::news::Item>> {
+        Ok(request(reqwest::Method::GET, "/news").send().await?.error_for_status()?.json().await?)
+    }
+    match once().await {
+        Ok(items) => Ok(items),
+        Err(first) if switch_to_fallback() => once().await.or(Err(first)),
+        Err(first) => Err(first),
+    }
 }
 pub async fn fetch_social(app_id: &str) -> anyhow::Result<Social> {
     Ok(send_authed(|| request(reqwest::Method::GET, &format!("/apps/{app_id}"))).await?.error_for_status()?.json().await?)
