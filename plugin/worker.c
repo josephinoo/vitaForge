@@ -552,6 +552,9 @@ static int load(const char *q, const char *id)
 int worker_tick(const char *qdir)
 {
 	Q = qdir;
+	int before;
+rescan:
+	before = ndone;
 	nfound = 0;
 	if (plat_list(qdir, scan_cb, NULL)) return 0;
 	/* oldest first: ids are increasing hex stamps, so shorter is older, then strcmp. The listing
@@ -598,6 +601,9 @@ int worker_tick(const char *qdir)
 		run();
 		return 1;
 	}
+	/* a full list of finished jobs may hide a waiting one: look again now, not after the 5 min sleep.
+	 * Only while done_ids grows, so it always ends. */
+	if (nfound == 64 && ndone > before) goto rescan;
 	if (end_pending) { end_pending = 0; notify_progress_end(end_title, end_how); }
 	return 0;
 }

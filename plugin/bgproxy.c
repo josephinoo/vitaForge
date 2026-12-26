@@ -171,3 +171,10 @@ int bg_claim(const char *qdir, const char *dir, char *id_out, int id_cap)
 	}
 	return 1;
 }
+
+int hook_target_ok(const uint16_t *op)
+{
+	if ((op[0] & 0xFE00) == 0xB400 || op[0] == 0xE92D) return 1; /* push / push.w */
+	/* another plugin hooked it first: taiHEN's jump at a 2 mod 4 address, nop + ldr.w pc, [pc]. It chains hooks. */
+	return op[0] == 0xBF00 && op[1] == 0xF8DF && op[2] == 0xF000;
+}

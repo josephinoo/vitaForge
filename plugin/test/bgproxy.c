@@ -67,6 +67,9 @@ int main(int argc, char **argv)
 	       && t == MIRROR_SIZE - MIRROR_RESERVE);
 	assert(bg_mirror_target("status=completed\n", &t) == 1 && t == MIRROR_SIZE);
 	assert(bg_mirror_target("status=failed\n", &t) < 0);
+	assert(hook_target_ok((const uint16_t[]){ 0xE92D, 0x4FF0, 0 }) && hook_target_ok((const uint16_t[]){ 0xB5F0, 0, 0 }));
+	assert(hook_target_ok((const uint16_t[]){ 0xBF00, 0xF8DF, 0xF000 })); /* hooked by another plugin */
+	assert(!hook_target_ok((const uint16_t[]){ 0xBF00, 0xBF00, 0xBF00 }) && !hook_target_ok((const uint16_t[]){ 0, 0, 0 }));
 	puts("bgproxy: all passed");
 	return 0;
 }

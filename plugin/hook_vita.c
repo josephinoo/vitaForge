@@ -258,11 +258,13 @@ int hook_start(const char *qdir)
 	SceKernelModuleInfo mod;
 	memset(&mod, 0, sizeof(mod));
 	mod.size = sizeof(mod);
-	if (sceKernelGetModuleInfo(info.modid, &mod) < 0 || off + 2 > mod.segments[0].memsz) return 0;
-	/* never hook blind: the target must start like a Thumb function (push / push.w) */
-	uint16_t op = *(const uint16_t *)((const char *)mod.segments[0].vaddr + off);
-	plat_log("export prologue", op);
-	if ((op & 0xFE00) != 0xB400 && op != 0xE92D) return 0;
+	if (sceKernelGetModuleInfo(info.modid, &mod) < 0 || off + 6 > mod.segments[0].memsz) return 0;
+	const uint16_t *op = (const uint16_t *)((const char *)mod.segments[0].vaddr + off);
+	plat_log("export prologue", op[0]);
+	if (!hook_target_ok(op)) {
+		plat_log("export hook refused, next", op[1] << 16 | op[2]);
+		return 0;
+	}
 	hook = taiHookFunctionOffset(&ref, info.modid, 0, off, 1, export_file);
 	plat_log("export hook", hook);
 	if (hook < 0) return 0;
