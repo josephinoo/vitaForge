@@ -246,6 +246,8 @@ data-heavy-pc-done = 我已复制数据包
 data-heavy-download-here = 在 Vita 上下载
 
 settings-credits = 致谢
+settings-support = 支持 VitaForge
+settings-support-body = 喜欢 VitaForge 吗？扫描二维码在 Ko-fi 请我喝杯咖啡，支持项目持续开发。
 credits-body =
     开发：josephinoo 及 VitaForge 贡献者。
     目录：DrDecki — VitaDBtoo-db；Rinnegatamante — VitaDB。

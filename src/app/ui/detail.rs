@@ -2683,7 +2683,7 @@ fn language_name(code: &str) -> String {
 }
 
 /// Draws `text` as a QR code (black modules on a white quiet zone) in a `side` px square.
-fn paint_qr(ui: &mut egui::Ui, text: &str, side: f32) {
+pub(crate) fn paint_qr(ui: &mut egui::Ui, text: &str, side: f32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, 4.0, egui::Color32::WHITE);

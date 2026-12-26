@@ -246,6 +246,8 @@ data-heavy-pc-done = I COPIED THE DATA
 data-heavy-download-here = DOWNLOAD ON VITA
 
 settings-credits = Credits
+settings-support = Support VitaForge
+settings-support-body = Enjoying VitaForge? Scan the QR code to buy me a coffee on Ko-fi and support development.
 credits-body =
     Development: josephinoo and VitaForge contributors.
     Catalog: DrDecki — VitaDBtoo-db; Rinnegatamante — VitaDB.

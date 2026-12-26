@@ -655,6 +655,7 @@ fn content(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCommand
         }
     }
     if section == Section::About {
+        support_card(ui, lang);
         credits(ui, lang);
     }
 }
@@ -1511,6 +1512,30 @@ fn about_card(ui: &mut egui::Ui, lang: Language, catalog_count: usize) {
                         .size(FONT_SMALL)
                         .color(pal().text_dim),
                     );
+                });
+            });
+        });
+}
+
+const KOFI_URL: &str = "https://ko-fi.com/josephinoo";
+
+fn support_card(ui: &mut egui::Ui, lang: Language) {
+    ui.add_space(4.0);
+    egui::Frame::new()
+        .fill(pal().text.gamma_multiply(0.06))
+        .corner_radius(RADIUS_MD)
+        .inner_margin(egui::Margin::symmetric(16, 14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                super::detail::paint_qr(ui, KOFI_URL, 96.0);
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    ui.label(egui::RichText::new(lang.tr("settings-support")).size(FONT_BODY).strong().color(pal().text));
+                    ui.add_space(2.0);
+                    ui.add(egui::Label::new(egui::RichText::new(lang.tr("settings-support-body")).size(FONT_SMALL).color(pal().text_dim)).wrap());
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("ko-fi.com/josephinoo").size(FONT_SMALL).strong().color(pal().accent_soft));
                 });
             });
         });
