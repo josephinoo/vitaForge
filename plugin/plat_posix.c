@@ -69,8 +69,26 @@ int plat_mkdir_p(const char *path)
 		}
 	return 0;
 }
-void *plat_alloc(size_t n) { return malloc(n); }
-void plat_free(void *p) { free(p); }
+/* PLAT_MEM_LIMIT=<bytes>: caps live plat_alloc bytes (simulates tight SceShell memory) */
+static size_t mem_used;
+void *plat_alloc(size_t n)
+{
+	static long long lim = -2;
+	if (lim == -2) { const char *e = getenv("PLAT_MEM_LIMIT"); lim = e ? atoll(e) : -1; }
+	if (lim >= 0 && mem_used + n > (size_t)lim) return NULL;
+	size_t *p = (size_t *)malloc(n + 16);
+	if (!p) return NULL;
+	p[0] = n;
+	mem_used += n;
+	return (char *)p + 16;
+}
+void plat_free(void *p)
+{
+	if (!p) return;
+	size_t *hdr = (size_t *)((char *)p - 16);
+	mem_used -= hdr[0];
+	free(hdr);
+}
 uint64_t plat_now(void) { return (uint64_t)time(NULL); }
 void plat_sleep_ms(uint32_t ms) { if (!getenv("PLAT_FAST")) usleep(ms * 1000); } /* tests skip backoff waits */
 int plat_list(const char *dir, void (*cb)(const char *, void *), void *u)

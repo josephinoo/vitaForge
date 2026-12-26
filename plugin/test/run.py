@@ -223,6 +223,12 @@ d = os.path.join(root, "out_deep")
 env = dict(os.environ, PLAT_DEEP="deep.txt")
 check("too deep: skipped, the rest extracted", subprocess.run([CLI, zp, d, "2"], capture_output=True, text=True, env=env).stdout.strip() == "0" and open(d + "/ok.txt").read() == "ok" and not os.path.exists(os.path.join(d, deep)))
 
+# tight SceShell memory: drops optional 2x64 KB read windows and steps chunk size down (report 480)
+zp = mk("lowmem", [("a/big.bin", big), ("b/small.txt", b"hello")])
+d = os.path.join(root, "out_lowmem")
+env = dict(os.environ, PLAT_MEM_LIMIT="98304")
+check("low memory: extracts within 96 KB", subprocess.run([CLI, zp, d, "2"], capture_output=True, text=True, env=env).stdout.strip() == "0" and open(d + "/a/big.bin", "rb").read() == big and open(d + "/b/small.txt").read() == "hello")
+
 shutil.rmtree(root)
 print("zipx: all passed" if not fails else f"zipx: {fails} FAILED")
 sys.exit(1 if fails else 0)

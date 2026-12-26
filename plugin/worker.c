@@ -443,6 +443,13 @@ static void run_job(void)
 	dl_on_data = C.job.md5[0] ? live_md5_data : NULL;
 	int have_file = plat_file_size(C.job.dest) >= 0 && (C.job.size == 0 || (uint64_t)plat_file_size(C.job.dest) == C.job.size);
 	if (!have_file) {
+		/* make sure the target folder (e.g. a ROM directory) exists before opening .part */
+		const char *slash = strrchr(part, '/');
+		if (slash && slash > part && slash[-1] != ':') {
+			char dir[600];
+			size_t dlen = (size_t)(slash - part);
+			if (dlen < sizeof(dir)) { memcpy(dir, part, dlen); dir[dlen] = 0; plat_mkdir_p(dir); }
+		}
 		int tries = 0, rc = DL_E_NET, http = 0;
 		set(JS_DOWNLOADING, NULL);
 		while (tries < MAX_TRIES) {

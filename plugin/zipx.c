@@ -41,6 +41,13 @@ enum { WIN = 65536, WIN_MAX_REQ = 16384 };
 static struct { unsigned char *buf; int64_t off; uint32_t len; } W[2];
 static int w_next;
 
+static void drop_windows(void)
+{
+	plat_free(W[0].buf);
+	plat_free(W[1].buf);
+	memset(W, 0, sizeof(W));
+}
+
 static int raw_read_at(int fd, int64_t off, void *buf, uint32_t n);
 
 /* "extract: disk error" was any of ~15 failures: worker.log now says which, with the SCE code
@@ -149,10 +156,12 @@ static int read_entry(int fd, int64_t off, entry_t *e)
 /* Finds the central directory: offset and entry count. */
 static int find_cd(int fd, int64_t fsize, int64_t *cd_off, uint64_t *count)
 {
-	enum { TAIL_CAP = 65536 + 22 + 64 };
-	unsigned char *tail = (unsigned char *)plat_alloc(TAIL_CAP);
-	if (!tail) return io_fail("zipx: out of memory", TAIL_CAP, NULL);
-	int64_t span = fsize < (int64_t)TAIL_CAP ? fsize : (int64_t)TAIL_CAP;
+	enum { TAIL_CAP = 65536 + 22 + 64, TAIL_MIN = 4096 };
+	size_t cap = TAIL_CAP;
+	unsigned char *tail = (unsigned char *)plat_alloc(cap);
+	if (!tail) { cap = TAIL_MIN; tail = (unsigned char *)plat_alloc(cap); }
+	if (!tail) return io_fail("zipx: out of memory", (int64_t)cap, NULL);
+	int64_t span = fsize < (int64_t)cap ? fsize : (int64_t)cap;
 	if (span < 22 || read_at(fd, fsize - span, tail, (uint32_t)span)) {
 		plat_free(tail);
 		return ZIPX_E_FORMAT;
@@ -196,7 +205,7 @@ uint32_t zipx_files;
 uint64_t zipx_meta_us, zipx_inflate_us, zipx_io_us;
 uint64_t zipx_meta_max_us, zipx_inflate_max_us, zipx_io_max_us; /* worst single call: a long SceIo op can't be yielded out of */
 #define ACC(k, d) do { uint64_t d_ = (d); zipx_##k##_us += d_; if (d_ > zipx_##k##_max_us) zipx_##k##_max_us = d_; } while (0)
-static struct { unsigned char *in, *out; z_stream zs; int zready; } X;
+static struct { unsigned char *in, *out; uint32_t chunk; z_stream zs; int zready; } X;
 static char made_dirs[8][256]; /* recent parents made, so their files skip mkdir_p (zips alternate folders) */
 static unsigned made_next;
 
@@ -282,7 +291,15 @@ static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
 			memset(&X.zs, 0, sizeof(X.zs));
 			X.zs.zalloc = zalloc_cb;
 			X.zs.zfree = zfree_cb;
-			if (inflateInit2(&X.zs, -15) != Z_OK) { plat_close(out); plat_remove(part_path); return io_fail("zipx: inflate init failed", 0, NULL); }
+			if (inflateInit2(&X.zs, -15) != Z_OK) {
+				if (W[0].buf || W[1].buf) {
+					drop_windows();
+					memset(&X.zs, 0, sizeof(X.zs));
+					X.zs.zalloc = zalloc_cb;
+					X.zs.zfree = zfree_cb;
+				}
+				if (inflateInit2(&X.zs, -15) != Z_OK) { plat_close(out); plat_remove(part_path); return io_fail("zipx: inflate init failed", 0, NULL); }
+			}
 			X.zready = 1;
 		} else if (inflateReset(&X.zs) != Z_OK) { plat_close(out); plat_remove(part_path); return io_fail("zipx: inflate reset failed", 0, NULL); }
 		zsp = &X.zs;
@@ -291,7 +308,7 @@ static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
 
 	int stream_end = 0;
 	while (rc == ZIPX_OK && !stream_end && (left > 0 || (e->method == 8 && zs.avail_in))) {
-		uint32_t n = left > CHUNK ? CHUNK : (uint32_t)left;
+		uint32_t n = left > X.chunk ? X.chunk : (uint32_t)left;
 		if (n) {
 			uint64_t t0 = plat_us();
 			/* small pieces come from the read window, big ones straight from the card */
@@ -316,12 +333,12 @@ static int extract_one(int fd, const entry_t *e, const char *dir, int overwrite,
 			zs.avail_in = n;
 			do {
 				zs.next_out = out_buf;
-				zs.avail_out = CHUNK;
+				zs.avail_out = X.chunk;
 				uint64_t t0 = plat_us();
 				int z = inflate(&zs, Z_NO_FLUSH);
 				ACC(inflate, plat_us() - t0);
 				if (z != Z_OK && z != Z_STREAM_END && z != Z_BUF_ERROR) { rc = ZIPX_E_FORMAT; break; }
-				uint32_t have = CHUNK - zs.avail_out;
+				uint32_t have = X.chunk - zs.avail_out;
 				if (have) {
 					if (wrote > e->usize || have > e->usize - wrote) { rc = ZIPX_E_CRC; break; }
 					uint64_t t1 = plat_us();
@@ -422,9 +439,18 @@ int zipx_extract(const char *zip_path, const char *dest_dir, int overwrite, zipx
 	made_next = 0;
 	memset(&X, 0, sizeof(X));
 	if (rc == ZIPX_OK) {
-		X.in = (unsigned char *)plat_alloc(CHUNK);
-		X.out = (unsigned char *)plat_alloc(CHUNK);
-		if (!X.in || !X.out) rc = io_fail("zipx: out of memory", CHUNK, NULL);
+		/* Drop the optional read cache first, then step the chunk size down before giving up (report 480). */
+		static const uint32_t sizes[] = { CHUNK, CHUNK, 16384, 4096 };
+		for (int k = 0; k < 4; k++) {
+			if (k == 1) drop_windows();
+			X.chunk = sizes[k];
+			X.in = (unsigned char *)plat_alloc(X.chunk);
+			X.out = (unsigned char *)plat_alloc(X.chunk);
+			if (X.in && X.out) break;
+			plat_free(X.in); plat_free(X.out);
+			X.in = X.out = NULL;
+		}
+		if (!X.in || !X.out) rc = io_fail("zipx: out of memory", X.chunk, NULL);
 	}
 	uint64_t done = 0;
 	for (uint64_t i = 0, off = (uint64_t)cd; rc == ZIPX_OK && i < count; i++) {
@@ -435,7 +461,7 @@ int zipx_extract(const char *zip_path, const char *dest_dir, int overwrite, zipx
 		 * fails now and then: reopen the zip and redo this entry instead of losing the whole job */
 		for (int t = 0; rc == ZIPX_E_IO && t < IO_RETRIES; t++) {
 			int64_t left_b = plat_free_space(dest_dir);
-			if (left_b >= 0 && left_b < CHUNK) { rc = ZIPX_E_SPACE; break; }
+			if (left_b >= 0 && left_b < (int64_t)X.chunk) { rc = ZIPX_E_SPACE; break; }
 			plat_log("zipx: io retry", t + 1);
 			plat_sleep_ms(1000u << t);
 			done = before;
@@ -456,9 +482,7 @@ int zipx_extract(const char *zip_path, const char *dest_dir, int overwrite, zipx
 	plat_free(X.in);
 	plat_free(X.out);
 	memset(&X, 0, sizeof(X));
-	plat_free(W[0].buf);
-	plat_free(W[1].buf);
-	memset(W, 0, sizeof(W));
+	drop_windows();
 	if (fd >= 0) plat_close(fd);
 	return rc;
 }

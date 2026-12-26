@@ -319,7 +319,7 @@ static int dl_get_parallel(const char *url, const char *part, int64_t have, dl_p
 	if (!bufs) return DL_E_FALLBACK;
 
 	int out = plat_open(part, PLAT_A);
-	if (out < 0) { plat_free(bufs); return DL_E_IO; }
+	if (out < 0) { plat_log("dl_par open file err", out); plat_free(bufs); return DL_E_IO; }
 
 	plat_log("par start MB", (int64_t)(total >> 20));
 	if (cb && cb((uint64_t)have, total, user)) { plat_close(out); plat_free(bufs); return DL_E_CANCEL; }
@@ -382,7 +382,7 @@ static int dl_get_parallel(const char *url, const char *part, int64_t have, dl_p
 			uint64_t t0 = plat_us();
 			int w = plat_write(out, src, len);
 			write_us += plat_us() - t0;
-			if (w != (int)len) { rc = DL_E_IO; break; }
+			if (w != (int)len) { plat_log("dl_par write err", w); rc = DL_E_IO; break; }
 			if (dl_on_data) dl_on_data(src, len, off);
 			have += (int64_t)len;
 			win_bytes += len;
@@ -495,7 +495,7 @@ int dl_get(const char *url, const char *part, dl_progress cb, void *user, int *s
 	unsigned char *rbuf = (unsigned char *)plat_alloc(RBUF_SZ);
 	if (!rbuf) { rc = DL_E_NET; goto done; }
 	out = plat_open(part, PLAT_A);
-	if (out < 0) { rc = DL_E_IO; plat_free(rbuf); goto done; }
+	if (out < 0) { plat_log("dl_get open file err", out); rc = DL_E_IO; plat_free(rbuf); goto done; }
 	/* show the progress notification and check cancel right after 200/206, not after the first 128 KiB */
 	if (cb && cb((uint64_t)have, total, user)) { rc = DL_E_CANCEL; plat_free(rbuf); goto done; }
 	uint64_t win_us = plat_us(), read_us = 0, write_us = 0, cb_us = 0, win_bytes = 0;
@@ -518,7 +518,7 @@ int dl_get(const char *url, const char *part, dl_progress cb, void *user, int *s
 			uint64_t t0 = plat_us();
 			int w = plat_write(out, rbuf, (uint32_t)fill);
 			write_us += plat_us() - t0;
-			if (w != fill) { rc = DL_E_IO; break; }
+			if (w != fill) { plat_log("dl_get write err", w); rc = DL_E_IO; break; }
 			if (dl_on_data) dl_on_data(rbuf, (uint32_t)fill, (uint64_t)have);
 			have += fill;
 			win_bytes += (uint64_t)fill;
