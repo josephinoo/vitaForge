@@ -5,6 +5,8 @@ const FR_FR_FTL: &str = include_str!("i18n/fr-FR.ftl");
 const IT_IT_FTL: &str = include_str!("i18n/it-IT.ftl");
 const PT_PT_FTL: &str = include_str!("i18n/pt-PT.ftl");
 const PT_BR_FTL: &str = include_str!("i18n/pt-BR.ftl");
+const DE_DE_FTL: &str = include_str!("i18n/de-DE.ftl");
+const RU_RU_FTL: &str = include_str!("i18n/ru-RU.ftl");
 const ZH_CN_FTL: &str = include_str!("i18n/zh-CN.ftl");
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Language {
@@ -14,16 +16,20 @@ pub enum Language {
     Italian,
     Portuguese,
     PortugueseBrazil,
+    German,
+    Russian,
     Chinese,
 }
 impl Language {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::Spanish,
         Self::English,
         Self::French,
         Self::Italian,
         Self::Portuguese,
         Self::PortugueseBrazil,
+        Self::German,
+        Self::Russian,
         Self::Chinese,
     ];
     pub fn label(self) -> &'static str {
@@ -34,6 +40,8 @@ impl Language {
             Self::Italian => "Italiano",
             Self::Portuguese => "Português (Portugal)",
             Self::PortugueseBrazil => "Português (Brasil)",
+            Self::German => "Deutsch",
+            Self::Russian => "Русский",
             Self::Chinese => "简体中文",
         }
     }
@@ -45,6 +53,8 @@ impl Language {
             Self::French => "fr",
             Self::Italian => "it",
             Self::Portuguese | Self::PortugueseBrazil => "pt",
+            Self::German => "de",
+            Self::Russian => "ru",
             Self::Chinese => "zh",
         }
     }
@@ -64,6 +74,8 @@ impl Language {
                         vitasdk_sys::SCE_SYSTEM_PARAM_LANG_ITALIAN => return Language::Italian,
                         vitasdk_sys::SCE_SYSTEM_PARAM_LANG_PORTUGUESE_PT => return Language::Portuguese,
                         vitasdk_sys::SCE_SYSTEM_PARAM_LANG_PORTUGUESE_BR => return Language::PortugueseBrazil,
+                        vitasdk_sys::SCE_SYSTEM_PARAM_LANG_GERMAN => return Language::German,
+                        vitasdk_sys::SCE_SYSTEM_PARAM_LANG_RUSSIAN => return Language::Russian,
                         vitasdk_sys::SCE_SYSTEM_PARAM_LANG_CHINESE_S
                         | vitasdk_sys::SCE_SYSTEM_PARAM_LANG_CHINESE_T => return Language::Chinese,
                         _ => {}
@@ -81,6 +93,8 @@ impl Language {
                 Some("fr") => return Language::French,
                 Some("it") => return Language::Italian,
                 Some("pt") => return Language::Portuguese,
+                Some("de") => return Language::German,
+                Some("ru") => return Language::Russian,
                 Some("zh") => return Language::Chinese,
                 _ => {}
             }
@@ -95,6 +109,8 @@ impl Language {
             static IT: LocalizedStrings = LocalizedStrings::resolve(&build_bundle("it-IT", IT_IT_FTL));
             static PT: LocalizedStrings = LocalizedStrings::resolve(&build_bundle("pt-PT", PT_PT_FTL));
             static PT_BR: LocalizedStrings = LocalizedStrings::resolve(&build_bundle("pt-BR", PT_BR_FTL));
+            static DE: LocalizedStrings = LocalizedStrings::resolve(&build_bundle("de-DE", DE_DE_FTL));
+            static RU: LocalizedStrings = LocalizedStrings::resolve(&build_bundle("ru-RU", RU_RU_FTL));
             static ZH: LocalizedStrings = LocalizedStrings::resolve(&build_bundle("zh-CN", ZH_CN_FTL));
         }
         match self {
@@ -104,6 +120,8 @@ impl Language {
             Language::Italian => IT.with(f),
             Language::Portuguese => PT.with(f),
             Language::PortugueseBrazil => PT_BR.with(f),
+            Language::German => DE.with(f),
+            Language::Russian => RU.with(f),
             Language::Chinese => ZH.with(f),
         }
     }
@@ -115,6 +133,8 @@ impl Language {
             static IT_BUNDLE: FluentBundle<FluentResource> = build_bundle("it-IT", IT_IT_FTL);
             static PT_BUNDLE: FluentBundle<FluentResource> = build_bundle("pt-PT", PT_PT_FTL);
             static PT_BR_BUNDLE: FluentBundle<FluentResource> = build_bundle("pt-BR", PT_BR_FTL);
+            static DE_BUNDLE: FluentBundle<FluentResource> = build_bundle("de-DE", DE_DE_FTL);
+            static RU_BUNDLE: FluentBundle<FluentResource> = build_bundle("ru-RU", RU_RU_FTL);
             static ZH_BUNDLE: FluentBundle<FluentResource> = build_bundle("zh-CN", ZH_CN_FTL);
         }
         match self {
@@ -124,6 +144,8 @@ impl Language {
             Language::Italian => IT_BUNDLE.with(f),
             Language::Portuguese => PT_BUNDLE.with(f),
             Language::PortugueseBrazil => PT_BR_BUNDLE.with(f),
+            Language::German => DE_BUNDLE.with(f),
+            Language::Russian => RU_BUNDLE.with(f),
             Language::Chinese => ZH_BUNDLE.with(f),
         }
     }
@@ -1330,6 +1352,8 @@ mod tests {
             ("it-IT", IT_IT_FTL),
             ("pt-PT", PT_PT_FTL),
             ("pt-BR", PT_BR_FTL),
+            ("de-DE", DE_DE_FTL),
+            ("ru-RU", RU_RU_FTL),
             ("zh-CN", ZH_CN_FTL),
         ] {
             let present = ids(ftl);
