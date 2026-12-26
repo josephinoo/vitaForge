@@ -152,20 +152,58 @@ impl Language {
             "indie" => Some("genre-indie"),
             "music" => Some("genre-music"),
             "pinball" => Some("genre-pinball"),
-            "platform" => Some("genre-platform"),
-            "role-playing (rpg)" => Some("genre-rpg"),
+            "platform" | "platformer" => Some("genre-platform"),
+            "role-playing (rpg)" | "rpg" => Some("genre-rpg"),
             "racing" => Some("genre-racing"),
             "shooter" => Some("genre-shooter"),
-            "simulation" => Some("genre-simulation"),
-            "sports" => Some("genre-sports"),
+            "simulation" | "simulator" => Some("genre-simulation"),
+            "sports" | "sport" => Some("genre-sports"),
             "strategy" => Some("genre-strategy"),
             "puzzle" => Some("genre-puzzle"),
             "action" => Some("genre-action"),
             "family" => Some("genre-family"),
             "educational" => Some("genre-educational"),
+            "other" => Some("genre-other"),
+            "point-and-click" => Some("genre-point-and-click"),
+            "quiz/trivia" => Some("genre-quiz-trivia"),
+            "real time strategy (rts)" => Some("genre-rts"),
+            "tactical" => Some("genre-tactical"),
+            "turn-based strategy (tbs)" => Some("genre-tbs"),
+            "visual novel" => Some("genre-visual-novel"),
             _ => None,
         };
         message_id.map_or_else(|| genre.to_owned(), |id| self.with_bundle(|bundle| format_message(bundle, id, None)))
+    }
+    pub fn region_label(self, region: &str) -> String {
+        let message_id = match region.trim().to_ascii_lowercase().as_str() {
+            "usa" => Some("region-usa"),
+            "europe" => Some("region-europe"),
+            "japan" => Some("region-japan"),
+            "world" => Some("region-world"),
+            "spain" => Some("region-spain"),
+            "france" => Some("region-france"),
+            "germany" => Some("region-germany"),
+            "italy" => Some("region-italy"),
+            "united kingdom" => Some("region-united-kingdom"),
+            "australia" => Some("region-australia"),
+            "canada" => Some("region-canada"),
+            "brazil" => Some("region-brazil"),
+            "mexico" => Some("region-mexico"),
+            "china" => Some("region-china"),
+            "korea" => Some("region-korea"),
+            "taiwan" => Some("region-taiwan"),
+            "netherlands" => Some("region-netherlands"),
+            "russia" => Some("region-russia"),
+            "sweden" => Some("region-sweden"),
+            "denmark" => Some("region-denmark"),
+            "finland" => Some("region-finland"),
+            "norway" => Some("region-norway"),
+            "greece" => Some("region-greece"),
+            "scandinavia" => Some("region-scandinavia"),
+            "unknown" => Some("region-unknown"),
+            _ => None,
+        };
+        message_id.map_or_else(|| region.to_owned(), |id| self.with_bundle(|bundle| format_message(bundle, id, None)))
     }
     pub fn all_genres_label(self) -> String {
         self.with_bundle(|bundle| format_message(bundle, "genre-all", None))
@@ -1298,6 +1336,14 @@ mod tests {
         assert_eq!(Language::Spanish.update(), "ACTUALIZAR");
         assert_eq!(Language::English.no_results(), "No homebrews found");
         assert_eq!(Language::Spanish.no_results(), "No se encontraron resultados");
+        assert_eq!(Language::Spanish.genre_label("Platformer"), "Plataformas");
+        assert_eq!(Language::Spanish.genre_label("RPG"), "Rol (RPG)");
+        assert_eq!(Language::Spanish.genre_label("Simulator"), "Simulación");
+        assert_eq!(Language::Spanish.genre_label("Sport"), "Deportes");
+        assert_eq!(Language::Spanish.genre_label("Other"), "Otros");
+        assert_eq!(Language::Spanish.region_label("Europe"), "Europa");
+        assert_eq!(Language::Spanish.region_label("Spain"), "España");
+        assert_eq!(Language::Chinese.region_label("Japan"), "日本");
     }
     #[test]
     fn interpolated_strings_substitute_args() {
