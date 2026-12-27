@@ -1,5 +1,5 @@
 //! VitaForge ROMs catalog & downloader for Azahar (`ux0:data/azahar/roms/`).
-//! Fetches gzipped snapshots from `https://vitaforge.josephinoo.dev/api/v1/roms/snapshot?type=3ds`
+//! Fetches gzipped snapshots from `<api_url>/roms/snapshot?type=3ds`
 //! with ETag (`If-None-Match`) caching, and reuses `crate::install::download::fetch_file`.
 
 use anyhow::{Context, Result, bail};
@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use tokio::sync::watch;
 
-pub const SNAPSHOT_API_BASE: &str = "https://vitaforge.josephinoo.dev/api/v1/roms/snapshot";
 pub const DEFAULT_ROM_TYPE: &str = "3ds";
 pub struct RomConsole {
     pub code: &'static str,
@@ -186,18 +185,17 @@ pub enum SnapshotFetch {
 }
 
 pub fn snapshot_url(rom_type: &str) -> String {
-    format!("{SNAPSHOT_API_BASE}?type={rom_type}")
+    format!("{}/roms/snapshot?type={rom_type}", crate::data::api::api_url().trim_end_matches('/'))
 }
 
-/// Catalog size without downloading the snapshot: a one-item page carries `total`.
-pub async fn fetch_total(rom_type: &str) -> Result<usize> {
+async fn fetch_total_once(rom_type: &str) -> Result<usize> {
     #[derive(Deserialize)]
     struct Page {
         total: usize,
     }
-    let base = SNAPSHOT_API_BASE.trim_end_matches("/snapshot");
+    let base = crate::data::api::api_url().trim_end_matches('/');
     let page: Page = crate::net::client()
-        .get(format!("{base}?type={rom_type}&limit=1"))
+        .get(format!("{base}/roms?type={rom_type}&limit=1"))
         .header("X-Client-ID", crate::data::client_id::get())
         .timeout(std::time::Duration::from_secs(15))
         .send()
@@ -208,13 +206,22 @@ pub async fn fetch_total(rom_type: &str) -> Result<usize> {
     Ok(page.total)
 }
 
+/// Catalog size without downloading the snapshot: a one-item page carries `total`.
+pub async fn fetch_total(rom_type: &str) -> Result<usize> {
+    match fetch_total_once(rom_type).await {
+        Ok(total) => Ok(total),
+        Err(first) if crate::data::api::switch_to_fallback() => fetch_total_once(rom_type).await.or(Err(first)),
+        Err(first) => Err(first),
+    }
+}
+
 pub fn parse_snapshot(json: &[u8]) -> Result<Vec<RomEntry>> {
     let parsed: SnapshotResponse =
         serde_json::from_slice(json).context("invalid VitaForge ROMs snapshot JSON")?;
     Ok(parsed.data)
 }
 
-pub async fn fetch_snapshot(rom_type: &str, etag: Option<&str>) -> Result<SnapshotFetch> {
+async fn fetch_snapshot_once(rom_type: &str, etag: Option<&str>) -> Result<SnapshotFetch> {
     let url = snapshot_url(rom_type);
     let mut req = crate::net::client().get(&url);
     if let Some(tag) = etag {
@@ -240,6 +247,16 @@ pub async fn fetch_snapshot(rom_type: &str, etag: Option<&str>) -> Result<Snapsh
     })
 }
 
+pub async fn fetch_snapshot(rom_type: &str, etag: Option<&str>) -> Result<SnapshotFetch> {
+    match fetch_snapshot_once(rom_type, etag).await {
+        Ok(fetch) => Ok(fetch),
+        Err(first) if crate::data::api::switch_to_fallback() => {
+            fetch_snapshot_once(rom_type, etag).await.or(Err(first))
+        }
+        Err(first) => Err(first),
+    }
+}
+
 /// Downloads a ROM using `crate::install::download::fetch_file`
 /// (parallel range resume + Archive.org fastest node + MD5 check) and extracts `.zip` into `storage_dir`.
 pub async fn download_rom(
@@ -248,7 +265,7 @@ pub async fn download_rom(
     tx: &watch::Sender<crate::install::Progress>,
     cancel: &AtomicBool,
 ) -> Result<PathBuf> {
-    std::fs::create_dir_all(storage_dir)
+    crate::install::ensure_dir(storage_dir)
         .with_context(|| format!("failed to create {}", storage_dir.display()))?;
 
     let file_name = Path::new(&entry.filename)
@@ -341,25 +358,34 @@ pub fn extract_rom_zip(
         let out_file = std::fs::File::create(&target)
             .with_context(|| format!("failed to create {}", target.display()))?;
         let mut out = std::io::BufWriter::with_capacity(512 * 1024, out_file);
-        loop {
-            let n = entry.read(&mut buf)?;
-            if n == 0 {
-                break;
+        let copied = (|| -> Result<()> {
+            loop {
+                let n = entry.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                out.write_all(&buf[..n])?;
+                done_bytes += n as u64;
+                let done_mib = (done_bytes / MIB) as u32;
+                if done_mib != last_reported_mib {
+                    last_reported_mib = done_mib;
+                    let _ = tx.send(crate::install::Progress::Extracting {
+                        done: done_mib,
+                        total: total_mib,
+                        file: (i + 1) as u32,
+                        files: total_files,
+                    });
+                }
             }
-            out.write_all(&buf[..n])?;
-            done_bytes += n as u64;
-            let done_mib = (done_bytes / MIB) as u32;
-            if done_mib != last_reported_mib {
-                last_reported_mib = done_mib;
-                let _ = tx.send(crate::install::Progress::Extracting {
-                    done: done_mib,
-                    total: total_mib,
-                    file: (i + 1) as u32,
-                    files: total_files,
-                });
-            }
+            out.flush()?;
+            Ok(())
+        })();
+        drop(out); // closed first: an open file can't be deleted
+        if let Err(err) = copied {
+            // half a ROM would be listed as a playable one
+            let _ = std::fs::remove_file(&target);
+            return Err(err);
         }
-        out.flush()?;
         if first_rom.is_none() {
             first_rom = Some(target);
         }
@@ -421,7 +447,7 @@ mod tests {
         assert_eq!(entries[1].icon_url, None);
         assert_eq!(
             snapshot_url(DEFAULT_ROM_TYPE),
-            "https://vitaforge.josephinoo.dev/api/v1/roms/snapshot?type=3ds"
+            format!("{}/roms/snapshot?type=3ds", crate::data::api::api_url().trim_end_matches('/'))
         );
     }
 }

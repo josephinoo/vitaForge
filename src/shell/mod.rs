@@ -64,15 +64,15 @@ struct SlowFrames {
     painted: u32,
     slow: u32,
     worst: Duration,
-    /// UI layout, tessellation and paint of the worst frame.
-    worst_phases: [Duration; 3],
+    /// App tick, UI layout, tessellation and paint of the worst frame.
+    worst_phases: [Duration; 4],
 }
 impl SlowFrames {
     fn new(now: Instant) -> Self {
-        Self { since: now, painted: 0, slow: 0, worst: Duration::ZERO, worst_phases: [Duration::ZERO; 3] }
+        Self { since: now, painted: 0, slow: 0, worst: Duration::ZERO, worst_phases: [Duration::ZERO; 4] }
     }
     /// Counts a painted frame; hands back a line to log once a minute, if any frame was slow.
-    fn add(&mut self, now: Instant, frame: Duration, phases: [Duration; 3]) -> Option<String> {
+    fn add(&mut self, now: Instant, frame: Duration, phases: [Duration; 4]) -> Option<String> {
         self.painted += 1;
         if frame > SLOW_FRAME {
             self.slow += 1;
@@ -84,10 +84,10 @@ impl SlowFrames {
             return None;
         }
         let done = std::mem::replace(self, Self::new(now));
-        let [run, tess, paint] = done.worst_phases.map(|d| d.as_millis());
+        let [tick, run, tess, paint] = done.worst_phases.map(|d| d.as_millis());
         (done.slow > 0).then(|| {
             format!(
-                "perf/slow: {} of {} frames over {} ms, worst {} ms (ui {run} tess {tess} paint {paint})",
+                "perf/slow: {} of {} frames over {} ms, worst {} ms (tick {tick} ui {run} tess {tess} paint {paint})",
                 done.slow, done.painted, SLOW_FRAME.as_millis(), done.worst.as_millis()
             )
         })
@@ -326,7 +326,8 @@ pub fn run(mut app: App) -> Result<()> {
         prof.pre += frame_start.elapsed();
         let t_tick = Instant::now();
         app.tick(&egui_ctx)?;
-        prof.tick += t_tick.elapsed();
+        let tick_time = t_tick.elapsed();
+        prof.tick += tick_time;
         let text_target = if app.report_entry {
             Some(TextTarget::Report)
         } else if app.profile_rename.is_some() {
@@ -430,7 +431,7 @@ pub fn run(mut app: App) -> Result<()> {
         prof.paint += paint_time;
         let frame_time = frame_start.elapsed();
         prof.report(frame_time);
-        if let Some(line) = slow_frames.add(Instant::now(), frame_time, [run_time, tess_time, paint_time]) {
+        if let Some(line) = slow_frames.add(Instant::now(), frame_time, [tick_time, run_time, tess_time, paint_time]) {
             crate::install::log_file(&line);
         }
         app.icons.set_gpu_backlog(surface.pending_texture_uploads());
@@ -538,13 +539,13 @@ mod tests {
         let start = Instant::now();
         let ms = Duration::from_millis;
         let mut slow = SlowFrames::new(start);
-        assert_eq!(slow.add(start, ms(16), [ms(4); 3]), None);
-        assert_eq!(slow.add(start, ms(90), [ms(60), ms(10), ms(20)]), None);
-        assert_eq!(slow.add(start, ms(50), [ms(10); 3]), None);
-        let line = slow.add(start + SLOW_REPORT_EVERY, ms(16), [ms(4); 3]).unwrap();
-        assert_eq!(line, "perf/slow: 2 of 4 frames over 40 ms, worst 90 ms (ui 60 tess 10 paint 20)");
+        assert_eq!(slow.add(start, ms(16), [ms(4); 4]), None);
+        assert_eq!(slow.add(start, ms(90), [ms(5), ms(60), ms(10), ms(20)]), None);
+        assert_eq!(slow.add(start, ms(50), [ms(10); 4]), None);
+        let line = slow.add(start + SLOW_REPORT_EVERY, ms(16), [ms(4); 4]).unwrap();
+        assert_eq!(line, "perf/slow: 2 of 4 frames over 40 ms, worst 90 ms (tick 5 ui 60 tess 10 paint 20)");
         // a smooth minute writes nothing
-        assert_eq!(slow.add(start + SLOW_REPORT_EVERY * 2, ms(16), [ms(4); 3]), None);
+        assert_eq!(slow.add(start + SLOW_REPORT_EVERY * 2, ms(16), [ms(4); 4]), None);
     }
 
 

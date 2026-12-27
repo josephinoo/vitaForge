@@ -19,6 +19,11 @@ pub enum FocusPane {
     HomeLead(HomeLeadFocus),
 }
 
+/// Freeing 8000+ entries (dozens of strings each) takes long enough to drop frames.
+fn drop_in_background(apps: Vec<AppEntry>) {
+    let _ = std::thread::Builder::new().name("drop-catalog".into()).spawn(move || drop(apps));
+}
+
 pub struct CatalogState {
     pub apps: Vec<AppEntry>,
     pub(super) sorted_indices: Vec<usize>,
@@ -145,10 +150,11 @@ impl CatalogState {
                 a.id == b.id && a.version == b.version && a.hash == b.hash && a.download_url == b.download_url
             });
         if unchanged {
+            drop_in_background(apps);
             return;
         }
         let selected_id = self.selected_app_id();
-        self.apps = apps;
+        drop_in_background(std::mem::replace(&mut self.apps, apps));
         self.sorted_indices = self.sort_order_indices();
         self.recompute_dropdown_counts();
         self.refresh_filter_preserving_id(selected_id);
@@ -579,8 +585,8 @@ impl CatalogState {
             self.resort();
         } else {
             self.recompute_group_counts();
+            self.refresh_filter(); // Home filters inside `resort`: once is enough
         }
-        self.refresh_filter();
         if !self.filtered_indices.is_empty() {
             let saved = ContentTypeGroup::ALL
                 .iter()

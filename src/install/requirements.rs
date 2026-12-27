@@ -153,7 +153,9 @@ pub struct Dependency {
 /// Only offered for files that belong in a taiHEN folder, the one place the
 /// installer can also register them.
 pub fn dependency(apps: &[crate::data::AppEntry], line: &str) -> Option<Dependency> {
-    static FOUND: OnceLock<Mutex<HashMap<String, (String, String)>>> = OnceLock::new();
+    // Asked every frame. A miss is kept too, for as long as the catalog has the same number of apps.
+    type Hit = Option<(String, String)>;
+    static FOUND: OnceLock<Mutex<HashMap<String, (usize, Hit)>>> = OnceLock::new();
     let wanted = plain_file_name(line)?;
     let (file, dir) = parse_line(line, "")?;
     if !(dir.starts_with("ur0:tai") || dir.starts_with("ux0:tai")) {
@@ -161,22 +163,25 @@ pub fn dependency(apps: &[crate::data::AppEntry], line: &str) -> Option<Dependen
     }
     let found = FOUND.get_or_init(Default::default);
     let cached = found.lock().unwrap_or_else(|e| e.into_inner()).get(&wanted).cloned();
-    let (id, name) = match cached {
-        Some(hit) => hit,
-        None => {
-            let hit = apps.iter().find(|app| {
-                app.platform == crate::data::Platform::Plugin
-                    && (url_file(&app.download_url) == wanted
-                        || app
-                            .plugin_config_line
-                            .as_deref()
-                            .is_some_and(|config| config.trim().to_lowercase().ends_with(&wanted)))
-            })?;
-            let pair = (hit.id.clone(), hit.name.clone());
-            found.lock().unwrap_or_else(|e| e.into_inner()).insert(wanted, pair.clone());
-            pair
+    let hit = match cached {
+        Some((count, hit)) if hit.is_some() || count == apps.len() => hit,
+        _ => {
+            let hit = apps
+                .iter()
+                .find(|app| {
+                    app.platform == crate::data::Platform::Plugin
+                        && (url_file(&app.download_url) == wanted
+                            || app
+                                .plugin_config_line
+                                .as_deref()
+                                .is_some_and(|config| config.trim().to_lowercase().ends_with(&wanted)))
+                })
+                .map(|app| (app.id.clone(), app.name.clone()));
+            found.lock().unwrap_or_else(|e| e.into_inner()).insert(wanted, (apps.len(), hit.clone()));
+            hit
         }
     };
+    let (id, name) = hit?;
     Some(Dependency { id, name, dir, file })
 }
 

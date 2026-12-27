@@ -11,4 +11,6 @@
 /docs
 /assets/fonts/sst.zip
 /assets/fonts/SST*
-/static/fonts/
+/static/fonts/SST*
+/.claude
+skills-lock.json

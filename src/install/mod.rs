@@ -25,7 +25,10 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{oneshot, watch};
 const WORK_DIR: &str = "ux0:data/vitaforge";
 const TEMP_VPK: &str = "ux0:data/vitaforge/tmp.vpk";
-const EXTRACT_DIR: &str = "ux0:data/vitaforge/vpk_install";
+/// As shallow as ux0:app/<id>, where the promoter moves it: see [`too_deep`].
+const EXTRACT_DIR: &str = "ux0:data/vitaforge_vpk";
+/// Where 0.1.22 and older unpacked a VPK.
+const LEGACY_EXTRACT_DIR: &str = "ux0:data/vitaforge/vpk_install";
 /// Pre-per-game single slot; removed on sight so it can't eat 3 GB forever.
 const LEGACY_TEMP_DATA: &str = "ux0:data/vitaforge/tmp_data.zip";
 /// Each game's data download lives in its own folder, so starting another
@@ -272,11 +275,14 @@ pub fn log_file(msg: &str) {
     let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
     if log.is_none() {
         let _ = std::fs::create_dir_all("ux0:data/vitaforge");
-        *log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("ux0:data/vitaforge/vitaforge.log")
-            .ok();
+        // The log only ever grew. Past 2 MB it becomes vitaforge.log.old (one kept) and a new one starts.
+        const LOG_PATH: &str = "ux0:data/vitaforge/vitaforge.log";
+        if std::fs::metadata(LOG_PATH).is_ok_and(|m| m.len() > 2 * 1024 * 1024) {
+            let old = format!("{LOG_PATH}.old");
+            let _ = std::fs::remove_file(&old);
+            let _ = std::fs::rename(LOG_PATH, &old);
+        }
+        *log = std::fs::OpenOptions::new().create(true).append(true).open(LOG_PATH).ok();
     }
     if let Some(f) = log.as_mut() {
         use std::io::Write;
@@ -286,6 +292,41 @@ pub fn log_file(msg: &str) {
             *log = None; // reopen next time (card removed, file deleted over FTP)
         }
     }
+}
+/// `create_dir_all` that accepts a folder that is already there whatever mkdir answers: the Vita can
+/// refuse an existing one (even `ux0:data/`) with EACCES, and std only forgives EEXIST.
+pub(crate) fn ensure_dir(path: impl AsRef<Path>) -> std::io::Result<()> {
+    let path = path.as_ref();
+    accept_existing(path, std::fs::create_dir_all(path))
+}
+/// The Vita refuses (EINVAL) any file under 10 or more folders, and no game could open it there
+/// either. Data zips carry a few such leftovers (Mono's Compat.browser), and one used to fail the
+/// whole install (report 363). ENOENT: its folder was refused first.
+fn too_deep(path: &Path, err: &std::io::Error) -> bool {
+    const EINVAL: i32 = 22;
+    path.components().count() > 10
+        && (err.raw_os_error() == Some(EINVAL) || err.kind() == std::io::ErrorKind::NotFound)
+}
+/// [`ensure_dir`] for a zip's folders: one the Vita can't hold is left out.
+fn ensure_zip_dir(path: &Path) -> std::io::Result<()> {
+    ensure_dir(path).or_else(|err| if too_deep(path, &err) { Ok(()) } else { Err(err) })
+}
+/// Creates a zip's file, or None when it sits too deep for the Vita.
+fn create_zip_file(path: &Path) -> Result<Option<std::fs::File>> {
+    match std::fs::File::create(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(err) if too_deep(path, &err) => {
+            log_file(&format!("skipped {}: too many folders deep for the Vita", path.display()));
+            Ok(None)
+        }
+        Err(err) => Err(err).with_context(|| format!("couldn't write {}", path.display())),
+    }
+}
+fn accept_existing(path: &Path, made: std::io::Result<()>) -> std::io::Result<()> {
+    made.or_else(|err| {
+        let there = path.is_dir() || installed::vita_fs::list_dir(&path.to_string_lossy()).is_ok();
+        if there { Ok(()) } else { Err(err) }
+    })
 }
 fn check_cancelled(cancel: &AtomicBool) -> Result<()> {
     if cancel.load(Ordering::Relaxed) {
@@ -395,7 +436,7 @@ mod keep_awake {
     }
 
     #[cfg(target_os = "vita")]
-    fn tick() {
+    pub fn tick() {
         use vitasdk_sys::*;
         // SAFETY: plain system call, takes no pointers.
         unsafe {
@@ -468,7 +509,7 @@ fn preserve_for_manual(entry: &AppEntry) -> Option<String> {
             continue;
         }
         let _ = std::fs::remove_file(sidecar(path));
-        if std::fs::create_dir_all(&dir).is_err() {
+        if crate::install::ensure_dir(&dir).is_err() {
             break;
         }
         let name = Path::new(path).file_name()?.to_string_lossy().into_owned();
@@ -528,7 +569,7 @@ pub fn write_report(entry: &AppEntry, reason: &str) -> Result<String> {
         entry.titleid.trim()
     };
     let dir = "ux0:data/vitaforge/reports";
-    std::fs::create_dir_all(dir).context("couldn't create the reports folder")?;
+    crate::install::ensure_dir(dir).context("couldn't create the reports folder")?;
     let path = format!("{dir}/{label}.txt");
     let free = crate::app::sysinfo::storage_fresh("ux0:")
         .map(|(used, total)| crate::data::cache_manager::format_bytes(total.saturating_sub(used)))
@@ -552,7 +593,7 @@ pub fn write_report(entry: &AppEntry, reason: &str) -> Result<String> {
 }
 /// Moves a leftover folder aside at once and deletes it on its own thread: deleting a
 /// killed 1.4 GB data extract in place held installs at "Resolving" for up to 30 min.
-fn discard_dir(path: &str) {
+pub(crate) fn discard_dir(path: &str) {
     discard_dir_into(Path::new(path), Path::new(TRASH_DIR));
 }
 
@@ -564,7 +605,7 @@ fn discard_dir_into(path: &Path, trash: &Path) -> Option<std::thread::JoinHandle
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let moved = std::fs::create_dir_all(trash).is_ok()
+    let moved = crate::install::ensure_dir(trash).is_ok()
         && std::fs::rename(path, trash.join(format!("{name}-{nanos}"))).is_ok();
     if !moved {
         let _ = std::fs::remove_dir_all(path);
@@ -590,8 +631,9 @@ fn empty_trash(trash: &Path) -> Option<std::thread::JoinHandle<()>> {
         .ok()
 }
 
-/// Boot: finishes a cleanup a kill interrupted, and drops 0.1.20's data_stage (no longer written).
+/// Boot: finishes a cleanup a kill interrupted, and drops the folders older versions unpacked into.
 pub fn purge_leftovers() {
+    discard_dir(LEGACY_EXTRACT_DIR);
     if discard_dir_into(Path::new(DATA_STAGE_DIR), Path::new(TRASH_DIR)).is_none() && Path::new(TRASH_DIR).exists() {
         empty_trash(Path::new(TRASH_DIR));
     }
@@ -724,7 +766,17 @@ async fn install_pbp_pkg(
     let stage = format!("{mount}data/vitaforge/psp_stage/");
     let _ = std::fs::remove_dir_all(&stage);
     // On this thread, not a blocking worker: pkg2zip needs the install thread's 1 MB stack.
+    // That blocks this runtime for minutes, `keep_awake`'s own timer included, so tick from here.
+    #[cfg(target_os = "vita")]
+    let mut last_tick = std::time::Instant::now();
     let unpacked = pkg2zip::unpack(&pkg_path.to_string_lossy(), &stage, &mut |done, total| {
+        #[cfg(target_os = "vita")]
+        {
+            if last_tick.elapsed() >= std::time::Duration::from_secs(5) {
+                last_tick = std::time::Instant::now();
+                keep_awake::tick();
+            }
+        }
         let _ = tx.send(Progress::Extracting { done: (done / 1024) as u32, total: (total / 1024) as u32, file: 0, files: 0 });
         cancel.load(Ordering::Relaxed)
     })
@@ -737,7 +789,7 @@ async fn install_pbp_pkg(
     if licensing::is_module_present("NoPspEmuDrm_kern") {
         let content_id = licensing::resolve_content_id(entry)?;
         let psp_license = licensing::create_fake_license(&content_id);
-        std::fs::create_dir_all(&psp_license_dir)
+        crate::install::ensure_dir(&psp_license_dir)
             .context("couldn't create the PSP license folder")?;
         std::fs::write(
             format!("{psp_license_dir}/{content_id}.rif"),
@@ -832,12 +884,12 @@ async fn run_psp(
             log_file(&format!("Installing '{}' from its background download", entry.name));
             return install_pbp_pkg(entry, tx, cancel, &bg_pkg, settings.psp_storage).await;
         }
-        std::fs::create_dir_all(WORK_DIR).context("couldn't create the work folder")?;
+        crate::install::ensure_dir(WORK_DIR).context("couldn't create the work folder")?;
         let pkg_path = Path::new(TEMP_PKG);
         download(&entry.download_url, pkg_path, tx, cancel).await?;
         return install_pbp_pkg(entry, tx, cancel, pkg_path, settings.psp_storage).await;
     }
-    std::fs::create_dir_all(WORK_DIR).context("couldn't create the work folder")?;
+    crate::install::ensure_dir(WORK_DIR).context("couldn't create the work folder")?;
     download(&entry.download_url, Path::new(TEMP_VPK), tx, cancel).await?;
     let dest = PathBuf::from(PSP_GAME_DIR).join(&entry.id);
     let _ = tx.send(Progress::Extracting { done: 0, total: 0, file: 0, files: 0 });
@@ -957,7 +1009,7 @@ async fn run_plugin(
     let Some(plan) = plugin_install_plan(entry)? else {
         return save_manual_plugin(entry, tx, cancel).await;
     };
-    std::fs::create_dir_all(PLUGIN_DIR).context("couldn't create the plugins folder")?;
+    crate::install::ensure_dir(PLUGIN_DIR).context("couldn't create the plugins folder")?;
     if let Some(downloads) = separate_downloads(entry, &plan) {
         // Each module is its own file (AutoPlugin2 style): fetch them one by one.
         let mut swaps = Vec::new();
@@ -967,7 +1019,7 @@ async fn run_plugin(
             download(&url, &staged, tx, cancel).await?;
             check_cancelled(cancel)?;
             if let Some(parent) = binary.parent() {
-                std::fs::create_dir_all(parent)?;
+                crate::install::ensure_dir(parent)?;
             }
             let swapped = tai::verify::install_module(&staged, binary, None);
             let _ = std::fs::remove_file(&staged);
@@ -1008,7 +1060,7 @@ fn commit_plugin(entry: &AppEntry, plan: &PluginInstallPlan, swaps: Vec<tai::ver
 /// The catalog has a download but no taiHEN data: keep the file where the user
 /// can reach it (VitaShell, FTP) and leave config.txt alone.
 async fn save_manual_plugin(entry: &AppEntry, tx: &watch::Sender<Progress>, cancel: &Arc<AtomicBool>) -> Result<Progress> {
-    std::fs::create_dir_all(PLUGIN_DIR).context("couldn't create the plugins folder")?;
+    crate::install::ensure_dir(PLUGIN_DIR).context("couldn't create the plugins folder")?;
     let staged = PathBuf::from(PLUGIN_DIR).join("download.tmp");
     let _ = std::fs::remove_file(&staged);
     download(&entry.download_url, &staged, tx, cancel).await?;
@@ -1219,7 +1271,7 @@ async fn run_self_update(
         bail!("no download link for this update");
     }
     check_free_space(entry.size_bytes, 0, crate::app::sysinfo::storage_fresh("ux0:"))?;
-    std::fs::create_dir_all(WORK_DIR).context("couldn't create the work folder")?;
+    crate::install::ensure_dir(WORK_DIR).context("couldn't create the work folder")?;
     let _ = std::fs::remove_dir_all(SELF_STAGE_DIR);
     download(&url, Path::new(TEMP_VPK), tx, cancel).await?;
     let _ = tx.send(Progress::Extracting { done: 0, total: 0, file: 0, files: 0 });
@@ -1283,7 +1335,7 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> 
 }
 fn copy_over(from: &Path, to: &Path) -> Result<()> {
     if let Some(parent) = to.parent() {
-        std::fs::create_dir_all(parent)?;
+        crate::install::ensure_dir(parent)?;
     }
     std::fs::copy(from, to).with_context(|| format!("couldn't write {}", to.display()))?;
     Ok(())
@@ -1550,7 +1602,7 @@ async fn run_vita(
         entry.data_size_bytes,
         crate::app::sysinfo::storage_fresh("ux0:"),
     )?;
-    std::fs::create_dir_all(WORK_DIR).context("couldn't create the work folder")?;
+    crate::install::ensure_dir(WORK_DIR).context("couldn't create the work folder")?;
     discard_dir(EXTRACT_DIR);
     discard_dir(DATA_STAGE_DIR);
     let titleid = entry.titleid.trim().to_uppercase();
@@ -1696,7 +1748,7 @@ async fn fetch_data(
     cancel: &Arc<AtomicBool>,
 ) -> Result<Option<String>> {
     if let Some(dir) = dest.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("couldn't create {}", dir.display()))?;
+        crate::install::ensure_dir(dir).with_context(|| format!("couldn't create {}", dir.display()))?;
     }
     adopt_legacy_data(dest, data_url);
     claim_partial(dest, data_url);
@@ -1960,7 +2012,7 @@ fn move_into_pspemu(from: &Path, to: &Path, entry: &AppEntry) -> Result<()> {
     merge_into(from, to)
 }
 fn merge_into(from: &Path, to: &Path) -> Result<()> {
-    std::fs::create_dir_all(to)?;
+    crate::install::ensure_dir(to)?;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
         let target = to.join(entry.file_name());
@@ -1968,7 +2020,7 @@ fn merge_into(from: &Path, to: &Path) -> Result<()> {
             merge_into(&entry.path(), &target)?;
         } else {
             if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)?;
+                crate::install::ensure_dir(parent)?;
             }
             if target.exists() {
                 let _ = std::fs::remove_file(&target);
@@ -2087,6 +2139,10 @@ fn extract_streaming(
     if count == 0xFFFF || cd_size == u32::MAX || cd_offset == u32::MAX {
         return Err(unsupported("zip64"));
     }
+    // The size comes from the file: 65535 entries fit well under the cap, a damaged zip asks for gigabytes.
+    if cd_offset as u64 + cd_size as u64 > total_bytes || cd_size as u64 > 64 * MB {
+        bail!("the zip index is corrupted");
+    }
     source.seek(SeekFrom::Start(cd_offset as u64))?;
     let mut cd = vec![0u8; cd_size as usize];
     source.read_exact(&mut cd)?;
@@ -2152,8 +2208,7 @@ fn extract_streaming(
             for chunk in rx {
                 match chunk {
                     Chunk::Open(path) => {
-                        out = Some(std::fs::File::create(&path)
-                            .with_context(|| format!("couldn't write {}", path.display()))?);
+                        out = create_zip_file(&path)?;
                     }
                     Chunk::Data(data, n) => {
                         if let Some(out) = out.as_mut() {
@@ -2190,14 +2245,14 @@ fn extract_streaming(
                 if entry.name.ends_with('/') {
                     std::io::copy(&mut raw, &mut std::io::sink())?;
                     if created_dirs.insert(out_path.clone()) {
-                        std::fs::create_dir_all(&out_path)?;
+                        ensure_zip_dir(&out_path)?;
                     }
                     continue;
                 }
                 if let Some(parent) = out_path.parent()
                     && !created_dirs.contains(parent)
                 {
-                    std::fs::create_dir_all(parent)?;
+                    ensure_zip_dir(parent)?;
                     created_dirs.insert(parent.to_path_buf());
                 }
                 written.push(out_path.clone());
@@ -2225,6 +2280,9 @@ fn extract_streaming(
                     }
                     crc.update(&buf[..n]);
                     size += n as u64;
+                    if size > entry.size {
+                        bail!("the game data was corrupted ({} is larger than declared), please try again", entry.name);
+                    }
                     if tx.send(Chunk::Data(buf, n)).is_err() {
                         return Ok(());
                     }
@@ -2286,18 +2344,17 @@ fn extract_indexed(
         let out_path: PathBuf = dest.join(relative);
         if entry.is_dir() {
             if created_dirs.insert(out_path.clone()) {
-                std::fs::create_dir_all(&out_path)?;
+                ensure_zip_dir(&out_path)?;
             }
             continue;
         }
         if let Some(parent) = out_path.parent()
             && !created_dirs.contains(parent)
         {
-            std::fs::create_dir_all(parent)?;
+            ensure_zip_dir(parent)?;
             created_dirs.insert(parent.to_path_buf());
         }
-        let mut out = std::fs::File::create(&out_path)
-            .with_context(|| format!("couldn't write {}", out_path.display()))?;
+        let Some(mut out) = create_zip_file(&out_path)? else { continue };
         written.push(out_path.clone());
         loop {
             let n = entry.read(&mut copy_buf)?;
@@ -2319,6 +2376,16 @@ fn extract_indexed(
 #[cfg(test)]
 mod parts_extract_tests {
     use super::*;
+
+    #[test]
+    fn only_paths_past_the_vitas_folder_limit_are_skipped() {
+        let einval = std::io::Error::from_raw_os_error(22);
+        let deep = Path::new("ux0:data/implosion/assets/bin/Data/Managed/etc/mono/2.0/Browsers/Compat.browser");
+        assert!(too_deep(deep, &einval));
+        assert!(!too_deep(deep, &std::io::Error::from_raw_os_error(28)), "a full card must still fail");
+        assert!(!too_deep(Path::new("ux0:data/implosion/assets/bin/Data/Managed/etc/mono/2.0/web.config"), &einval));
+    }
+
     use md5::{Digest, Md5};
     use std::io::Write;
 
@@ -2902,6 +2969,14 @@ mod deferred_data_tests {
         cancel.store(true, Ordering::Relaxed);
         let err = extract_after_promote(&fx.dest(), &fx.app(), None, &tx, &cancel).await.unwrap_err();
         assert_eq!(err.to_string(), CANCELLED_MESSAGE);
+    }
+
+    #[test]
+    fn a_refused_mkdir_only_fails_when_the_folder_is_missing() {
+        let denied = || Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        let dir = std::env::temp_dir();
+        assert!(super::accept_existing(&dir, denied()).is_ok());
+        assert!(super::accept_existing(&dir.join("vitaforge-not-there"), denied()).is_err());
     }
 
     #[test]

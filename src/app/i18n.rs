@@ -4,6 +4,10 @@ const ES_ES_FTL: &str = include_str!("i18n/es-ES.ftl");
 const FR_FR_FTL: &str = include_str!("i18n/fr-FR.ftl");
 const IT_IT_FTL: &str = include_str!("i18n/it-IT.ftl");
 const PT_PT_FTL: &str = include_str!("i18n/pt-PT.ftl");
+const PT_BR_FTL: &str = include_str!("i18n/pt-BR.ftl");
+const DE_DE_FTL: &str = include_str!("i18n/de-DE.ftl");
+const RU_RU_FTL: &str = include_str!("i18n/ru-RU.ftl");
+const ZH_CN_FTL: &str = include_str!("i18n/zh-CN.ftl");
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Language {
     English,
@@ -11,16 +15,34 @@ pub enum Language {
     French,
     Italian,
     Portuguese,
+    PortugueseBrazil,
+    German,
+    Russian,
+    Chinese,
 }
 impl Language {
-    pub const ALL: [Self; 5] = [Self::Spanish, Self::English, Self::French, Self::Italian, Self::Portuguese];
+    pub const ALL: [Self; 9] = [
+        Self::Spanish,
+        Self::English,
+        Self::French,
+        Self::Italian,
+        Self::Portuguese,
+        Self::PortugueseBrazil,
+        Self::German,
+        Self::Russian,
+        Self::Chinese,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             Self::Spanish => "Español",
             Self::English => "English",
             Self::French => "Français",
             Self::Italian => "Italiano",
-            Self::Portuguese => "Português",
+            Self::Portuguese => "Português (Portugal)",
+            Self::PortugueseBrazil => "Português (Brasil)",
+            Self::German => "Deutsch",
+            Self::Russian => "Русский",
+            Self::Chinese => "简体中文",
         }
     }
     /// The language key news are published under ("es", "en"...).
@@ -30,7 +52,10 @@ impl Language {
             Self::English => "en",
             Self::French => "fr",
             Self::Italian => "it",
-            Self::Portuguese => "pt",
+            Self::Portuguese | Self::PortugueseBrazil => "pt",
+            Self::German => "de",
+            Self::Russian => "ru",
+            Self::Chinese => "zh",
         }
     }
     pub fn detect() -> Self {
@@ -47,19 +72,30 @@ impl Language {
                         vitasdk_sys::SCE_SYSTEM_PARAM_LANG_SPANISH => return Language::Spanish,
                         vitasdk_sys::SCE_SYSTEM_PARAM_LANG_FRENCH => return Language::French,
                         vitasdk_sys::SCE_SYSTEM_PARAM_LANG_ITALIAN => return Language::Italian,
-                        vitasdk_sys::SCE_SYSTEM_PARAM_LANG_PORTUGUESE_PT
-                        | vitasdk_sys::SCE_SYSTEM_PARAM_LANG_PORTUGUESE_BR => return Language::Portuguese,
+                        vitasdk_sys::SCE_SYSTEM_PARAM_LANG_PORTUGUESE_PT => return Language::Portuguese,
+                        vitasdk_sys::SCE_SYSTEM_PARAM_LANG_PORTUGUESE_BR => return Language::PortugueseBrazil,
+                        vitasdk_sys::SCE_SYSTEM_PARAM_LANG_GERMAN => return Language::German,
+                        vitasdk_sys::SCE_SYSTEM_PARAM_LANG_RUSSIAN => return Language::Russian,
+                        vitasdk_sys::SCE_SYSTEM_PARAM_LANG_CHINESE_S
+                        | vitasdk_sys::SCE_SYSTEM_PARAM_LANG_CHINESE_T => return Language::Chinese,
                         _ => {}
                     }
                 }
             }
         }
         if let Ok(sys_lang) = std::env::var("LANG").or_else(|_| std::env::var("LC_ALL")) {
-            match sys_lang.to_lowercase().get(..2) {
+            let lower = sys_lang.to_lowercase();
+            if lower.starts_with("pt_br") || lower.starts_with("pt-br") {
+                return Language::PortugueseBrazil;
+            }
+            match lower.get(..2) {
                 Some("es") => return Language::Spanish,
                 Some("fr") => return Language::French,
                 Some("it") => return Language::Italian,
                 Some("pt") => return Language::Portuguese,
+                Some("de") => return Language::German,
+                Some("ru") => return Language::Russian,
+                Some("zh") => return Language::Chinese,
                 _ => {}
             }
         }
@@ -72,6 +108,10 @@ impl Language {
             static FR: LocalizedStrings = LocalizedStrings::resolve(&build_bundle("fr-FR", FR_FR_FTL));
             static IT: LocalizedStrings = LocalizedStrings::resolve(&build_bundle("it-IT", IT_IT_FTL));
             static PT: LocalizedStrings = LocalizedStrings::resolve(&build_bundle("pt-PT", PT_PT_FTL));
+            static PT_BR: LocalizedStrings = LocalizedStrings::resolve(&build_bundle("pt-BR", PT_BR_FTL));
+            static DE: LocalizedStrings = LocalizedStrings::resolve(&build_bundle("de-DE", DE_DE_FTL));
+            static RU: LocalizedStrings = LocalizedStrings::resolve(&build_bundle("ru-RU", RU_RU_FTL));
+            static ZH: LocalizedStrings = LocalizedStrings::resolve(&build_bundle("zh-CN", ZH_CN_FTL));
         }
         match self {
             Language::English => EN.with(f),
@@ -79,6 +119,10 @@ impl Language {
             Language::French => FR.with(f),
             Language::Italian => IT.with(f),
             Language::Portuguese => PT.with(f),
+            Language::PortugueseBrazil => PT_BR.with(f),
+            Language::German => DE.with(f),
+            Language::Russian => RU.with(f),
+            Language::Chinese => ZH.with(f),
         }
     }
     fn with_bundle<R>(self, f: impl FnOnce(&FluentBundle<FluentResource>) -> R) -> R {
@@ -88,6 +132,10 @@ impl Language {
             static FR_BUNDLE: FluentBundle<FluentResource> = build_bundle("fr-FR", FR_FR_FTL);
             static IT_BUNDLE: FluentBundle<FluentResource> = build_bundle("it-IT", IT_IT_FTL);
             static PT_BUNDLE: FluentBundle<FluentResource> = build_bundle("pt-PT", PT_PT_FTL);
+            static PT_BR_BUNDLE: FluentBundle<FluentResource> = build_bundle("pt-BR", PT_BR_FTL);
+            static DE_BUNDLE: FluentBundle<FluentResource> = build_bundle("de-DE", DE_DE_FTL);
+            static RU_BUNDLE: FluentBundle<FluentResource> = build_bundle("ru-RU", RU_RU_FTL);
+            static ZH_BUNDLE: FluentBundle<FluentResource> = build_bundle("zh-CN", ZH_CN_FTL);
         }
         match self {
             Language::English => EN_BUNDLE.with(f),
@@ -95,6 +143,10 @@ impl Language {
             Language::French => FR_BUNDLE.with(f),
             Language::Italian => IT_BUNDLE.with(f),
             Language::Portuguese => PT_BUNDLE.with(f),
+            Language::PortugueseBrazil => PT_BR_BUNDLE.with(f),
+            Language::German => DE_BUNDLE.with(f),
+            Language::Russian => RU_BUNDLE.with(f),
+            Language::Chinese => ZH_BUNDLE.with(f),
         }
     }
     pub fn tr(self, id: &str) -> String {
@@ -141,20 +193,58 @@ impl Language {
             "indie" => Some("genre-indie"),
             "music" => Some("genre-music"),
             "pinball" => Some("genre-pinball"),
-            "platform" => Some("genre-platform"),
-            "role-playing (rpg)" => Some("genre-rpg"),
+            "platform" | "platformer" => Some("genre-platform"),
+            "role-playing (rpg)" | "rpg" => Some("genre-rpg"),
             "racing" => Some("genre-racing"),
             "shooter" => Some("genre-shooter"),
-            "simulation" => Some("genre-simulation"),
-            "sports" => Some("genre-sports"),
+            "simulation" | "simulator" => Some("genre-simulation"),
+            "sports" | "sport" => Some("genre-sports"),
             "strategy" => Some("genre-strategy"),
             "puzzle" => Some("genre-puzzle"),
             "action" => Some("genre-action"),
             "family" => Some("genre-family"),
             "educational" => Some("genre-educational"),
+            "other" => Some("genre-other"),
+            "point-and-click" => Some("genre-point-and-click"),
+            "quiz/trivia" => Some("genre-quiz-trivia"),
+            "real time strategy (rts)" => Some("genre-rts"),
+            "tactical" => Some("genre-tactical"),
+            "turn-based strategy (tbs)" => Some("genre-tbs"),
+            "visual novel" => Some("genre-visual-novel"),
             _ => None,
         };
         message_id.map_or_else(|| genre.to_owned(), |id| self.with_bundle(|bundle| format_message(bundle, id, None)))
+    }
+    pub fn region_label(self, region: &str) -> String {
+        let message_id = match region.trim().to_ascii_lowercase().as_str() {
+            "usa" => Some("region-usa"),
+            "europe" => Some("region-europe"),
+            "japan" => Some("region-japan"),
+            "world" => Some("region-world"),
+            "spain" => Some("region-spain"),
+            "france" => Some("region-france"),
+            "germany" => Some("region-germany"),
+            "italy" => Some("region-italy"),
+            "united kingdom" => Some("region-united-kingdom"),
+            "australia" => Some("region-australia"),
+            "canada" => Some("region-canada"),
+            "brazil" => Some("region-brazil"),
+            "mexico" => Some("region-mexico"),
+            "china" => Some("region-china"),
+            "korea" => Some("region-korea"),
+            "taiwan" => Some("region-taiwan"),
+            "netherlands" => Some("region-netherlands"),
+            "russia" => Some("region-russia"),
+            "sweden" => Some("region-sweden"),
+            "denmark" => Some("region-denmark"),
+            "finland" => Some("region-finland"),
+            "norway" => Some("region-norway"),
+            "greece" => Some("region-greece"),
+            "scandinavia" => Some("region-scandinavia"),
+            "unknown" => Some("region-unknown"),
+            _ => None,
+        };
+        message_id.map_or_else(|| region.to_owned(), |id| self.with_bundle(|bundle| format_message(bundle, id, None)))
     }
     pub fn all_genres_label(self) -> String {
         self.with_bundle(|bundle| format_message(bundle, "genre-all", None))
@@ -1256,7 +1346,16 @@ mod tests {
     #[test]
     fn every_language_translates_every_message() {
         let english = ids(EN_US_FTL);
-        for (locale, ftl) in [("es-ES", ES_ES_FTL), ("fr-FR", FR_FR_FTL), ("it-IT", IT_IT_FTL), ("pt-PT", PT_PT_FTL)] {
+        for (locale, ftl) in [
+            ("es-ES", ES_ES_FTL),
+            ("fr-FR", FR_FR_FTL),
+            ("it-IT", IT_IT_FTL),
+            ("pt-PT", PT_PT_FTL),
+            ("pt-BR", PT_BR_FTL),
+            ("de-DE", DE_DE_FTL),
+            ("ru-RU", RU_RU_FTL),
+            ("zh-CN", ZH_CN_FTL),
+        ] {
             let present = ids(ftl);
             let missing: Vec<_> = english.iter().filter(|id| !present.contains(id)).collect();
             assert!(missing.is_empty(), "{locale} is missing {missing:?}");
@@ -1264,6 +1363,8 @@ mod tests {
         for lang in Language::ALL {
             assert!(!lang.tr("progress-extracting").is_empty());
             assert!(lang.tr_args("notify-install-failed", &[("title", "X"), ("reason", "y")]).contains('X'));
+            assert_eq!(lang.tr("weekdays-short").split_whitespace().count(), 7, "{lang:?} weekdays-short");
+            assert_eq!(lang.tr("months-short").split_whitespace().count(), 12, "{lang:?} months-short");
             for (code, _) in crate::data::api::REPORT_CATEGORIES {
                 let id = format!("report-cat-{code}");
                 let text = lang.tr(&id);
@@ -1279,6 +1380,14 @@ mod tests {
         assert_eq!(Language::Spanish.update(), "ACTUALIZAR");
         assert_eq!(Language::English.no_results(), "No homebrews found");
         assert_eq!(Language::Spanish.no_results(), "No se encontraron resultados");
+        assert_eq!(Language::Spanish.genre_label("Platformer"), "Plataformas");
+        assert_eq!(Language::Spanish.genre_label("RPG"), "Rol (RPG)");
+        assert_eq!(Language::Spanish.genre_label("Simulator"), "Simulación");
+        assert_eq!(Language::Spanish.genre_label("Sport"), "Deportes");
+        assert_eq!(Language::Spanish.genre_label("Other"), "Otros");
+        assert_eq!(Language::Spanish.region_label("Europe"), "Europa");
+        assert_eq!(Language::Spanish.region_label("Spain"), "España");
+        assert_eq!(Language::Chinese.region_label("Japan"), "日本");
     }
     #[test]
     fn interpolated_strings_substitute_args() {

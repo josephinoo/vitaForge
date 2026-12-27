@@ -5,10 +5,12 @@ fn is_renderable(c: char) -> bool {
         ' '..='~' => true,
         '\u{00a1}'..='\u{00ff}' => true,
         '\u{0100}'..='\u{017f}' => true,
+        '\u{0400}'..='\u{04ff}' => true,
         '\u{2018}' | '\u{2019}' | '\u{201c}' | '\u{201d}' => true, 
         '\u{2013}' | '\u{2014}' => true,                           
         '\u{2026}' => true,                                        
         '\u{2022}' => true,                                        
+        '\u{3000}'..='\u{303f}' | '\u{4e00}'..='\u{9fff}' | '\u{ff01}'..='\u{ff5e}' => true,
         _ => false,
     }
 }
@@ -131,6 +133,11 @@ mod tests {
         assert_eq!(sanitized("A &lt;b&gt; C &#39;quoted&#39;"), "A <b> C 'quoted'");
         assert_eq!(sanitized("Emulación española"), "Emulación española");
         assert_eq!(sanitized("día&nbsp;a&nbsp;día"), "día a día");
+    }
+    #[test]
+    fn keeps_chinese_text_for_cjk_font() {
+        assert_eq!(sanitized("简体中文：测试评论！"), "简体中文：测试评论！");
+        assert_eq!(sanitized("游戏 🚀 汉化版"), "游戏 汉化版");
     }
     #[test]
     fn collapses_the_gaps_left_by_removed_characters() {

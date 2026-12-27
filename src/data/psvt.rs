@@ -100,7 +100,8 @@ pub fn parse(html: &str) -> Vec<AppEntry> {
             let title = unescape(between(row, "<h5", "</h5>").and_then(|h| h.split_once('>')).map(|(_, t)| t)?.trim());
             let tags = unescape(between(row, "text-muted small\">", "</p>").unwrap_or("").trim());
             let downloads = between(row, "fs-6\">", "<").map(digits).unwrap_or(0);
-            if id.is_empty() || hash.len() != 40 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) || title.is_empty() {
+            // Plain HTTP: the id becomes a folder name when the title has no usable characters.
+            if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) || hash.len() != 40 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) || title.is_empty() {
                 return None;
             }
             let secs: u64 = id.parse().unwrap_or(0); // the id is the Unix time the theme was added
@@ -462,6 +463,8 @@ mod tests {
     }
     #[test]
     fn skips_rows_without_a_hash() {
+        assert_eq!(parse(ROW).len(), 1);
+        assert!(parse(&ROW.replace("id=1794027428", "id=a/../../data")).is_empty());
         assert!(parse("<a href=\"theme.php?id=1\"><h5 class=\"a\">x</h5>").is_empty());
     }
 }

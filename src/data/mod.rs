@@ -386,18 +386,7 @@ impl AppEntry {
         format_size(self.size_bytes)
     }
     pub fn sort_epoch(&self) -> u32 {
-        let bytes = self.updated_at.as_bytes();
-        if bytes.len() < 10 || bytes[4] != b'-' || bytes[7] != b'-' {
-            return 0;
-        }
-        let digits = |s: &str| s.parse::<u32>().ok();
-        let year = digits(&self.updated_at[0..4]);
-        let month = digits(&self.updated_at[5..7]);
-        let day = digits(&self.updated_at[8..10]);
-        match (year, month, day) {
-            (Some(y), Some(m), Some(d)) => y * 10000 + m * 100 + d,
-            _ => 0,
-        }
+        date_epoch(&self.updated_at)
     }
     /// `MM-DD HH:MM` from the server timestamp, else `MM-DD` from the release date.
     pub fn updated_label(&self) -> Option<String> {
@@ -414,9 +403,30 @@ impl AppEntry {
     }
 }
 
+/// `YYYY-MM-DD…` -> YYYYMMDD, 0 for anything else. `get`, not a slice: the date comes from
+/// the server and an index may fall inside a character.
+fn date_epoch(date: &str) -> u32 {
+    let bytes = date.as_bytes();
+    if bytes.len() < 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return 0;
+    }
+    let digits = |range| date.get(range).and_then(|s: &str| s.parse::<u32>().ok());
+    match (digits(0..4), digits(5..7), digits(8..10)) {
+        (Some(y), Some(m), Some(d)) => y.saturating_mul(10000).saturating_add(m * 100 + d),
+        _ => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_malformed_date_sorts_last_instead_of_panicking() {
+        assert_eq!(date_epoch("2026-01-15"), 20260115);
+        assert_eq!(date_epoch("2026-01-1\u{e9}"), 0);
+        assert_eq!(date_epoch(""), 0);
+    }
 
     #[test]
     fn psn_type_maps_to_game_category_without_source_tag() {

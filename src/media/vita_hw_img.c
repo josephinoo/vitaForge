@@ -10,6 +10,19 @@
 #define STBI_ONLY_JPEG
 #include "stb_image.h"
 
+/* Largest picture worth decoding (50 MB as RGBA). Same value as MAX_IMAGE_PIXELS in icons.rs. */
+#define MAX_PIXELS (4096u * 3072u)
+
+/* Reads only the header: a tiny file can declare a picture that doesn't fit in the heap. */
+static int fits(const uint8_t *data, size_t size, size_t max_bytes) {
+    int w = 0, h = 0, channels = 0;
+    if (!stbi_info_from_memory((const stbi_uc *)data, (int)size, &w, &h, &channels) || w <= 0 || h <= 0) {
+        return 0;
+    }
+    uint64_t pixels = (uint64_t)w * (uint64_t)h;
+    return pixels <= MAX_PIXELS && pixels * 4 <= max_bytes;
+}
+
 #if defined(__vita__) || defined(PSP2)
 
 #include <psp2/sysmodule.h>
@@ -66,7 +79,7 @@ int vita_decode_jpeg_hw(const uint8_t *jpeg_data, size_t size, uint8_t *out_rgba
             *out_w = (int)info.width;
             *out_h = (int)info.height;
 
-            size_t required_bytes = (size_t)info.width * (size_t)info.height * 4;
+            uint64_t required_bytes = (uint64_t)info.width * info.height * 4;
             if (out_max_bytes >= required_bytes) {
                 static uint8_t s_coef_buf[64 * 1024] __attribute__((aligned(64)));
 
@@ -90,6 +103,10 @@ int vita_decode_jpeg_hw(const uint8_t *jpeg_data, size_t size, uint8_t *out_rgba
 #endif
 
     // Fallback to fast stb_image CPU decode (essential on Vita3K or unsupported subsamplings)
+    // Too big for the caller's buffer: say so before spending a full decode on it
+    if (!fits(jpeg_data, size, out_max_bytes)) {
+        return -6;
+    }
     int w = 0, h = 0, channels = 0;
     stbi_uc *pixels = stbi_load_from_memory((const stbi_uc *)jpeg_data, (int)size, &w, &h, &channels, 4);
     if (!pixels) {
@@ -158,6 +175,9 @@ uint8_t *vita_decode_png_alloc(const uint8_t *png_data, size_t size, int *out_w,
         return NULL;
     }
     if (png_data[0] != 0x89 || png_data[1] != 'P' || png_data[2] != 'N' || png_data[3] != 'G') {
+        return NULL;
+    }
+    if (!fits(png_data, size, (size_t)MAX_PIXELS * 4)) {
         return NULL;
     }
     int w = 0, h = 0, channels = 0;

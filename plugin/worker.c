@@ -24,8 +24,10 @@ typedef struct {
 static ctx_t C;
 static char found[64][64]; /* ids discovered in one scan (queue is small) */
 static int nfound;
+/* ponytail: past MAX_DONE + 64 finished jobs left in the queue new ones can starve again; the app should purge them */
+#define MAX_DONE 256
 /* Jobs already completed/failed/cancelled: never touched again, so skip their file reads every tick. */
-static char done_ids[64][64];
+static char done_ids[MAX_DONE][64];
 static int ndone, done_next;
 
 static int is_done(const char *id)
@@ -39,8 +41,8 @@ static void mark_done(const char *id)
 	if (is_done(id)) return;
 	strncpy(done_ids[done_next], id, 63); /* ring: a forgotten id just costs one re-read */
 	done_ids[done_next][63] = 0;
-	done_next = (done_next + 1) % 64;
-	if (ndone < 64) ndone++;
+	done_next = (done_next + 1) % MAX_DONE;
+	if (ndone < MAX_DONE) ndone++;
 }
 
 static void scan_cb(const char *name, void *u)
@@ -49,7 +51,8 @@ static void scan_cb(const char *name, void *u)
 	size_t n = strlen(name);
 	if (n > 4 && n < 64 && !strcmp(name + n - 4, ".job") && nfound < 64) {
 		memcpy(found[nfound], name, n - 4);
-		found[nfound++][n - 4] = 0;
+		found[nfound][n - 4] = 0;
+		if (!is_done(found[nfound])) nfound++; /* finished jobs must not fill the list and hide waiting ones */
 	}
 }
 
@@ -440,6 +443,13 @@ static void run_job(void)
 	dl_on_data = C.job.md5[0] ? live_md5_data : NULL;
 	int have_file = plat_file_size(C.job.dest) >= 0 && (C.job.size == 0 || (uint64_t)plat_file_size(C.job.dest) == C.job.size);
 	if (!have_file) {
+		/* make sure the target folder (e.g. a ROM directory) exists before opening .part */
+		const char *slash = strrchr(part, '/');
+		if (slash && slash > part && slash[-1] != ':') {
+			char dir[600];
+			size_t dlen = (size_t)(slash - part);
+			if (dlen < sizeof(dir)) { memcpy(dir, part, dlen); dir[dlen] = 0; plat_mkdir_p(dir); }
+		}
 		int tries = 0, rc = DL_E_NET, http = 0;
 		set(JS_DOWNLOADING, NULL);
 		while (tries < MAX_TRIES) {
@@ -549,6 +559,9 @@ static int load(const char *q, const char *id)
 int worker_tick(const char *qdir)
 {
 	Q = qdir;
+	int before;
+rescan:
+	before = ndone;
 	nfound = 0;
 	if (plat_list(qdir, scan_cb, NULL)) return 0;
 	/* oldest first: ids are increasing hex stamps, so shorter is older, then strcmp. The listing
@@ -595,6 +608,9 @@ int worker_tick(const char *qdir)
 		run();
 		return 1;
 	}
+	/* a full list of finished jobs may hide a waiting one: look again now, not after the 5 min sleep.
+	 * Only while done_ids grows, so it always ends. */
+	if (nfound == 64 && ndone > before) goto rescan;
 	if (end_pending) { end_pending = 0; notify_progress_end(end_title, end_how); }
 	return 0;
 }

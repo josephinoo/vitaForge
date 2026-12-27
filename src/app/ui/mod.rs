@@ -53,7 +53,7 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
         AppState::Loading => loading_screen(
             ctx,
             app.lang,
-            app.pending_catalog.is_some(),
+            app.pending_catalog.is_some() && app.load_rx.is_none(),
             app.install.as_ref().map(|j| &j.progress),
             self_update,
         ),
@@ -525,7 +525,7 @@ fn filter_picker_modal(
                             let label = match row.checked_sub(1).map(|i| &options[i]) {
                                 None if region => lang.tr("filter-all-regions"),
                                 None => lang.all_genres_label(),
-                                Some((name, count)) if region => format!("{name} ({count})"),
+                                Some((name, count)) if region => format!("{} ({count})", lang.region_label(name)),
                                 Some((name, count)) => format!("{} ({count})", lang.genre_label(name)),
                             };
                             let (rect, response) = ui.allocate_exact_size(

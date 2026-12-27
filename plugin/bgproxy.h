@@ -35,4 +35,6 @@ int bg_peek(const char *qdir, const char *id, char *buf, int cap,
 /* A finished native download sits in `dir` as <id>.<ext>: move it to the job's
  * dest so the worker picks it up. 1 if claimed (ours), 0 otherwise. */
 int bg_claim(const char *qdir, const char *dir, char *id_out, int id_cap);
+/* Whether the 3 halfwords at a hook target are safe to hook: a function start, or a taiHEN hook already there. */
+int hook_target_ok(const uint16_t *op);
 #endif

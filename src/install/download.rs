@@ -8,6 +8,8 @@ pub trait ByteSink: Send {
     fn resume_offset(&self) -> u64;
     fn write(&mut self, chunk: &[u8]) -> Result<()>;
     fn reset(&mut self) -> Result<()>;
+    /// Writes out whatever is still buffered: a full card must fail the download, not vanish in `Drop`.
+    fn finish(&mut self) -> Result<()>;
 }
 pub struct FileSink {
     file: std::io::BufWriter<std::fs::File>,
@@ -46,6 +48,9 @@ impl ByteSink for FileSink {
         self.written = 0;
         Ok(())
     }
+    fn finish(&mut self) -> Result<()> {
+        self.file.flush().context("couldn't write the download")
+    }
 }
 impl Drop for FileSink {
     fn drop(&mut self) {
@@ -67,6 +72,13 @@ pub fn plan_resume(
     use reqwest::StatusCode;
     match status {
         StatusCode::PARTIAL_CONTENT => {
+            let start = content_range
+                .and_then(|range| range.strip_prefix("bytes "))
+                .and_then(|range| range.split('-').next())
+                .and_then(|start| start.parse::<u64>().ok());
+            if start.is_some_and(|start| start != existing) {
+                bail!("download server answered from the wrong offset");
+            }
             let total = content_range
                 .and_then(|range| range.rsplit('/').next())
                 .and_then(|total| total.parse::<u64>().ok());
@@ -1093,10 +1105,16 @@ pub async fn fetch_to(
             }
         };
         let total = match plan {
-            ResumePlan::AlreadyDone => return Ok(()),
+            ResumePlan::AlreadyDone => return sink.finish(),
             ResumePlan::Restart { total } => {
                 if let Err(err) = sink.reset() {
                     last_err = err;
+                    continue;
+                }
+                if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+                    // This body is the error page, not the file: ask again from zero.
+                    last_err = anyhow::anyhow!("the file on the server changed size");
+                    progress_at = 0; // the retry budget counts from the empty file
                     continue;
                 }
                 total
@@ -1143,7 +1161,7 @@ pub async fn fetch_to(
             attempt_failed = true;
         }
         if !attempt_failed {
-            return Ok(());
+            return sink.finish();
         }
     }
 }
@@ -1291,6 +1309,8 @@ mod tests {
     #[test]
     fn other_status_is_an_error() {
         assert!(plan_resume(0, reqwest::StatusCode::NOT_FOUND, None, None).is_err());
+        let misplaced = plan_resume(1000, reqwest::StatusCode::PARTIAL_CONTENT, Some("bytes 0-4999/5000"), None);
+        assert!(misplaced.is_err(), "bytes from another offset must not be appended");
     }
     #[test]
     fn file_sink_reset_truncates_and_reports_zero() {

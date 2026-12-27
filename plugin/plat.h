@@ -11,6 +11,8 @@
 enum { PLAT_R = 0, PLAT_W = 1, PLAT_A = 2, PLAT_WX = 3 }; /* read / create+truncate / append / create-only */
 #define PLAT_EEXIST (-2) /* plat_open(PLAT_WX) on a file that exists */
 
+#define PLAT_EINVAL ((int)0x80010016) /* what the Vita answers for a path under 10 or more folders */
+
 int      plat_open(const char *path, int mode);          /* fd >= 0 or < 0 */
 int      plat_read(int fd, void *buf, uint32_t n);       /* bytes read or < 0 */
 int      plat_write(int fd, const void *buf, uint32_t n);

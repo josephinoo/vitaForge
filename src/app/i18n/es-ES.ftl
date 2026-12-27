@@ -32,6 +32,38 @@ genre-puzzle = Rompecabezas
 genre-action = Acción
 genre-family = Familiar
 genre-educational = Educativo
+genre-point-and-click = Point-and-click
+genre-quiz-trivia = Preguntas y respuestas
+genre-rts = Estrategia en tiempo real
+genre-tactical = Táctico
+genre-tbs = Estrategia por turnos
+genre-visual-novel = Novela visual
+genre-other = Otros
+region-usa = EE. UU.
+region-europe = Europa
+region-japan = Japón
+region-world = Mundial
+region-spain = España
+region-france = Francia
+region-germany = Alemania
+region-italy = Italia
+region-united-kingdom = Reino Unido
+region-australia = Australia
+region-canada = Canadá
+region-brazil = Brasil
+region-mexico = México
+region-china = China
+region-korea = Corea
+region-taiwan = Taiwán
+region-netherlands = Países Bajos
+region-russia = Rusia
+region-sweden = Suecia
+region-denmark = Dinamarca
+region-finland = Finlandia
+region-norway = Noruega
+region-greece = Grecia
+region-scandinavia = Escandinavia
+region-unknown = Desconocida
 
 sort-by-prefix = Ordenar por:
 sort-downloads = Más descargados
@@ -214,6 +246,8 @@ data-heavy-pc-done = YA COPIÉ LOS DATOS
 data-heavy-download-here = DESCARGAR EN LA VITA
 
 settings-credits = Créditos
+settings-support = Apoya a VitaForge
+settings-support-body = ¿Te gusta VitaForge? Escanea el código QR para invitarme un café en Ko-fi y apoyar el desarrollo.
 credits-body =
     Desarrollo: josephinoo y colaboradores de VitaForge.
     Catálogo: DrDecki — VitaDBtoo-db; Rinnegatamante — VitaDB.

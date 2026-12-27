@@ -77,6 +77,10 @@ static void normalize(lzrc_decode* rc)
 {
     if (rc->range < 0x01000000)
     {
+        if (rc->in_ptr >= rc->in_len)
+        {
+            sys_error("ERROR: truncated lzrc data\n");
+        }
         rc->range <<= 8;
         rc->code = (rc->code << 8) + rc->input[rc->in_ptr];
         rc->in_ptr++;
@@ -170,11 +174,15 @@ static int rc_number(lzrc_decode* rc, uint8_t *prob, uint32_t n)
 static int lzrc_decompress(void* out, int out_len, const void* in, int in_len)
 {
     lzrc_decode rc;
-    rc_init(&rc, out, out_len, in, in_len);
+    rc_init(&rc, out, out_len, in, in_len); // refuses fewer than the 5 header bytes
 
     if (rc.lc & 0x80)
     {
         // plain text
+        if (out_len < 0 || rc.code > (uint32_t)out_len || rc.code > (uint32_t)in_len - 5)
+        {
+            sys_error("ERROR: bad lzrc plain block size\n");
+        }
         memcpy(rc.output, rc.input + 5, rc.code);
         return rc.code;
     }
@@ -328,7 +336,7 @@ void unpack_psp_eboot(const char* path, const aes128_key* pkg_key, const uint8_t
     }
 
     uint32_t psar_offset = get32le(eboot_header + 0x24);
-    if (psar_offset + 256 > item_size)
+    if ((uint64_t)psar_offset + 256 > item_size)
     {
         sys_error("ERROR: eboot.pbp file is to short!\n");
     }
@@ -344,7 +352,7 @@ void unpack_psp_eboot(const char* path, const aes128_key* pkg_key, const uint8_t
     }
 
     uint32_t iso_block = get32le(psar_header + 0x0c);
-    if (iso_block > 16)
+    if (iso_block == 0 || iso_block > 16)
     {
         sys_error("ERROR: unsupported data.psar block size %u, max %u supported!\b", iso_block, 16);
     }
@@ -409,12 +417,12 @@ void unpack_psp_eboot(const char* path, const aes128_key* pkg_key, const uint8_t
         uint32_t block_size = t[5] ^ t[1] ^ t[2];
         uint32_t block_flags = t[6] ^ t[0] ^ t[3];
 
-        if (psar_offset + block_size > item_size)
+        uint8_t PKG_ALIGN(16) data[16 * ISO_SECTOR_SIZE];
+
+        if (block_size == 0 || block_size > sizeof(data) || (uint64_t)psar_offset + block_size > item_size)
         {
             sys_error("ERROR: iso block size/offset is to large!\n");
         }
-
-        uint8_t PKG_ALIGN(16) data[16 * ISO_SECTOR_SIZE];
 
         uint64_t abs_offset = item_offset + psar_offset + block_offset;
         sys_output_progress(enc_offset + abs_offset);

@@ -54,7 +54,9 @@ fn dir_size(path: &str) -> u64 {
 
 fn remove_dir_contents(path: &str) -> u64 {
     let bytes = dir_size(path);
-    let _ = fs::remove_dir_all(path);
+    // Moved to the trash and deleted by a background thread: deleting thousands of icons
+    // here froze the screen, this runs on the UI thread.
+    crate::install::discard_dir(path);
     let _ = fs::create_dir_all(path);
     bytes
 }

@@ -141,7 +141,7 @@ pub(crate) fn roms_view(
                             if let Some(genre) = filter_dropdown(ui, "roms_genre", &lang.all_genres_label(), view.genre_counts, view.genre_filter, |g| lang.genre_label(g)) {
                                 commands.push(AppCommand::RomsSetGenre(genre));
                             }
-                            if let Some(region) = filter_dropdown(ui, "roms_region", &lang.tr("filter-all-regions"), view.region_counts, view.region_filter, str::to_owned) {
+                            if let Some(region) = filter_dropdown(ui, "roms_region", &lang.tr("filter-all-regions"), view.region_counts, view.region_filter, |r| lang.region_label(r)) {
                                 commands.push(AppCommand::RomsSetRegion(region));
                             }
                         },

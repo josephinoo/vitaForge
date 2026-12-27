@@ -82,8 +82,8 @@ pub async fn run(entry: &AppEntry, tx: &watch::Sender<Progress>, cancel: &Arc<At
     if entry.download_url.is_empty() {
         bail!("no download link for this theme");
     }
-    std::fs::create_dir_all(WORK_DIR).context("couldn't create the work folder")?;
-    std::fs::create_dir_all(THEME_ROOT).context("couldn't create the theme folder")?;
+    crate::install::ensure_dir(WORK_DIR).context("couldn't create the work folder")?;
+    crate::install::ensure_dir(THEME_ROOT).context("couldn't create the theme folder")?;
     download(&entry.download_url, Path::new(TEMP_VPK), tx, cancel).await?;
     let final_dir = theme_dir(entry);
     let stage = PathBuf::from(format!("{}.vf-new", final_dir.display()));

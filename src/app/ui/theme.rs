@@ -938,12 +938,12 @@ pub fn font(size: f32) -> egui::FontId {
 
 const DISPLAY_FAMILY: &str = "display";
 const DISPLAY_MIN_SIZE: f32 = 22.0;
-/// Packed from `static/fonts` when present at build time; the repo itself carries no SST.
-const SST_DIR: &str = "app0:fonts";
+/// Packed from `static/fonts` into `app0:fonts` (Noto Sans SC is bundled; SST is optional at build time).
+const FONTS_DIR: &str = "app0:fonts";
 
 /// egui panics on bytes that are not a font, so anything without a TrueType header is refused.
-fn sst_font(file: &str) -> Option<Vec<u8>> {
-    let bytes = std::fs::read(format!("{SST_DIR}/{file}")).ok()?;
+fn bundled_font(file: &str) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(format!("{FONTS_DIR}/{file}")).ok()?;
     if !is_truetype(&bytes) {
         crate::install::log_file(&format!("ignoring {file}: not a TrueType font"));
         return None;
@@ -955,21 +955,30 @@ fn is_truetype(bytes: &[u8]) -> bool {
     bytes.starts_with(&[0, 1, 0, 0])
 }
 
-/// Puts the SST fonts ahead of egui's, which stay as fallback for missing glyphs.
-fn add_text_fonts(fonts: &mut egui::FontDefinitions, regular: Option<Vec<u8>>, light: Option<Vec<u8>>) {
-    let add = |fonts: &mut egui::FontDefinitions, family: egui::FontFamily, name: &str, bytes: Vec<u8>| {
+/// Puts SST ahead of egui's Latin defaults and appends the CJK fallback after both.
+fn add_text_fonts(
+    fonts: &mut egui::FontDefinitions,
+    regular: Option<Vec<u8>>,
+    light: Option<Vec<u8>>,
+    cjk: Option<Vec<u8>>,
+) {
+    let prepend = |fonts: &mut egui::FontDefinitions, family: egui::FontFamily, name: &str, bytes: Vec<u8>| {
         fonts.font_data.insert(name.to_owned(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
         fonts.families.entry(family).or_default().insert(0, name.to_owned());
     };
     if let Some(bytes) = regular {
-        add(fonts, egui::FontFamily::Proportional, "sst-regular", bytes);
+        prepend(fonts, egui::FontFamily::Proportional, "sst-regular", bytes);
+    }
+    if let Some(bytes) = cjk {
+        fonts.font_data.insert("noto-sans-sc".to_owned(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+        fonts.families.entry(egui::FontFamily::Proportional).or_default().push("noto-sans-sc".to_owned());
     }
     // Always registered: `font()` names this family whether or not the file exists.
     let display = egui::FontFamily::Name(DISPLAY_FAMILY.into());
     let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
     fonts.families.insert(display.clone(), fallback);
     if let Some(bytes) = light {
-        add(fonts, display, "sst-light", bytes);
+        prepend(fonts, display, "sst-light", bytes);
     }
 }
 
@@ -1066,7 +1075,12 @@ pub fn apply_theme(ctx: &egui::Context) {
         egui::FontFamily::Name(super::chrome_icons::ICON_FAMILY.into()),
         vec![super::chrome_icons::ICON_FAMILY.to_owned()],
     );
-    add_text_fonts(&mut fonts, sst_font("SSTRg.TTF"), sst_font("SSTLight.TTF"));
+    add_text_fonts(
+        &mut fonts,
+        bundled_font("SSTRg.TTF"),
+        bundled_font("SSTLight.TTF"),
+        bundled_font("NotoSansSC-Regular.ttf"),
+    );
     ctx.set_fonts(fonts);
     let mut style = (*ctx.style()).clone();
     style.spacing.scroll.bar_width = 4.0;
@@ -1316,11 +1330,31 @@ mod tests {
         assert!(!is_truetype(b"PK\x03\x04"));
         assert!(!is_truetype(&[]));
         let mut fonts = egui::FontDefinitions::default();
-        add_text_fonts(&mut fonts, None, None);
+        add_text_fonts(&mut fonts, None, None, None);
         let display = egui::FontFamily::Name(DISPLAY_FAMILY.into());
         assert_eq!(fonts.families[&display], fonts.families[&egui::FontFamily::Proportional]);
-        add_text_fonts(&mut fonts, Some(vec![0]), Some(vec![0]));
+        add_text_fonts(&mut fonts, Some(vec![0]), Some(vec![0]), Some(vec![0]));
         assert_eq!(fonts.families[&display][..2], ["sst-light", "sst-regular"]);
+        assert_eq!(fonts.families[&egui::FontFamily::Proportional].last().map(String::as_str), Some("noto-sans-sc"));
+        assert_eq!(fonts.families[&display].last().map(String::as_str), Some("noto-sans-sc"));
+    }
+
+    #[test]
+    fn bundled_cjk_font_is_valid_truetype_and_loads_in_egui() {
+        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/static/fonts/NotoSansSC-Regular.ttf"))
+            .expect("bundled NotoSansSC-Regular.ttf missing");
+        assert!(is_truetype(&bytes));
+        let mut fonts = egui::FontDefinitions::default();
+        add_text_fonts(&mut fonts, None, None, Some(bytes));
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fonts);
+        let mut size = egui::Vec2::ZERO;
+        let _ = ctx.run(Default::default(), |ctx| {
+            // Layout a Simplified Chinese sample through egui to verify the font parses and rasterizes.
+            let galley = ctx.fonts(|f| f.layout_no_wrap("简体中文 · 下载管理".to_owned(), font(FONT_BODY), egui::Color32::WHITE));
+            size = galley.size();
+        });
+        assert!(size.x > 0.0 && size.y > 0.0);
     }
 
     /// WCAG AA: body text 4.5:1, faint text and the focus ring 3:1.
