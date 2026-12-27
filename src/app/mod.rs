@@ -739,6 +739,13 @@ impl App {
             let (catalog, _) = self.pending_catalog.take().expect("checked above");
             self.state = AppState::Catalog(catalog);
             crate::install::log_boot("Home shown");
+            if crate::net::clock_is_wrong() {
+                crate::install::log_file("the console's date is wrong, asked the user to fix it");
+                let text = self.lang.tr("clock-wrong");
+                // The toast is gone in 3 s; the system notification stays.
+                crate::install::notify::send(&text);
+                self.toast = Some((text, None, std::time::Instant::now()));
+            }
             self.start_after_home();
             // wait so bg_plugin::status() replaces its first no-I/O guess with the real state
             self.bg_plugin_offer_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
@@ -814,7 +821,7 @@ impl App {
                 && previous != job.progress
             {
                 if self.install_notifications {
-                    crate::install::notify::install_failed(self.lang, &job.title, reason);
+                    crate::install::notify::install_failed(self.lang, &job.title, &crate::install::failure_reason(self.lang, reason));
                 }
             }
         }

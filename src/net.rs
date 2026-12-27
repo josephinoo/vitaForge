@@ -102,6 +102,14 @@ fn tls_config(clock: Arc<dyn rustls::time_provider::TimeProvider>) -> rustls::Cl
         .with_no_client_auth()
 }
 
+fn build_epoch() -> u64 {
+    env!("BUILD_EPOCH").parse().unwrap_or(0)
+}
+/// The console's date is before this build was made, so it is certainly wrong.
+pub fn clock_is_wrong() -> bool {
+    UnixTime::now().as_secs() < build_epoch()
+}
+
 /// The normal verifier, except on a console whose clock is impossible (before this build): a Vita
 /// with a dead clock battery boots in 2015, where every certificate is "not valid yet" and nothing
 /// downloads (reports 360, 372). The signature chain and the host name are still checked.
@@ -117,7 +125,7 @@ impl rustls::client::danger::ServerCertVerifier for WrongClockVerifier {
         ocsp: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        let built = env!("BUILD_EPOCH").parse().unwrap_or(0);
+        let built = build_epoch();
         if now.as_secs() >= built {
             return self.0.verify_server_cert(end_entity, intermediates, server_name, ocsp, now);
         }

@@ -110,6 +110,23 @@ fn transfer_detail(received: u64, total: Option<u64>, elapsed_secs: u32) -> Stri
     }
     detail
 }
+/// The message id for a failure the user can fix on the console, from the full error chain.
+fn fixable_cause(err: &str) -> Option<&'static str> {
+    if err.contains("certificate not valid yet") || err.contains("certificate expired") {
+        Some("failed-clock")
+    } else if err.contains("(os error 28)") {
+        Some("failed-card-full")
+    } else if err.contains("0x804101e6") {
+        // SCE_NET_ERROR_RESOLVER_ENOHOST: the DNS server says the site does not exist
+        Some("failed-dns")
+    } else {
+        None
+    }
+}
+/// What to tell the user about a failure: how to fix it when they can, else the error itself.
+pub fn failure_reason(lang: crate::app::i18n::Language, err: &str) -> String {
+    fixable_cause(err).map_or_else(|| err.to_owned(), |id| lang.tr(id))
+}
 impl Progress {
     pub fn label_for(&self, lang: crate::app::i18n::Language) -> String {
         let text = |id: &str| lang.tr(id);
@@ -158,7 +175,7 @@ impl Progress {
             Self::Cancelling => text("progress-cancelling"),
             Self::Failed(err) if err == CANCELLED_MESSAGE => text("progress-cancelled"),
             Self::Failed(err) if err == PLUGIN_PENDING_MESSAGE => lang.plugin_pending().to_owned(),
-            Self::Failed(err) => format!("{}: {err}", text("progress-failed")),
+            Self::Failed(err) => format!("{}: {}", text("progress-failed"), failure_reason(lang, err)),
         }
     }
     pub fn fraction(&self) -> Option<f32> {
@@ -269,9 +286,16 @@ pub fn log_boot(msg: &str) {
     let start = START.get_or_init(std::time::Instant::now);
     log_file(&format!("boot: +{} ms {msg}", start.elapsed().as_millis()));
 }
+/// [`log_file`], then onto the card: a console that hangs loses the lines still in the open handle.
+fn log_file_synced(msg: &str) {
+    log_file(msg);
+    if let Some(f) = LOG.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let _ = f.sync_all();
+    }
+}
+static LOG: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
 pub fn log_file(msg: &str) {
     // One handle for the app's life: it is called from the UI thread, and mkdir+open per line costs ms on ux0.
-    static LOG: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
     let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
     if log.is_none() {
         let _ = std::fs::create_dir_all("ux0:data/vitaforge");
@@ -678,7 +702,14 @@ pub fn start(entry: AppEntry) -> (watch::Receiver<Progress>, Arc<AtomicBool>) {
                         | Progress::Downloading { .. }
                         | Progress::DownloadingData { .. }
                 );
-                let mut message = if cancelled { CANCELLED_MESSAGE.to_owned() } else { format!("{err}") };
+                let chain = format!("{err:#}");
+                let mut message = if cancelled {
+                    CANCELLED_MESSAGE.to_owned()
+                } else if fixable_cause(&chain).is_some() {
+                    chain
+                } else {
+                    err.to_string()
+                };
                 discard_dir(EXTRACT_DIR);
                 discard_dir(DATA_STAGE_DIR);
                 if mid_download && !cancelled {
@@ -1674,7 +1705,7 @@ async fn run_vita(
     head::write(Path::new(EXTRACT_DIR))?;
     let _ = tx.send(Progress::Installing { elapsed_secs: 0 });
     let tx_worker = tx.clone();
-    log_file("promoting the package");
+    log_file_synced("promoting the package");
     tokio::task::spawn_blocking(move || promoter::promote_package(EXTRACT_DIR, &tx_worker))
         .await
         .context("the install worker crashed")??;
@@ -1724,7 +1755,7 @@ async fn check_digest(entry: &AppEntry, dir: &Path) -> Result<()> {
         .flatten();
     match actual {
         Some(actual) if actual == expected => {
-            log_file(&format!("Digest verified for '{}'", entry.name));
+            log_file_synced(&format!("Digest verified for '{}'", entry.name));
             Ok(())
         }
         Some(actual) => {
@@ -2097,6 +2128,20 @@ fn extract_from(
     }
     extract_indexed(source, dest, cancel, written, on_progress)
 }
+/// Fills the `[size, compressed, offset]` a zip index left at 0xFFFFFFFF from its zip64 extra field,
+/// which holds only those, in that order. False when one is missing.
+fn read_zip64_extra(mut extra: &[u8], sizes: &mut [u64; 3]) -> bool {
+    while let [id0, id1, len0, len1, rest @ ..] = extra {
+        let len = u16::from_le_bytes([*len0, *len1]) as usize;
+        let Some((field, next)) = rest.split_at_checked(len) else { return false };
+        if u16::from_le_bytes([*id0, *id1]) == 1 {
+            let mut values = field.chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")));
+            return sizes.iter_mut().filter(|v| **v == u32::MAX as u64).all(|v| values.next().map(|n| *v = n).is_some());
+        }
+        extra = next;
+    }
+    false
+}
 fn extract_streaming(
     source: &mut (impl std::io::Read + std::io::Seek),
     dest: &Path,
@@ -2150,22 +2195,27 @@ fn extract_streaming(
     let mut at = 0;
     while at + 46 <= cd.len() && u32_at(&cd, at) == 0x0201_4b50 {
         let (name_len, extra_len, comment_len) = (u16_at(&cd, at + 28) as usize, u16_at(&cd, at + 30) as usize, u16_at(&cd, at + 32) as usize);
-        let (compressed, size, offset) = (u32_at(&cd, at + 20), u32_at(&cd, at + 24), u32_at(&cd, at + 42));
+        let mut sizes = [at + 24, at + 20, at + 42].map(|i| u32_at(&cd, i) as u64);
         if u16_at(&cd, at + 8) & 1 != 0 {
             return Err(unsupported("encrypted entry"));
         }
-        if compressed == u32::MAX || size == u32::MAX || offset == u32::MAX {
-            return Err(unsupported("zip64 entry"));
+        if sizes.contains(&(u32::MAX as u64)) {
+            // Some zippers write zip64 sizes for big files that fit in 32 bits (RE4's data.pak, report 474).
+            let extra = cd.get(at + 46 + name_len..at + 46 + name_len + extra_len).unwrap_or(&[]);
+            if !read_zip64_extra(extra, &mut sizes) {
+                return Err(unsupported("zip64 entry"));
+            }
         }
+        let [size, compressed, offset] = sizes;
         let name = cd.get(at + 46..at + 46 + name_len).ok_or_else(|| anyhow::anyhow!("the zip index is truncated"))?;
         let name = String::from_utf8_lossy(name).replace('\\', "/");
         entries.push(Entry {
             name,
             method: u16_at(&cd, at + 10),
             crc: u32_at(&cd, at + 16),
-            compressed: compressed as u64,
-            size: size as u64,
-            offset: offset as u64,
+            compressed,
+            size,
+            offset,
         });
         at += 46 + name_len + extra_len + comment_len;
     }
@@ -2462,6 +2512,34 @@ mod parts_extract_tests {
     }
 
     #[test]
+    fn streams_entries_whose_sizes_are_in_the_zip64_extra() {
+        let out = std::env::temp_dir().join(format!("vf_z64_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        let mut zip = Vec::new();
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut zip));
+        w.start_file("data.pak", zip::write::SimpleFileOptions::default()).unwrap();
+        w.write_all(&vec![b'x'; 300_000]).unwrap();
+        w.finish().unwrap();
+        // Move the index entry's sizes to a zip64 extra, after an unrelated extra field.
+        let cd = zip.windows(4).rposition(|b| b == b"PK\x01\x02").unwrap();
+        let (packed, size) = (zip[cd + 20..cd + 24].to_vec(), zip[cd + 24..cd + 28].to_vec());
+        zip[cd + 20..cd + 28].fill(0xFF);
+        let old_extra = u16::from_le_bytes([zip[cd + 30], zip[cd + 31]]) as usize;
+        let extra = [&[0x0A, 0, 2, 0, 9, 9, 1, 0, 16, 0][..], &size, &[0; 4], &packed, &[0; 4]].concat();
+        zip[cd + 30..cd + 32].copy_from_slice(&(extra.len() as u16).to_le_bytes());
+        let name_end = cd + 46 + "data.pak".len();
+        zip.splice(name_end..name_end + old_extra, extra.iter().copied());
+        let eocd = zip.windows(4).rposition(|b| b == b"PK\x05\x06").unwrap();
+        zip[eocd + 12..eocd + 16].copy_from_slice(&((eocd - cd) as u32).to_le_bytes());
+        let run = |zip: &[u8]| extract_streaming(&mut std::io::Cursor::new(zip), &out, &AtomicBool::new(false), &mut Vec::new(), &mut |_, _, _, _| {});
+        run(&zip).unwrap();
+        assert_eq!(std::fs::read(out.join("data.pak")).unwrap(), vec![b'x'; 300_000]);
+        zip[name_end + 6] = 7; // no zip64 field any more: left to the zip index
+        assert!(run(&zip).unwrap_err().to_string().contains("zip64 entry"));
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    #[test]
     fn streams_deflated_entries_with_data_descriptors() {
         let out = std::env::temp_dir().join(format!("vf_dd_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&out);
@@ -2554,6 +2632,16 @@ mod self_update_tests {
 #[cfg(test)]
 mod progress_tests {
     use super::Progress;
+
+    #[test]
+    fn failures_the_user_can_fix_say_how() {
+        use crate::app::i18n::Language::Spanish;
+        let label = |err: &str| Progress::Failed(err.to_owned()).label_for(Spanish);
+        assert!(label("client error (Connect): invalid peer certificate: certificate not valid yet: verification time 1420066971").contains("fecha"));
+        assert!(label("couldn't write x: No space left on device (os error 28)").contains("llena"));
+        assert!(label("dns error: dns lookup for archive.org failed: 0x804101e6").contains("DNS"));
+        assert_eq!(label("download server returned 404 Not Found"), "Error: download server returned 404 Not Found");
+    }
 
     #[test]
     fn fraction_tracks_transfers_and_extraction() {
