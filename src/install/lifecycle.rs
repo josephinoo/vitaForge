@@ -61,13 +61,19 @@ pub fn restart_self() -> Result<()> {
 /// Reboots the console so taiHEN reloads config.txt (kernel plugins only load at boot).
 #[cfg(target_os = "vita")]
 pub fn reboot() -> Result<()> {
-    super::log_file("Rebooting to apply plugin changes");
+    super::log_file_synced("Rebooting to apply plugin changes");
+    // Some consoles powered off and stayed off: go down at stock clocks, once the card has settled.
+    crate::idle_clocks();
+    std::thread::sleep(std::time::Duration::from_millis(500));
     // SAFETY: plain system call, takes no pointers.
     let ret = unsafe { vitasdk_sys::scePowerRequestColdReset() };
-    if ret < 0 {
-        anyhow::bail!("couldn't reboot (0x{ret:08x})");
+    super::log_file_synced(&format!("scePowerRequestColdReset = 0x{ret:08x}"));
+    if ret >= 0 {
+        // The request returns at once: hold the UI thread so nothing is drawn while the system goes down.
+        std::thread::sleep(std::time::Duration::from_secs(10));
     }
-    Ok(())
+    crate::boost_clocks();
+    anyhow::bail!("the console didn't restart (0x{ret:08x})")
 }
 #[cfg(not(target_os = "vita"))]
 pub fn reboot() -> Result<()> {
