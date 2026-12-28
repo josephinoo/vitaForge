@@ -2180,18 +2180,30 @@ fn extract_streaming(
         .rev()
         .find(|&i| u32_at(&tail, i) == 0x0605_4b50)
         .ok_or_else(|| anyhow::anyhow!("the download isn't a valid zip"))?;
-    let (count, cd_size, cd_offset) = (u16_at(&tail, eocd + 10), u32_at(&tail, eocd + 12), u32_at(&tail, eocd + 16));
-    if count == 0xFFFF || cd_size == u32::MAX || cd_offset == u32::MAX {
-        return Err(unsupported("zip64"));
+    let (mut count, mut cd_size, mut cd_offset) =
+        (u16_at(&tail, eocd + 10) as u64, u32_at(&tail, eocd + 12) as u64, u32_at(&tail, eocd + 16) as u64);
+    if count == 0xFFFF || cd_size == u32::MAX as u64 || cd_offset == u32::MAX as u64 {
+        // Zips past 4 GB (Left 4 Dead 2, report 578): the real values are in the zip64 end record,
+        // which the locator just before the end record points to.
+        let u64_at = |b: &[u8], i: usize| u32_at(b, i) as u64 | (u32_at(b, i + 4) as u64) << 32;
+        let locator = eocd.checked_sub(20).filter(|&i| u32_at(&tail, i) == 0x0706_4b50).ok_or_else(|| unsupported("zip64"))?;
+        let mut record = [0u8; 56];
+        source.seek(SeekFrom::Start(u64_at(&tail, locator + 8)))?;
+        source.read_exact(&mut record)?;
+        if u32_at(&record, 0) != 0x0606_4b50 {
+            return Err(unsupported("zip64"));
+        }
+        (count, cd_size, cd_offset) = (u64_at(&record, 32), u64_at(&record, 40), u64_at(&record, 48));
     }
-    // The size comes from the file: 65535 entries fit well under the cap, a damaged zip asks for gigabytes.
-    if cd_offset as u64 + cd_size as u64 > total_bytes || cd_size as u64 > 64 * MB {
+    // The size comes from the file: a real index fits well under the cap, a damaged zip asks for gigabytes.
+    if cd_offset.checked_add(cd_size).is_none_or(|end| end > total_bytes) || cd_size > 64 * MB {
         bail!("the zip index is corrupted");
     }
-    source.seek(SeekFrom::Start(cd_offset as u64))?;
+    source.seek(SeekFrom::Start(cd_offset))?;
     let mut cd = vec![0u8; cd_size as usize];
     source.read_exact(&mut cd)?;
-    let mut entries = Vec::with_capacity(count as usize);
+    // From the index's own size: 46 bytes is the smallest entry, and `count` is unchecked.
+    let mut entries = Vec::with_capacity((count as usize).min(cd.len() / 46));
     let mut at = 0;
     while at + 46 <= cd.len() && u32_at(&cd, at) == 0x0201_4b50 {
         let (name_len, extra_len, comment_len) = (u16_at(&cd, at + 28) as usize, u16_at(&cd, at + 30) as usize, u16_at(&cd, at + 32) as usize);
@@ -2220,7 +2232,7 @@ fn extract_streaming(
         at += 46 + name_len + extra_len + comment_len;
     }
     drop(cd);
-    if entries.len() != count as usize {
+    if entries.len() as u64 != count {
         return Err(unsupported("central directory doesn't match its entry count"));
     }
     if let Some(entry) = entries.iter().find(|e| e.method != 0 && e.method != 8) {
@@ -2534,6 +2546,17 @@ mod parts_extract_tests {
         let run = |zip: &[u8]| extract_streaming(&mut std::io::Cursor::new(zip), &out, &AtomicBool::new(false), &mut Vec::new(), &mut |_, _, _, _| {});
         run(&zip).unwrap();
         assert_eq!(std::fs::read(out.join("data.pak")).unwrap(), vec![b'x'; 300_000]);
+        // Past 4 GB the end record is all 0xFF and the values are in a zip64 record before it.
+        let _ = std::fs::remove_dir_all(&out);
+        let mut big = zip[..eocd].to_vec();
+        big.extend([&0x0606_4b50u32.to_le_bytes()[..], &44u64.to_le_bytes(), &[0; 12], &1u64.to_le_bytes(), &1u64.to_le_bytes()].concat());
+        big.extend([((eocd - cd) as u64).to_le_bytes(), (cd as u64).to_le_bytes()].concat());
+        big.extend([&0x0706_4b50u32.to_le_bytes()[..], &[0; 4], &(eocd as u64).to_le_bytes(), &[0; 4]].concat());
+        big.extend([&0x0605_4b50u32.to_le_bytes()[..], &[0; 4], &[0xFF; 12], &[0; 2]].concat());
+        run(&big).unwrap();
+        assert_eq!(std::fs::read(out.join("data.pak")).unwrap(), vec![b'x'; 300_000]);
+        big[eocd + 56] = 0; // no locator: left to the zip index
+        assert!(run(&big).unwrap_err().to_string().contains("zip64"));
         zip[name_end + 6] = 7; // no zip64 field any more: left to the zip index
         assert!(run(&zip).unwrap_err().to_string().contains("zip64 entry"));
         let _ = std::fs::remove_dir_all(&out);
