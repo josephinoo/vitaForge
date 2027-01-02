@@ -1743,9 +1743,6 @@ impl App {
                 }
             }
             AppCommand::InstallDependency { id, dir, file } => {
-                if self.install_busy() {
-                    return Ok(());
-                }
                 let found = match &self.state {
                     AppState::Detail { previous, .. } => {
                         previous.apps.iter().find(|candidate| candidate.id == id).cloned()
@@ -1913,7 +1910,7 @@ impl App {
                         }
                         DetailFocus::Requirements => {
                             if let Some(dep) =
-                                crate::install::requirements::cached_missing_dependency(&app.id, &previous.apps)
+                                crate::install::requirements::cached_missing_dependency(&app.id, &previous.apps, |id| self.is_pending(id))
                             {
                                 return self.handle_command(AppCommand::InstallDependency {
                                     id: dep.id,
@@ -2261,7 +2258,12 @@ impl App {
                         }
                         // Only move to things that are actually on screen.
                         let has_shots = !app.screenshot_urls.is_empty();
-                        let has_dep = crate::install::requirements::cached_missing_dependency(&app.id, &previous.apps).is_some();
+                        // Not `self.is_pending`: the page's fields are borrowed mutably here.
+                        let pending = |id: &str| {
+                            self.install.as_ref().is_some_and(|job| job.app_id == id && !job.progress.is_finished())
+                                || self.install_queue.iter().any(|q| q.id == id)
+                        };
+                        let has_dep = crate::install::requirements::cached_missing_dependency(&app.id, &previous.apps, pending).is_some();
                         let has_social = app.platform != data::Platform::Theme && app.source_catalog != "roms";
                         let side = if has_shots {
                             Some(DetailFocus::Screenshots)
@@ -2376,6 +2378,7 @@ impl App {
                                 InputCommand::MoveDown if nav.section + 1 < ui::settings::SECTIONS.len() => {
                                     nav.go_section(nav.section + 1)
                                 }
+                                InputCommand::MoveDown => nav.past_end += 1,
                                 InputCommand::MoveRight if !nav.rows().is_empty() => nav.rail = false,
                                 _ => {}
                             }
@@ -2383,7 +2386,8 @@ impl App {
                             let last = nav.rows().len().saturating_sub(1);
                             match direction {
                                 InputCommand::MoveUp => nav.row = nav.row.saturating_sub(1),
-                                InputCommand::MoveDown => nav.row = (nav.row + 1).min(last),
+                                InputCommand::MoveDown if nav.row >= last => nav.past_end += 1,
+                                InputCommand::MoveDown => nav.row += 1,
                                 InputCommand::MoveLeft => nav.rail = true,
                                 _ => {}
                             }

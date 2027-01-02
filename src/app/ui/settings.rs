@@ -103,6 +103,9 @@ pub struct SettingsNav {
     pub rail: bool,
     pub sub: Option<SubPage>,
     pub sub_index: usize,
+    /// Times ↓ was pressed with nothing left to focus below: each one scrolls the page on, or the
+    /// text under the last row (the credits in About) is only reachable by touch.
+    pub past_end: usize,
     /// Saved theme, restored when a theme preview is backed out of.
     pub theme_before: ThemeId,
     /// Length of the open plugin list, config view or backup list.
@@ -131,6 +134,7 @@ impl SettingsNav {
             rail: true,
             sub: None,
             sub_index: 0,
+            past_end: 0,
             theme_before: active_theme(),
             list_len: 0,
             moving: false,
@@ -302,6 +306,10 @@ pub(crate) fn settings_page(ctx: &egui::Context, view: SettingsView) -> Vec<AppC
                                 let first = if focus.1.is_some() { focus.2 == 0 } else { focus.3 == 0 };
                                 previous.is_some_and(|p| p != focus) && first
                             });
+                            if view.nav.rail {
+                                // Coming back to the same row counts as new focus: the page may have moved.
+                                ctx.data_mut(|d| d.insert_temp(egui::Id::new("settings_last_focus"), egui::Id::NULL));
+                            }
                             let pending = ctx.data_mut(|d| d.remove_temp::<f32>(egui::Id::new("settings_pending_offset")));
                             ctx.data_mut(|d| d.insert_temp::<Option<egui::Rect>>(egui::Id::new("settings_focus_rect"), None));
                             let mut area = egui::ScrollArea::vertical()
@@ -320,6 +328,7 @@ pub(crate) fn settings_page(ctx: &egui::Context, view: SettingsView) -> Vec<AppC
                                     ui.add_space(44.0);
                                 });
                             follow_focus(ctx, &output);
+                            scroll_past_end(ctx, &output, view.nav.past_end);
                         },
                     );
                 });
@@ -353,6 +362,22 @@ fn follow_focus<T>(ctx: &egui::Context, output: &egui::containers::scroll_area::
         }
     });
     ctx.request_repaint();
+}
+
+/// One step down for each new ↓ counted in `SettingsNav::past_end`.
+fn scroll_past_end<T>(ctx: &egui::Context, output: &egui::containers::scroll_area::ScrollAreaOutput<T>, past_end: usize) {
+    let key = egui::Id::new("settings_past_end");
+    let seen = ctx.data_mut(|d| {
+        let seen = d.get_temp::<usize>(key).unwrap_or(0);
+        d.insert_temp(key, past_end);
+        seen
+    });
+    // Settings opened again starts from 0.
+    if past_end > seen {
+        let max = (output.content_size.y - output.inner_rect.height()).max(0.0);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("settings_pending_offset"), (output.state.offset.y + 60.0).min(max)));
+        ctx.request_repaint();
+    }
 }
 
 fn header(ui: &mut egui::Ui, lang: Language, commands: &mut Vec<AppCommand>) {
@@ -1667,6 +1692,68 @@ mod tests {
             assert!(clip.bottom() <= 544.0 - 47.0 + 0.5, "page reaches under the footer: {clip:?}");
             assert!(rect.top() >= clip.top() - 1.0 && rect.bottom() <= clip.bottom() + 1.0,
                 "row {index} not visible: row {rect:?} clip {clip:?}");
+        }
+    }
+
+    #[test]
+    fn about_scrolls_to_its_last_line_and_back_with_the_pad() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let stats = CacheStats::default();
+        let mut clock = 0.0_f64;
+        let mut credits_bottom = |nav: &SettingsNav| {
+            let mut bottom = 0.0;
+            for _ in 0..3 {
+                clock += 0.016;
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 544.0))),
+                    time: Some(clock),
+                    ..Default::default()
+                };
+                let output = ctx.run(input, |ctx| {
+                    egui::TopBottomPanel::bottom("hints").exact_height(47.0).show(ctx, |_| {});
+                    settings_page(ctx, SettingsView {
+                        lang: Language::Spanish, nav, catalog_count: 0, stats: &stats,
+                        cache_notice: None, install_notifications: true, queue_without_asking: false, sound_effects: true,
+                        psp_install_target: crate::data::settings::PspInstallTarget::Adrenaline,
+                        psp_storage: crate::data::settings::PspStorage::Ux0, roms_dirs: &[], purge_armed: false, logout_armed: false,
+                        plugins: PluginsView { tai: None, outdated: &[], pending_reboot: false,
+                            reboot_armed: false, armed: None, notice: None, notice_error: false },
+                        appear: 1.0,
+                        auth_form: &crate::app::AuthForm::default(),
+                        auth_busy: false,
+                        auth_status: None,
+                        verifier_status: None,
+                    });
+                });
+                bottom = output.shapes.iter().filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) if t.galley.text() == Language::Spanish.credits_body() => Some(t.pos.y + t.galley.size().y),
+                    _ => None,
+                }).next().unwrap_or(f32::INFINITY); // culled: still below the screen
+            }
+            bottom
+        };
+        let screen_bottom = 544.0 - 47.0;
+        for rail in [true, false] {
+            let mut nav = SettingsNav::new();
+            nav.go_section(SECTIONS.iter().position(|(s, _)| *s == Section::About).unwrap());
+            nav.rail = rail;
+            if !rail {
+                nav.row = 1;
+            }
+            assert!(credits_bottom(&nav) > screen_bottom, "the page no longer needs scrolling");
+            let mut bottom = 0.0;
+            for _ in 0..12 {
+                nav.past_end += 1;
+                bottom = credits_bottom(&nav);
+            }
+            assert!(bottom <= screen_bottom, "rail {rail}: credits end at {bottom}");
+            // Back to the first row: the top of the page again.
+            nav.rail = false;
+            nav.row = 1;
+            credits_bottom(&nav);
+            nav.row = 0;
+            assert!(credits_bottom(&nav) > screen_bottom);
         }
     }
 

@@ -162,7 +162,12 @@ impl RomEntry {
             description_lower: String::new(),
             description: format!("{} · {}", self.filename, dir.display()),
             long_description: String::new(),
-            requirements: String::new(),
+            // Flycast itself refuses to start without kubridge.
+            requirements: if rom_type == "dreamcast" {
+                "- Flycast in ux0:app/FLYCASTDC\n- kubridge.skprx in ur0:tai".to_owned()
+            } else {
+                String::new()
+            },
             changelog: String::new(),
             release_page: None,
             category: crate::data::Category::Emulator,

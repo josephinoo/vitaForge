@@ -120,12 +120,16 @@ fn unchecked(requirements: &str) -> Vec<ReqItem> {
 
 /// Requirement lines for the detail page. Disk checks run on a blocking worker;
 /// until they land every line reads `Unknown`, so the paint path never touches I/O.
-pub fn cached_missing_dependency(app_id: &str, apps: &[crate::data::AppEntry]) -> Option<Dependency> {
+pub fn cached_missing_dependency(
+    app_id: &str,
+    apps: &[crate::data::AppEntry],
+    pending: impl Fn(&str) -> bool,
+) -> Option<Dependency> {
     let cache = cache().lock().ok()?;
     let items = cache.done.get(app_id)?;
     items.iter().find_map(|item| {
         if item.status == ReqStatus::Missing {
-            dependency(apps, &item.text)
+            dependency(apps, &item.text).filter(|dep| !pending(&dep.id))
         } else {
             None
         }
@@ -180,7 +184,7 @@ fn url_file(url: &str) -> String {
         .to_lowercase()
 }
 
-/// A catalog plugin that provides a missing file, and where the file belongs.
+/// A catalog plugin that provides a missing file, and where the file belongs; or a missing app.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Dependency {
     pub id: String,
@@ -191,17 +195,20 @@ pub struct Dependency {
 
 /// The catalog plugin that provides a missing file such as `kubridge.skprx`.
 /// Only offered for files that belong in a taiHEN folder, the one place the
-/// installer can also register them.
+/// installer can also register them. "Flycast in ux0:app/FLYCASTDC" finds the app itself.
 pub fn dependency(apps: &[crate::data::AppEntry], line: &str) -> Option<Dependency> {
     // Asked every frame. A miss is kept too, for as long as the catalog has the same number of apps.
     type Hit = Option<(String, String)>;
     static FOUND: OnceLock<Mutex<HashMap<String, (usize, Hit)>>> = OnceLock::new();
-    let wanted = plain_file_name(line)?;
     let (item, dir) = parse_line(line, "")?;
-    let file = (*plain_files(&item)?.first()?).to_owned();
-    if !(dir.starts_with("ur0:tai") || dir.starts_with("ux0:tai")) {
-        return None;
-    }
+    let app_id = dir.strip_prefix("ux0:app/");
+    let (wanted, file) = match app_id {
+        Some(id) => (id.to_owned(), item),
+        None if dir.starts_with("ur0:tai") || dir.starts_with("ux0:tai") => {
+            (plain_file_name(line)?, (*plain_files(&item)?.first()?).to_owned())
+        }
+        None => return None,
+    };
     let found = FOUND.get_or_init(Default::default);
     let cached = found.lock().unwrap_or_else(|e| e.into_inner()).get(&wanted).cloned();
     let hit = match cached {
@@ -211,6 +218,9 @@ pub fn dependency(apps: &[crate::data::AppEntry], line: &str) -> Option<Dependen
             let hit = apps
                 .iter()
                 .filter(|app| {
+                    if let Some(id) = app_id {
+                        return app.platform == crate::data::Platform::Vita && app.titleid == id;
+                    }
                     app.platform == crate::data::Platform::Plugin
                         && (url_file(&app.download_url) == wanted
                             || app
@@ -305,7 +315,30 @@ mod tests {
 
     #[test]
     fn cached_missing_dependency_empty_when_not_cached() {
-        assert_eq!(cached_missing_dependency("nonexistent_app", &[]), None);
+        assert_eq!(cached_missing_dependency("nonexistent_app", &[], |_| false), None);
+    }
+
+    #[test]
+    fn pending_plugins_make_way_for_the_next_one() {
+        let plugin = |id: &str, file: &str| {
+            let mut app = crate::app::sort_tests::entry(id, "vitadb", 0, 1, 0.0, "");
+            app.id = id.to_owned();
+            app.platform = crate::data::Platform::Plugin;
+            app.download_url = format!("https://x/{file}");
+            app
+        };
+        let mut flycast = plugin("3", "Flycast.vpk");
+        flycast.platform = crate::data::Platform::Vita;
+        flycast.titleid = "FLYCASTDC".to_owned();
+        let apps = [plugin("1", "pend_a.skprx"), plugin("2", "pend_b.skprx"), flycast];
+        let missing = |text: &str| ReqItem { text: text.into(), status: ReqStatus::Missing };
+        let items = vec![missing("pend_a.skprx in ur0:tai"), missing("pend_b.skprx in ur0:tai"), missing("Flycast in ux0:app/FLYCASTDC")];
+        cache().lock().unwrap().done.insert("pending_test".into(), Arc::new(items));
+        let next = |busy: &[&str]| cached_missing_dependency("pending_test", &apps, |id| busy.contains(&id)).map(|d| d.id);
+        assert_eq!(next(&[]).as_deref(), Some("1"));
+        assert_eq!(next(&["1"]).as_deref(), Some("2"));
+        assert_eq!(next(&["1", "2"]).as_deref(), Some("3"));
+        assert_eq!(next(&["1", "2", "3"]), None);
     }
 
     #[test]

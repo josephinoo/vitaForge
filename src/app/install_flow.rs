@@ -167,6 +167,11 @@ impl App {
     pub fn is_queued(&self, entry: &AppEntry) -> bool {
         self.install_queue.iter().any(|q| q.id == entry.id)
     }
+    /// `id` is installing now or waiting in the queue.
+    pub(super) fn is_pending(&self, id: &str) -> bool {
+        self.install.as_ref().is_some_and(|job| job.app_id == id && !job.progress.is_finished())
+            || self.install_queue.iter().any(|q| q.id == id)
+    }
     /// Starts the next queued install once the running one has finished.
     pub(super) fn advance_install_queue(&mut self) {
         if self.install_busy() || (self.queue_held && !self.install_queue.is_empty()) {

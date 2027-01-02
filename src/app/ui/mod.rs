@@ -142,6 +142,7 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
                     .as_ref()
                     .filter(|job| job.app_id != entry.id)
                     .map(|job| (job.app_id.as_str(), &job.progress)),
+                    queued: app.install_queue.iter().map(|q| q.id.as_str()).collect(),
                     detail_focus: *detail_focus,
                     verified_tab: *verified_tab,
                     report_modal: app.report_modal,

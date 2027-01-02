@@ -35,6 +35,8 @@ pub(crate) struct DetailScreen<'a> {
     pub(crate) report_notice: Option<&'a str>,
     pub(crate) apps: &'a [crate::data::AppEntry],
     pub(crate) dep_job: Option<(&'a str, &'a crate::install::Progress)>,
+    /// Ids waiting in the install queue.
+    pub(crate) queued: Vec<&'a str>,
     pub(crate) detail_focus: DetailFocus,
     pub(crate) verified_tab: bool,
     pub(crate) report_modal: Option<usize>,
@@ -47,7 +49,7 @@ pub(crate) fn detail_screen(ctx: &egui::Context, view: DetailScreen<'_>) -> Vec<
     let DetailScreen {
         icons, installed, lang, entry, install, install_modal, cancel_armed, scroll_delta, comments,
         comments_loaded, verification, comment_entry_requested, lightbox, data_prompt, data_language,
-        data_step, uninstall_prompt, other_modal, report_notice, apps, dep_job, detail_focus, verified_tab,
+        data_step, uninstall_prompt, other_modal, report_notice, apps, dep_job, queued, detail_focus, verified_tab,
         report_modal, report_choice, verify_modal, dimmed,
     } = view;
     let mut commands = Vec::new();
@@ -316,7 +318,7 @@ pub(crate) fn detail_screen(ctx: &egui::Context, view: DetailScreen<'_>) -> Vec<
                         ui.add_space((1.0 - enter_t) * 16.0);
                     }
                     if entry.platform == Platform::Theme || entry.source_catalog == "roms" {
-                        theme_detail(ui, icons, lang, entry, state, install, install_modal, viewport_w, &mut commands);
+                        theme_detail(ui, icons, lang, entry, state, install, install_modal, viewport_w, apps, dep_job, &queued, detail_focus, &mut commands);
                         return;
                     }
                     let gap = 18.0;
@@ -357,6 +359,7 @@ pub(crate) fn detail_screen(ctx: &egui::Context, view: DetailScreen<'_>) -> Vec<
                                     state,
                                     apps,
                                     dep_job,
+                                    &queued,
                                     detail_focus,
                                     &mut commands,
                                 );
@@ -1971,6 +1974,7 @@ fn right_column(
     state: InstallState,
     apps: &[crate::data::AppEntry],
     dep_job: Option<(&str, &crate::install::Progress)>,
+    queued: &[&str],
     detail_focus: DetailFocus,
     commands: &mut Vec<AppCommand>,
 ) {
@@ -2000,7 +2004,7 @@ fn right_column(
         }
         ui.add_space(14.0);
     }
-    requirements_block(ui, lang, entry, state, apps, dep_job, detail_focus, commands);
+    requirements_block(ui, lang, entry, state, apps, dep_job, queued, detail_focus, commands);
     // Without screenshots this column would sit mostly empty, so the description fills it.
     if entry.screenshot_urls.is_empty() {
         ui.add_space(14.0);
@@ -2015,6 +2019,7 @@ fn requirements_block(
     state: InstallState,
     apps: &[crate::data::AppEntry],
     dep_job: Option<(&str, &crate::install::Progress)>,
+    queued: &[&str],
     detail_focus: DetailFocus,
     commands: &mut Vec<AppCommand>,
 ) {
@@ -2064,9 +2069,11 @@ fn requirements_block(
                     ui.add_space(8.0);
                 }
             }
+            // ✕ takes the first one that isn't on its way yet, so only that one is highlighted.
+            let mut is_next = true;
             for item in &plugin_items {
                 ui.horizontal_wrapped(|ui| {
-                    if installed {
+                    if installed || item.status != ReqStatus::Unknown {
                         let dot = match item.status {
                             ReqStatus::Found => pal().success,
                             ReqStatus::Missing => pal().warning,
@@ -2086,24 +2093,24 @@ fn requirements_block(
                             crate::install::requirements::dependency(apps, &item.text)
                     {
                         ui.add_space(6.0);
-                        match dep_job {
-                            Some((running_id, progress)) if running_id == dep.id => {
-                                ui.label(
-                                    egui::RichText::new(progress.label_for(lang))
-                                        .size(FONT_SMALL)
-                                        .color(pal().warning),
-                                );
-                            }
-                            _ => {
-                                let is_req_focused = detail_focus == DetailFocus::Requirements;
-                                if pill_button_focused(ui, lang.get_btn(), false, is_req_focused) {
-                                    commands.push(AppCommand::SetDetailFocus(DetailFocus::Requirements));
-                                    commands.push(AppCommand::InstallDependency {
-                                        id: dep.id.clone(),
-                                        dir: dep.dir.clone(),
-                                        file: dep.file.clone(),
-                                    });
-                                }
+                        let job = dep_job.filter(|(id, _)| *id == dep.id).map(|(_, progress)| progress);
+                        let waiting = queued.contains(&dep.id.as_str());
+                        if waiting {
+                            ui.label(egui::RichText::new(lang.tr("dl-phase-queued")).size(FONT_SMALL).color(pal().text_dim));
+                        } else if let Some(progress) = job {
+                            ui.label(egui::RichText::new(progress.label_for(lang)).size(FONT_SMALL).color(pal().warning));
+                        }
+                        // A failed one keeps its button, to try again.
+                        if !waiting && job.is_none_or(|progress| progress.is_finished()) {
+                            let is_req_focused = detail_focus == DetailFocus::Requirements && is_next;
+                            is_next = false;
+                            if pill_button_focused(ui, lang.get_btn(), false, is_req_focused) {
+                                commands.push(AppCommand::SetDetailFocus(DetailFocus::Requirements));
+                                commands.push(AppCommand::InstallDependency {
+                                    id: dep.id.clone(),
+                                    dir: dep.dir.clone(),
+                                    file: dep.file.clone(),
+                                });
                             }
                         }
                     }
@@ -2342,6 +2349,7 @@ mod tests {
             report_notice: None,
             apps: &[],
             dep_job: None,
+            queued: Vec::new(),
             detail_focus: super::DetailFocus::Primary,
             verified_tab: false,
             report_modal: None,
@@ -2405,6 +2413,57 @@ mod tests {
             let shown = output.shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Text(t) if t.galley.text() == label));
             assert!(shown, "{platform:?} page shows no state for its background job");
         }
+    }
+
+    #[tokio::test]
+    async fn a_dreamcast_page_offers_what_it_needs() {
+        let ctx = egui::Context::default();
+        super::apply_theme(&ctx);
+        let icons = super::IconCache::new();
+        let installed = super::InstalledIndex::default();
+        let rom: crate::roms::RomEntry = serde_json::from_str(r#"{"id":"dc","title":"Game (USA)","filename":"Game.zip","download_url":"u"}"#).unwrap();
+        let rom = rom.to_app_entry_in("dreamcast", std::path::Path::new("ux0:data/flycast/roms"));
+        // Same ids as the requirements tests: the lookup is remembered for the whole process.
+        let mut flycast = crate::app::sort_tests::entry("3", "vitadb", 0, 1, 0.0, "");
+        flycast.id = "3".to_owned();
+        flycast.titleid = "FLYCASTDC".to_owned();
+        let mut kubridge = flycast.clone();
+        kubridge.id = "kub".to_owned();
+        kubridge.platform = crate::data::Platform::Plugin;
+        kubridge.download_url = "https://x/kubridge.skprx".to_owned();
+        let apps = [flycast, kubridge];
+        let failed = crate::install::Progress::Failed("x".to_owned());
+        let running = crate::install::Progress::Resolving;
+        let lang = super::Language::English;
+        let mut time = 0.0;
+        let mut texts = |queued: Vec<&str>, dep_job| {
+            let mut output = None;
+            for _ in 0..80 {
+                time += 0.016;
+                std::thread::sleep(std::time::Duration::from_millis(1)); // the card check runs on a worker
+                let input = egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 544.0))),
+                    ..Default::default()
+                };
+                output = Some(ctx.run(input, |ctx| {
+                    let _ = super::detail_screen(ctx, super::DetailScreen { apps: &apps, queued: queued.clone(), dep_job, ..page(&icons, &installed, &rom) });
+                }));
+            }
+            output.unwrap().shapes.iter().filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos)),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let gets = |texts: &[(String, egui::Pos2)]| texts.iter().filter(|(t, _)| t == lang.get_btn()).count();
+        let idle = texts(vec![], None);
+        let row = idle.iter().find(|(t, _)| t.starts_with("Flycast in")).expect("no Flycast row");
+        assert!(row.1.x > 480.0 && row.1.y < 300.0, "{row:?}");
+        assert_eq!(gets(&idle), 2, "{idle:?}");
+        let busy = texts(vec!["kub"], Some(("3", &running)));
+        assert_eq!(gets(&busy), 0, "{busy:?}");
+        assert!(busy.iter().any(|(t, _)| *t == lang.tr("dl-phase-queued")), "{busy:?}");
+        assert_eq!(gets(&texts(vec![], Some(("3", &failed)))), 2, "a failed install can be retried");
     }
 
     #[tokio::test]
@@ -2734,6 +2793,10 @@ fn theme_detail(
     install: Option<&crate::install::Progress>,
     install_modal: bool,
     width: f32,
+    apps: &[crate::data::AppEntry],
+    dep_job: Option<(&str, &crate::install::Progress)>,
+    queued: &[&str],
+    detail_focus: DetailFocus,
     commands: &mut Vec<AppCommand>,
 ) {
     let gap = 18.0;
@@ -2818,6 +2881,11 @@ fn theme_detail(
         ui.add_space(gap);
         ui.allocate_ui_with_layout(egui::vec2(col_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
             ui.set_max_width(col_w);
+            // ROMs have no screenshots: the emulator they need goes there.
+            if entry.source_catalog == "roms" {
+                requirements_block(ui, lang, entry, state, apps, dep_job, queued, detail_focus, commands);
+                return;
+            }
             let (rect, response) = ui.allocate_exact_size(egui::vec2(col_w, (col_w * 9.0 / 16.0).floor()), egui::Sense::click());
             if let Some(url) = entry.screenshot_urls.first() {
                 draw_screenshot(ui, icons, rect, url, entry.category, true, lang);
