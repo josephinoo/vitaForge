@@ -177,6 +177,33 @@ fn storage_uncached(_dev: &str) -> Option<(u64, u64)> {
     None
 }
 
+/// `(wifi_connected, ip_address)` on the Vita; `(true, None)` on desktop.
+pub fn net_status() -> (bool, Option<String>) {
+    #[cfg(target_os = "vita")]
+    unsafe {
+        let mut state: core::ffi::c_int = 0;
+        let connected = vitasdk_sys::sceNetCtlInetGetState(&mut state) == 0
+            && state as u32 == vitasdk_sys::SCE_NETCTL_STATE_CONNECTED;
+        let mut info: vitasdk_sys::SceNetCtlInfo = core::mem::zeroed();
+        let ip = if connected
+            && vitasdk_sys::sceNetCtlInetGetInfo(
+                vitasdk_sys::SCE_NETCTL_INFO_GET_IP_ADDRESS as core::ffi::c_int,
+                &mut info,
+            ) == 0
+        {
+            let s = core::ffi::CStr::from_ptr(info.ip_address.as_ptr())
+                .to_string_lossy()
+                .into_owned();
+            (!s.is_empty()).then_some(s)
+        } else {
+            None
+        };
+        (connected, ip)
+    }
+    #[cfg(not(target_os = "vita"))]
+    (true, None)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

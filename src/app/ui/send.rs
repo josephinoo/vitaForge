@@ -68,3 +68,61 @@ pub fn modal(ctx: &egui::Context, lang: Language, job: &SendJob, commands: &mut 
         }
     });
 }
+
+pub fn net_test_modal(ctx: &egui::Context, lang: Language, job: &crate::app::modals::NetTestJob, commands: &mut Vec<AppCommand>) {
+    use crate::app::modals::NetProbeStatus;
+    let snap = job.snapshot();
+    scrim(ctx, "net_test_scrim", commands);
+    card(ctx, "net_test_modal", pal().accent_soft, 380.0, |ui| {
+        ui.label(egui::RichText::new(lang.tr("settings-net-test")).size(FONT_LARGE).strong().color(pal().text));
+        ui.add_space(6.0);
+        let wifi = match (snap.wifi_connected, snap.ip.as_deref()) {
+            (true, Some(ip)) => format!("{} ({ip})", lang.tr("net-test-wifi-on")),
+            (true, None) => lang.tr("net-test-wifi-on"),
+            (false, _) => lang.tr("net-test-wifi-off"),
+        };
+        let wifi_color = if snap.wifi_connected { pal().success } else { pal().danger };
+        ui.label(egui::RichText::new(wifi).size(FONT_SMALL).strong().color(wifi_color));
+        ui.add_space(8.0);
+        for (name, status) in &snap.probes {
+            let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::hover());
+            let icon = egui::Rect::from_center_size(egui::pos2(row.left() + 8.0, row.center().y), egui::Vec2::splat(16.0));
+            let (detail, color) = match status {
+                NetProbeStatus::Pending => {
+                    egui::Spinner::new().size(16.0).color(pal().accent).paint_at(ui, icon);
+                    (lang.tr("net-test-checking"), pal().text_dim)
+                }
+                NetProbeStatus::Ok(ms) => {
+                    chrome_icons::paint(ui, ChromeIcon::Check, icon, pal().success);
+                    (format!("OK ({ms} ms)"), pal().success)
+                }
+                NetProbeStatus::Err(err) => {
+                    chrome_icons::paint(ui, ChromeIcon::Alert, icon, pal().danger);
+                    (err.clone(), pal().danger)
+                }
+            };
+            ui.painter().text(
+                egui::pos2(row.left() + 26.0, row.center().y),
+                egui::Align2::LEFT_CENTER,
+                *name,
+                egui::FontId::proportional(FONT_BODY),
+                pal().text,
+            );
+            ui.painter().text(
+                egui::pos2(row.right(), row.center().y),
+                egui::Align2::RIGHT_CENTER,
+                detail,
+                egui::FontId::proportional(FONT_SMALL),
+                color,
+            );
+        }
+        ui.add_space(10.0);
+        if !snap.done {
+            ui.ctx().request_repaint();
+            return;
+        }
+        if prompt_chip(ui, Glyph::Cross, &lang.tr("send-ok"), true) {
+            commands.push(AppCommand::CloseNetTest);
+        }
+    });
+}

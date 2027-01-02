@@ -222,6 +222,9 @@ pub fn build_ui(ctx: &egui::Context, app: &App) -> Vec<AppCommand> {
     if let Some(job) = &app.send_job {
         send::modal(ctx, app.lang, job, &mut commands);
     }
+    if let Some(job) = &app.net_test_job {
+        send::net_test_modal(ctx, app.lang, job, &mut commands);
+    }
     app.icons.maintain(ctx);
     if app.icons.rate_limited_for().is_some() {
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
@@ -686,6 +689,7 @@ fn catalog_screen(ctx: &egui::Context, view: CatalogScreen<'_>) -> Vec<AppComman
     let retry = lang.tr("roms-retry");
     let settings_exit = lang.tr("settings-exit");
     let settings_sections = lang.tr("settings-sections");
+    let downloads = lang.tr("dl-title");
     let mut hints = if picking {
         vec![(Glyph::Cross, lang.btn_choose()), (Glyph::Circle, lang.btn_back())]
     } else if self_update_prompt {
@@ -719,6 +723,7 @@ fn catalog_screen(ctx: &egui::Context, view: CatalogScreen<'_>) -> Vec<AppComman
             (Glyph::Square, if tab == StoreTab::Roms { roms_region.as_str() } else { lang.btn_sort() }),
             (Glyph::Shoulders, lang.btn_tabs()),
             (Glyph::Start, lang.btn_settings()),
+            (Glyph::Select, if tab == StoreTab::Updates { downloads.as_str() } else { lang.tab_updates() }),
         ]
     };
     // △ filters only in Categories (and updates all in Updates): elsewhere it's not offered.

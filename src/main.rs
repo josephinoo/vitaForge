@@ -24,14 +24,27 @@ mod vita_runtime {
 }
 #[cfg(target_os = "vita")]
 fn install_panic_hook() {
+    const PANIC_LOG: &str = "ux0:data/vitaforge/panic.log";
+    // Drop stale panics from older builds so uploaded logs only carry current-version crashes.
+    if let Ok(first) = std::fs::read_to_string(PANIC_LOG) {
+        if !first.lines().next().is_some_and(|l| l.contains(concat!("v", env!("CARGO_PKG_VERSION")))) {
+            let _ = std::fs::remove_file(PANIC_LOG);
+        }
+    }
     std::panic::set_hook(Box::new(|info| {
         let _ = std::fs::create_dir_all("ux0:data/vitaforge");
         use std::io::Write;
         if let Ok(mut file) =
-            std::fs::OpenOptions::new().create(true).append(true).open("ux0:data/vitaforge/panic.log")
+            std::fs::OpenOptions::new().create(true).append(true).open(PANIC_LOG)
         {
             let thread = std::thread::current();
-            let _ = writeln!(file, "=== panic {} (thread: {}) ===\n{info}", crate::app::sysinfo::log_stamp(), thread.name().unwrap_or("unnamed"));
+            let _ = writeln!(
+                file,
+                "=== panic v{} {} (thread: {}) ===\n{info}",
+                env!("CARGO_PKG_VERSION"),
+                crate::app::sysinfo::log_stamp(),
+                thread.name().unwrap_or("unnamed"),
+            );
         }
     }));
 }

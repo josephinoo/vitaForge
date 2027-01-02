@@ -221,6 +221,9 @@ pub enum AppCommand {
     ClearCatalogCache,
     /// Settings → About: upload vitaforge.log / panic.log tails for support.
     SendLogs,
+    /// Settings → About: test Wi-Fi, Catalog, GitHub and Archive.org reachability.
+    RunNetTest,
+    CloseNetTest,
     PurgeAllCache,
     ToggleLike,
     RateCurrent(u8),
@@ -251,7 +254,7 @@ pub enum AppCommand {
     AuthToggleMode,
     AuthSubmit,
     AuthLogout,
-    /// SELECT: export a profile, or report from a game's page.
+    /// SELECT: export a profile, report from a game's page, or open Updates / Downloads while browsing.
     SelectButton,
     VerifierApply,
     SelfUpdate,
@@ -302,14 +305,41 @@ pub fn map_keyboard_event(event: &Event) -> Option<AppCommand> {
     };
     Some(command.into())
 }
+/// Whether the Vita's system setting assigns ○ to confirm and ✕ to cancel.
+pub fn circle_confirms() -> bool {
+    static CIRCLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CIRCLE.get_or_init(|| {
+        #[cfg(target_os = "vita")]
+        {
+            // SAFETY: zeroed init/boot structs and a live i32 out-pointer.
+            unsafe {
+                let mut init: vitasdk_sys::SceAppUtilInitParam = std::mem::zeroed();
+                let mut boot: vitasdk_sys::SceAppUtilBootParam = std::mem::zeroed();
+                let _ = vitasdk_sys::sceAppUtilInit(&mut init, &mut boot);
+                let mut assign: i32 = 0;
+                vitasdk_sys::sceAppUtilSystemParamGetInt(
+                    vitasdk_sys::SCE_SYSTEM_PARAM_ID_ENTER_BUTTON as u32,
+                    &mut assign,
+                ) == 0
+                    && assign as u32 == vitasdk_sys::SCE_SYSTEM_PARAM_ENTER_BUTTON_CIRCLE
+            }
+        }
+        #[cfg(not(target_os = "vita"))]
+        {
+            false
+        }
+    })
+}
 pub fn map_controller_button_event(event: &Event) -> Option<AppCommand> {
     let Event::ControllerButtonDown { button, .. } = event else {
         return None;
     };
-    // ✕ always confirms and ○ always goes back, whatever the console's enter-button setting.
+    map_controller_button(*button, circle_confirms())
+}
+fn map_controller_button(button: Button, circle_confirm: bool) -> Option<AppCommand> {
     let command = match button {
-        Button::A => InputCommand::Confirm,
-        Button::B => InputCommand::Back,
+        Button::A => if circle_confirm { InputCommand::Back } else { InputCommand::Confirm },
+        Button::B => if circle_confirm { InputCommand::Confirm } else { InputCommand::Back },
         Button::Y => return Some(AppCommand::CycleCategoryFilter),
         Button::Start => return Some(AppCommand::OpenSettings),
         Button::X => return Some(AppCommand::FlipSortDirection),
@@ -621,5 +651,13 @@ mod stick_tests {
         assert_eq!(stick_direction(0.0, 0.3, Some(MoveDown)), None);
         assert_eq!(stick_direction(0.75, 0.7, Some(MoveDown)), Some(MoveDown));
         assert_eq!(stick_direction(0.95, 0.4, Some(MoveDown)), Some(MoveRight));
+    }
+    #[test]
+    fn confirm_and_back_follow_enter_button_assignment() {
+        use super::{AppCommand, Button, map_controller_button};
+        assert_eq!(map_controller_button(Button::A, false), Some(AppCommand::Input(Confirm)));
+        assert_eq!(map_controller_button(Button::B, false), Some(AppCommand::Input(Back)));
+        assert_eq!(map_controller_button(Button::A, true), Some(AppCommand::Input(Back)));
+        assert_eq!(map_controller_button(Button::B, true), Some(AppCommand::Input(Confirm)));
     }
 }

@@ -16,6 +16,16 @@ pub(crate) enum Glyph {
 
 static BUTTON_TEXTURES: std::sync::OnceLock<[egui::TextureHandle; 4]> = std::sync::OnceLock::new();
 
+fn button_texture_index(glyph: Glyph, circle_confirms: bool) -> Option<usize> {
+    match glyph {
+        Glyph::Cross => Some(usize::from(circle_confirms)),
+        Glyph::Circle => Some(usize::from(!circle_confirms)),
+        Glyph::Triangle => Some(2),
+        Glyph::Square => Some(3),
+        Glyph::Shoulders | Glyph::Start | Glyph::Select => None,
+    }
+}
+
 pub(crate) fn button_texture(ctx: &egui::Context, glyph: Glyph) -> Option<egui::TextureHandle> {
     let textures = BUTTON_TEXTURES.get_or_init(|| {
         let decode = |name: &str, bytes: &[u8]| {
@@ -49,13 +59,7 @@ pub(crate) fn button_texture(ctx: &egui::Context, glyph: Glyph) -> Option<egui::
             ),
         ]
     });
-    match glyph {
-        Glyph::Cross => Some(textures[0].clone()),
-        Glyph::Circle => Some(textures[1].clone()),
-        Glyph::Triangle => Some(textures[2].clone()),
-        Glyph::Square => Some(textures[3].clone()),
-        Glyph::Shoulders | Glyph::Start | Glyph::Select => None,
-    }
+    button_texture_index(glyph, crate::input::circle_confirms()).map(|i| textures[i].clone())
 }
 
 pub(crate) struct CardResponse {
@@ -843,6 +847,17 @@ mod focus_scroll_tests {
             });
         }
         assert!(offset > 50.0, "drag was snapped back: {offset}");
+    }
+
+    #[test]
+    fn confirm_and_cancel_glyphs_swap_when_circle_confirms() {
+        use super::{Glyph, button_texture_index};
+        assert_eq!(button_texture_index(Glyph::Cross, false), Some(0));
+        assert_eq!(button_texture_index(Glyph::Circle, false), Some(1));
+        assert_eq!(button_texture_index(Glyph::Cross, true), Some(1));
+        assert_eq!(button_texture_index(Glyph::Circle, true), Some(0));
+        assert_eq!(button_texture_index(Glyph::Triangle, true), Some(2));
+        assert_eq!(button_texture_index(Glyph::Square, true), Some(3));
     }
 }
 

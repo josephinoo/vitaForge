@@ -109,13 +109,19 @@ impl App {
                 return Ok(());
             }
             Some(Row::BgDownloadPlugin) => {
+                use crate::data::settings::BackgroundDownloadMode;
                 use crate::install::bg_plugin::{self, PluginStatus};
                 match bg_plugin::status() {
                     PluginStatus::Active | PluginStatus::NeedsReboot => {
-                        self.tai_ok("Already installed — use Plugin Manager to disable".to_owned());
+                        if crate::data::settings::bg_download_mode() == BackgroundDownloadMode::Off {
+                            crate::data::settings::set_bg_download_mode(BackgroundDownloadMode::DownloadAndInstall);
+                            self.tai_ok(self.lang.tr("bgp-enabled"));
+                        } else {
+                            self.tai_ok("Already installed — use Plugin Manager to disable".to_owned());
+                        }
                     }
                     PluginStatus::NotInstalled | PluginStatus::UpdateAvailable => {
-                        self.bg_plugin_prompt = Some(crate::data::settings::load().bg_download_mode);
+                        self.bg_plugin_prompt = Some(BackgroundDownloadMode::DownloadAndInstall);
                         self.audio.play(crate::audio::Sfx::ShowModal);
                     }
                 }
@@ -143,6 +149,7 @@ impl App {
             Some(Row::ClearIcons) => AppCommand::ClearIconCache,
             Some(Row::ClearCatalog) => AppCommand::ClearCatalogCache,
             Some(Row::PurgeAll) => AppCommand::PurgeAllCache,
+            Some(Row::NetworkTest) => AppCommand::RunNetTest,
             Some(Row::SendLogs) => AppCommand::SendLogs,
             Some(Row::AccountUsername) => AppCommand::RequestAuthInput(crate::input::TextTarget::AuthUsername),
             Some(Row::AccountPassword) => AppCommand::RequestAuthInput(crate::input::TextTarget::AuthPassword),

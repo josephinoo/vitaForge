@@ -51,6 +51,7 @@ impl App {
             && !self.downloads_modal
             && self.queue_prompt.is_none()
             && self.bg_plugin_prompt.is_none()
+            && self.net_test_job.is_none()
             && !self.self_update_prompt
             && self.filter_picker.is_none()
             && matches!(&self.state, AppState::Catalog(catalog) if catalog.is_home())
@@ -523,6 +524,81 @@ impl App {
         self.send_job = Some(SendJob { kind, state: state.clone() });
         self.audio.play(crate::audio::Sfx::ShowModal);
         Some(state)
+    }
+
+    /// Tests Wi-Fi/IP and reachability of Catalog, GitHub, and Archive.org concurrently.
+    pub(super) fn run_net_test(&mut self) {
+        if self.net_test_job.is_some() {
+            return;
+        }
+        let (wifi_connected, ip) = crate::app::sysinfo::net_status();
+        let state = Arc::new(std::sync::Mutex::new(NetTestState {
+            wifi_connected,
+            ip,
+            probes: [
+                ("VitaForge Catalog", NetProbeStatus::Pending),
+                ("GitHub", NetProbeStatus::Pending),
+                ("Archive.org", NetProbeStatus::Pending),
+            ],
+            done: false,
+        }));
+        self.net_test_job = Some(NetTestJob { state: state.clone() });
+        self.audio.play(crate::audio::Sfx::ShowModal);
+        let catalog_url = crate::data::api::api_url().to_owned();
+        tokio::spawn(async move {
+            async fn probe(url: &str) -> NetProbeStatus {
+                let start = std::time::Instant::now();
+                let res = crate::net::client()
+                    .head(url)
+                    .timeout(std::time::Duration::from_secs(5))
+                    .header("User-Agent", "VitaForge")
+                    .send()
+                    .await;
+                match res {
+                    Ok(resp) if resp.status().as_u16() < 500 => {
+                        NetProbeStatus::Ok(start.elapsed().as_millis().min(9999) as u32)
+                    }
+                    Ok(resp) => NetProbeStatus::Err(format!("HTTP {}", resp.status().as_u16())),
+                    Err(_) => NetProbeStatus::Err("unreachable".to_owned()),
+                }
+            }
+            let (cat, gh, ia) = tokio::join!(
+                probe(&catalog_url),
+                probe("https://api.github.com"),
+                probe("https://archive.org"),
+            );
+            if let Ok(mut s) = state.lock() {
+                s.probes[0].1 = cat;
+                s.probes[1].1 = gh;
+                s.probes[2].1 = ia;
+                s.done = true;
+            }
+        });
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum NetProbeStatus {
+    Pending,
+    Ok(u32),
+    Err(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct NetTestState {
+    pub wifi_connected: bool,
+    pub ip: Option<String>,
+    pub probes: [(&'static str, NetProbeStatus); 3],
+    pub done: bool,
+}
+
+pub struct NetTestJob {
+    pub state: Arc<std::sync::Mutex<NetTestState>>,
+}
+
+impl NetTestJob {
+    pub fn snapshot(&self) -> NetTestState {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 

@@ -294,3 +294,39 @@ fn hints_width(ui: &egui::Ui, hints: &[(Glyph, &str)]) -> f32 {
         })
         .sum()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_longest_hint_row_fits_the_screen_in_every_language() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(738.0, 418.0));
+        let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        let mut widths = Vec::new();
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                for lang in Language::ALL {
+                    // the Updates tab: every button has a job there
+                    let (update_all, downloads) = (lang.update_all(88), lang.tr("dl-title"));
+                    let hints = [
+                        (Glyph::Cross, lang.btn_open()),
+                        (Glyph::Circle, lang.btn_back()),
+                        (Glyph::Triangle, update_all.as_str()),
+                        (Glyph::Square, lang.btn_sort()),
+                        (Glyph::Shoulders, lang.btn_tabs()),
+                        (Glyph::Start, lang.btn_settings()),
+                        (Glyph::Select, downloads.as_str()),
+                    ];
+                    // paint_hints_row spaces both widgets of a hint by 3; hints_width counts one of them
+                    widths.push((lang.label(), hints_width(ui, &hints) + 3.0 * hints.len() as f32));
+                }
+            });
+        });
+        for (lang, width) in widths {
+            assert!(width <= screen.width() - 2.0 * SCREEN_MARGIN, "{lang}: {width}");
+        }
+    }
+}

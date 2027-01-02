@@ -34,9 +34,9 @@ pub(super) fn tile_art_url(app: &AppEntry) -> Option<&str> {
 
 const MAX_PRECACHE_PER_LAUNCH: usize = 150;
 /// The splash stays up until everything Home lists is in; a slow network can't hold it past this.
-const BOOT_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+const BOOT_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Themes come from another site, which may be down: the splash gives them less.
-const BOOT_THEMES_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+const BOOT_THEMES_LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
 /// Whether Home can replace the splash. Swapping 8000+ entries or adding the themes under a visible
 /// Home froze it for up to 2 s, so the catalog check, the scan and the themes finish first.
 fn home_ready(waited: std::time::Duration, scanning: bool, online: bool, catalog_checked: bool, themes_in: bool) -> bool {
@@ -172,8 +172,8 @@ pub struct App {
     pub self_update_prompt: bool,
     pub needs_installed_rescan: bool,
     load_rx: Option<oneshot::Receiver<CatalogSource>>,
-    /// The saved catalog, read at boot.
-    cached_rx: Option<oneshot::Receiver<Vec<AppEntry>>>,
+    /// The saved catalog, read and indexed off the UI thread at boot.
+    cached_rx: Option<oneshot::Receiver<CatalogState>>,
     /// The boot scan compared against the saved catalog: scan again if a newer one arrives.
     scanned_saved: bool,
     /// A scan is running: Library and Updates are listed again when it ends.
@@ -246,6 +246,8 @@ pub struct App {
     pub bg_plugin_prompt: Option<crate::data::settings::BackgroundDownloadMode>,
     /// Send logs / Report problem going out, shown step by step until closed.
     pub send_job: Option<modals::SendJob>,
+    /// Connection test (Wi-Fi/IP + Catalog/GitHub/Archive.org) running or awaiting dismiss.
+    pub net_test_job: Option<modals::NetTestJob>,
     /// When to offer the beta background plugin on Home: set once per launch, cleared when shown.
     bg_plugin_offer_at: Option<std::time::Instant>,
     pub downloads_cursor: usize,
@@ -342,14 +344,22 @@ fn spawn_news() -> oneshot::Receiver<Vec<data::news::Item>> {
 
 /// The saved catalog as soon as it is read, then what the server says about it. Only without a
 /// saved one does the first screen wait for the network.
-fn spawn_boot_catalog() -> (oneshot::Receiver<Vec<AppEntry>>, oneshot::Receiver<CatalogSource>) {
+fn spawn_boot_catalog() -> (oneshot::Receiver<CatalogState>, oneshot::Receiver<CatalogSource>) {
     let (cached_tx, cached_rx) = oneshot::channel();
     let (tx, rx) = oneshot::channel();
     tokio::spawn(async move {
-        let saved = tokio::task::spawn_blocking(data::api::load_catalog_for_boot).await.unwrap_or(None);
-        let result = if let Some((apps, version)) = saved {
-            crate::install::log_boot(&format!("saved catalog read, {} entries", apps.len()));
-            let _ = cached_tx.send(apps);
+        // Build CatalogState on the blocking pool: sorting/indexing 8500+ entries on the UI thread froze tick() for ~1.8 s.
+        let saved = tokio::task::spawn_blocking(|| {
+            data::api::load_catalog_for_boot().map(|(apps, version)| {
+                let count = apps.len();
+                (CatalogState::new(apps), count, version)
+            })
+        })
+        .await
+        .unwrap_or(None);
+        let result = if let Some((catalog, count, version)) = saved {
+            crate::install::log_boot(&format!("saved catalog read, {count} entries"));
+            let _ = cached_tx.send(catalog);
             // First, and only now that Home has its list: likes and ratings come with the snapshot,
             // and an expired token would silently bring it without them.
             data::api::renew_session(None).await;
@@ -486,6 +496,7 @@ impl App {
             downloads_modal: false,
             bg_plugin_prompt: None,
             send_job: None,
+            net_test_job: None,
             bg_plugin_offer_at: None,
             downloads_cursor: 0,
             filter_picker: None,
@@ -1006,11 +1017,10 @@ impl App {
             && self.pending_catalog.is_none()
             && !self.install_busy()
             && let Some(rx) = &mut self.cached_rx
-            && let Ok(apps) = rx.try_recv()
+            && let Ok(catalog) = rx.try_recv()
         {
             self.cached_rx = None;
             self.scanned_saved = true;
-            let catalog = CatalogState::new(apps);
             self.icons.remember_home(home_art(&catalog));
             self.icons.precache_background(precache_catalog_urls(&catalog));
             self.hold_for_scan(ctx, catalog);
@@ -1254,6 +1264,18 @@ impl App {
             }
             return Ok(());
         }
+        if let Some(job) = &self.net_test_job {
+            if job.snapshot().done
+                && matches!(
+                    command,
+                    AppCommand::CloseNetTest | AppCommand::Input(InputCommand::Confirm | InputCommand::Back)
+                )
+            {
+                self.net_test_job = None;
+                self.audio.play(crate::audio::Sfx::HideModal);
+            }
+            return Ok(());
+        }
         if self.verify_modal.is_some() {
             self.handle_verify_modal(command);
             return Ok(());
@@ -1324,12 +1346,20 @@ impl App {
             AppCommand::PickFilter(_) | AppCommand::CloseFilterPicker => {}
             // Only meaningful while the downloads modal is open, which handles them above.
             AppCommand::DownloadsFocus(_) | AppCommand::DownloadsAct(_) | AppCommand::DownloadsClear => {}
-            // SELECT: export on the profiles page, report from a game's page; nothing elsewhere.
+            // SELECT: export on the profiles page, report from a game's page; while browsing, Updates and then Downloads.
             AppCommand::SelectButton if self.in_profiles() => self.tai_profile_export(),
             AppCommand::SelectButton if matches!(self.state, AppState::Detail { .. }) => {
                 return self.handle_command(AppCommand::RequestReport);
             }
-            AppCommand::SelectButton => {}
+            AppCommand::SelectButton => {
+                if let AppState::Catalog(catalog) = &self.state {
+                    return self.handle_command(if catalog.tab == StoreTab::Updates {
+                        AppCommand::OpenDownloads
+                    } else {
+                        AppCommand::SetStoreTab(StoreTab::Updates)
+                    });
+                }
+            }
             AppCommand::RomsRetry => self.roms.load_catalog(),
             AppCommand::Input(InputCommand::Back) => {
                 if self.self_update_prompt {
@@ -1446,7 +1476,8 @@ impl App {
             | AppCommand::ReportSubmit
             | AppCommand::CloseReportEntry
             | AppCommand::SubmitReport(_)
-            | AppCommand::CloseSendModal => {}
+            | AppCommand::CloseSendModal
+            | AppCommand::CloseNetTest => {}
             AppCommand::CloseProfileEntry => self.profile_rename = None,
             AppCommand::SubmitProfileName(name) => {
                 if let Some(old) = self.profile_rename.take() {
@@ -2671,6 +2702,7 @@ impl App {
                 data::settings::set_psp_storage(self.psp_storage);
             }
             AppCommand::SendLogs => self.send_logs(),
+            AppCommand::RunNetTest => self.run_net_test(),
             AppCommand::ClearIconCache => {
                 let freed = data::cache_manager::clear_icon_cache();
                 self.icons.clear_disk_index();

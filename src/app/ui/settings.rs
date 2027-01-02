@@ -51,6 +51,7 @@ pub enum Row {
     SafeMode,
     MigrateConfig,
     Reboot,
+    NetworkTest,
     SendLogs,
 }
 
@@ -90,7 +91,7 @@ pub const SECTIONS: [(Section, &[Row]); 6] = [
         &[Row::BgDownloadPlugin, Row::BgDownloadsManager, Row::PluginManager, Row::ConfigViewer, Row::ConfigBackups, Row::Profiles, Row::SafeMode, Row::MigrateConfig, Row::Reboot],
     ),
     (Section::Storage, &[Row::PspStorage, Row::RomsDir(0), Row::RomsDir(1), Row::RomsDir(2), Row::RomsDir(3), Row::RomsDir(4), Row::RomsDir(5), Row::RomsDir(6), Row::RomsDir(7), Row::ClearIcons, Row::ClearCatalog, Row::PurgeAll]),
-    (Section::About, &[Row::SendLogs]),
+    (Section::About, &[Row::NetworkTest, Row::SendLogs]),
 ];
 
 /// Where the d-pad is inside Settings.
@@ -587,8 +588,8 @@ fn content(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCommand
                 setting_row(
                     ui,
                     ChromeIcon::Downloads,
-                    "Background Downloads",
-                    "Download & install VPKs and Game Data in the background",
+                    &lang.tr("settings-bg-mode"),
+                    &lang.tr("settings-bg-mode-hint"),
                     focused,
                     false,
                     |ui| {
@@ -611,8 +612,8 @@ fn content(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCommand
                 setting_row(
                     ui,
                     ChromeIcon::Downloads,
-                    "Background Downloads Plugin",
-                    "Download & install VPKs and Game Data via LiveArea",
+                    &lang.tr("settings-bg-plugin"),
+                    &lang.tr("settings-bg-plugin-hint"),
                     focused,
                     false,
                     |ui| {
@@ -624,8 +625,8 @@ fn content(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCommand
                 setting_row(
                     ui,
                     ChromeIcon::Downloads,
-                    "Downloads Manager",
-                    "View, pause, cancel or clean up background downloads",
+                    &lang.tr("settings-bg-manager"),
+                    &lang.tr("settings-bg-manager-hint"),
                     focused,
                     false,
                     |ui| {
@@ -633,6 +634,9 @@ fn content(ui: &mut egui::Ui, view: &SettingsView, commands: &mut Vec<AppCommand
                     },
                 )
             }
+            Row::NetworkTest => setting_row(ui, ChromeIcon::Info, &lang.tr("settings-net-test"), &lang.tr("settings-net-test-hint"), focused, false, |ui| {
+                chevron(ui);
+            }),
             Row::SendLogs => setting_row(ui, ChromeIcon::Info, &lang.tr("settings-send-logs"), &lang.tr("settings-send-logs-hint"), focused, false, |ui| {
                 chevron(ui);
             }),

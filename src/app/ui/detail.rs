@@ -1922,9 +1922,15 @@ fn left_column(
             }
         }
         Some(crate::install::Progress::Failed(_)) => {
-            if action_chip(ui, Glyph::Square, lang.report_btn()) {
-                commands.push(AppCommand::ReportError);
-            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if action_chip(ui, Glyph::Square, lang.report_btn()) {
+                    commands.push(AppCommand::ReportError);
+                }
+                if action_chip(ui, Glyph::Triangle, &lang.tr("settings-net-test")) {
+                    commands.push(AppCommand::RunNetTest);
+                }
+            });
             if let Some(notice) = report_notice {
                 ui.label(
                     egui::RichText::new(notice)

@@ -655,7 +655,9 @@ fn empty_state(ui: &mut egui::Ui, lang: Language) {
 }
 
 fn plugin_badge(ui: &mut egui::Ui, lang: Language) {
+    let bg_off = crate::data::settings::bg_download_mode() == crate::data::settings::BackgroundDownloadMode::Off;
     let (key, color) = match bg_plugin::status() {
+        PluginStatus::Active if bg_off => ("dl-plugin-off", pal().warning),
         PluginStatus::Active => ("dl-plugin-active", pal().success),
         PluginStatus::NeedsReboot => ("dl-plugin-reboot", pal().warning),
         PluginStatus::UpdateAvailable => ("dl-plugin-update", pal().accent),
