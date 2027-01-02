@@ -1236,7 +1236,7 @@ fn detail_enter_t(ctx: &egui::Context, id: egui::Id) -> f32 {
 }
 
 fn entry_needs_game_data(entry: &crate::data::AppEntry) -> bool {
-    if entry.data_url.is_some() || entry.data_size_bytes > 0 {
+    if entry.has_game_data() {
         return true;
     }
     is_game_data_req_text(&entry.requirements)

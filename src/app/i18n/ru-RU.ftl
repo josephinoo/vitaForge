@@ -27,6 +27,7 @@ genre-tactical = Тактика
 genre-tbs = Пошаговая стратегия
 genre-visual-novel = Визуальная новелла
 genre-other = Другое
+genre-game-data = С данными игры
 region-usa = США
 region-europe = Европа
 region-japan = Япония

@@ -27,6 +27,7 @@ genre-tactical = Tactique
 genre-tbs = Stratégie au tour par tour
 genre-visual-novel = Roman visuel
 genre-other = Autre
+genre-game-data = Avec données
 region-usa = États-Unis
 region-europe = Europe
 region-japan = Japon

@@ -204,6 +204,7 @@ impl Language {
             "action" => Some("genre-action"),
             "family" => Some("genre-family"),
             "educational" => Some("genre-educational"),
+            crate::data::GAME_DATA_FILTER => Some("genre-game-data"),
             "other" => Some("genre-other"),
             "point-and-click" => Some("genre-point-and-click"),
             "quiz/trivia" => Some("genre-quiz-trivia"),

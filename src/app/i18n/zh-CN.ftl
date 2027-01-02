@@ -27,6 +27,7 @@ genre-tactical = 战术
 genre-tbs = 回合制战略 (TBS)
 genre-visual-novel = 视觉小说
 genre-other = 其他
+genre-game-data = 含数据包
 region-usa = 美国
 region-europe = 欧洲
 region-japan = 日本

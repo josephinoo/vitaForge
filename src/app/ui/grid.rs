@@ -245,7 +245,7 @@ pub(crate) fn tile_platform_badge(
     );
     ui.painter()
         .galley(badge.center() - galley.size() / 2.0, galley, badge_ink);
-    if entry.data_url.is_some() || entry.data_size_bytes > 0 {
+    if entry.has_game_data() {
         let data_badge = egui::Rect::from_min_size(
             egui::pos2(badge.right() + 3.0, badge.top()),
             egui::vec2(size.y, size.y),

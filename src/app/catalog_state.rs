@@ -363,6 +363,9 @@ impl CatalogState {
                 let matches_cat = category_filter.is_none_or(|c| c.matches(app.category));
                 let matches_fav = !favorites_filter || app.user_liked;
                 let matches_genre = genre_filter.is_none_or(|genre| {
+                    if genre == data::GAME_DATA_FILTER {
+                        return app.has_game_data();
+                    }
                     app.genres.iter().any(|app_genre| app_genre.eq_ignore_ascii_case(genre))
                 });
                 matches_group
@@ -409,7 +412,15 @@ impl CatalogState {
                 }
             }
         }
-        self.genre_counts = genres.into_iter().collect();
+        let with_data = visible
+            .iter()
+            .filter(|&&i| ContentTypeGroup::Games.contains(apps[i].category) && apps[i].has_game_data())
+            .count();
+        self.genre_counts = (with_data > 0)
+            .then(|| (data::GAME_DATA_FILTER.to_owned(), with_data))
+            .into_iter()
+            .chain(genres)
+            .collect();
         self.recompute_group_counts();
     }
 

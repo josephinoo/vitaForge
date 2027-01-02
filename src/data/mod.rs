@@ -220,6 +220,9 @@ pub const HEAVY_DATA_BYTES: u64 = 1024 * 1024 * 1024;
 pub fn is_heavy_data(entry: &AppEntry) -> bool {
     entry.data_url.is_some() && entry.data_size_bytes >= HEAVY_DATA_BYTES
 }
+/// Entry of the genre list that means "has game data" instead of a genre.
+pub const GAME_DATA_FILTER: &str = "game data";
+
 /// Extra-language game data variant offered next to the default `data_url`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GameDataLanguage {
@@ -398,6 +401,10 @@ impl AppEntry {
     pub fn sort_key(&self) -> (u32, &str) {
         (self.sort_epoch(), self.synced_at.as_str())
     }
+    pub fn has_game_data(&self) -> bool {
+        self.data_url.is_some() || self.data_size_bytes > 0
+    }
+
     pub fn data_size_label(&self) -> String {
         format_size(self.data_size_bytes)
     }

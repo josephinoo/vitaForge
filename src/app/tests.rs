@@ -117,6 +117,19 @@ pub(crate) mod sort_tests {
     }
 
     #[test]
+    fn game_data_filter_keeps_only_apps_with_data() {
+        let mut catalog = mixed_catalog();
+        catalog.recompute_dropdown_counts();
+        assert!(catalog.genre_counts.is_empty());
+        catalog.apps[1].data_url = Some("http://example.com/data.zip".to_owned());
+        catalog.recompute_dropdown_counts();
+        assert_eq!(catalog.genre_counts, vec![(data::GAME_DATA_FILTER.to_owned(), 1)]);
+        catalog.genre_filter = Some(data::GAME_DATA_FILTER.to_owned());
+        catalog.refresh_filter();
+        assert_eq!(ordered_ids(&catalog), vec!["vitadb-big"]);
+    }
+
+    #[test]
     fn size_ascending_puts_zero_first_as_true_reversal_of_descending() {
         let mut catalog = mixed_catalog();
         catalog.set_sort(SortOrder::Size);
