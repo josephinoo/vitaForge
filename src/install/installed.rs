@@ -129,8 +129,8 @@ pub struct InstalledIndex {
     version_cache: Arc<Mutex<HashMap<String, InstalledVersionInfo>>>,
     counts: Arc<Mutex<(usize, usize)>>,
     /// A forced rescan asked for while one was running (the live catalog arriving during the
-    /// first scan of the cached one): run it after, or its updates are never found.
-    pending: Arc<Mutex<Option<Vec<AppEntry>>>>,
+    /// first scan of the cached one): store only lightweight `Wanted` + themes, never 8k full entries.
+    pending: Arc<Mutex<Option<(Vec<Wanted>, Vec<AppEntry>)>>>,
 }
 fn count_states(states: &HashMap<String, InstallState>) -> (usize, usize) {
     let mut installed = 0;
@@ -277,7 +277,9 @@ impl InstalledIndex {
     }
     pub fn force_refresh(&self, ctx: &egui::Context, entries: &[AppEntry]) -> bool {
         if self.scanning.load(Ordering::Acquire) && !entries.is_empty() {
-            *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(entries.to_vec());
+            let wanted: Vec<Wanted> = entries.iter().filter_map(Wanted::from_entry).collect();
+            let themes: Vec<AppEntry> = entries.iter().filter(|e| e.platform == Platform::Theme).cloned().collect();
+            *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some((wanted, themes));
             return true;
         }
         *self.scanned_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -296,9 +298,12 @@ impl InstalledIndex {
                 return true;
             }
         }
-        self.scanning.store(true, Ordering::Release);
         let wanted: Vec<Wanted> = entries.iter().filter_map(Wanted::from_entry).collect();
         let themes: Vec<AppEntry> = entries.iter().filter(|e| e.platform == Platform::Theme).cloned().collect();
+        self.start_scan(ctx, wanted, themes)
+    }
+    fn start_scan(&self, ctx: &egui::Context, wanted: Vec<Wanted>, themes: Vec<AppEntry>) -> bool {
+        self.scanning.store(true, Ordering::Release);
         let hash_gap = if self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
             FIRST_SCAN_HASH_GAP
         } else {
@@ -329,8 +334,9 @@ impl InstalledIndex {
                 crate::app::sysinfo::storage_fresh("ux0:");
                 index.scanning.store(false, Ordering::Release);
                 let pending = index.pending.lock().unwrap_or_else(|e| e.into_inner()).take();
-                if let Some(entries) = pending {
-                    index.force_refresh(&ctx, &entries);
+                if let Some((wanted, themes)) = pending {
+                    *index.scanned_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    index.start_scan(&ctx, wanted, themes);
                 }
                 ctx.request_repaint();
             });

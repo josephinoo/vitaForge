@@ -1614,7 +1614,7 @@ async fn run_vita(
     let _ = tx.send(Progress::Resolving);
     let resolving = std::time::Instant::now();
     let url = match entry.source.as_deref() {
-        Some(repo) => {
+        Some(repo) if !mismatched_github_repo(&entry.download_url, repo) => {
             let release = download::or_cancelled(cancel, async { Ok(github::latest_release(repo).await) }).await?;
             let url = release_url(&entry.download_url, &entry.version, release);
             if url != entry.download_url {
@@ -1622,7 +1622,7 @@ async fn run_vita(
             }
             url
         }
-        None => entry.download_url.clone(),
+        _ => entry.download_url.clone(),
     };
     log_file(&format!("resolved the download link in {:.1}s", resolving.elapsed().as_secs_f32()));
     if url.is_empty() {
@@ -1732,6 +1732,15 @@ async fn run_vita(
     }
     Ok(Progress::Done)
 }
+/// True when `download_url` and `source` both name GitHub repos, and they aren't the same one
+/// (e.g. an entry linking to a fork's release while `source` points to upstream: report #712).
+fn mismatched_github_repo(download_url: &str, source: &str) -> bool {
+    let (Some((du, dr)), Some((su, sr))) = (github::parse_owner_repo(download_url), github::parse_owner_repo(source)) else {
+        return false;
+    };
+    !du.eq_ignore_ascii_case(&su) || !dr.eq_ignore_ascii_case(&sr)
+}
+
 /// GitHub's latest release only when it is newer than the catalog's version: /releases/latest skips
 /// pre-releases, so a catalog on a beta got the older stable build, recorded as the beta
 /// (GreenVita 0.3.10-beta.8 installed 0.3.9, 2026-12-17).
@@ -1763,6 +1772,8 @@ async fn check_digest(entry: &AppEntry, dir: &Path) -> Result<()> {
                 "Digest MISMATCH for '{}': catalog {expected}, downloaded {actual}",
                 entry.name
             ));
+            // Drop stale local catalog cache so the next refresh picks up an updated hash.
+            let _ = crate::data::cache_manager::clear_catalog_cache();
             bail!("the download doesn't match the catalog digest; the catalog may be updating, try again later")
         }
         None => {
@@ -2264,7 +2275,7 @@ fn extract_streaming(
     }
     let (tx, rx) = std::sync::mpsc::sync_channel::<Chunk>(POOL_SLOTS);
     std::thread::scope(|scope| {
-        let tx_recycle = tx_free.clone();
+        let tx_recycle = tx_free;
         let writer = scope.spawn(move || -> Result<()> {
             let mut out = None;
             for chunk in rx {
@@ -2283,6 +2294,7 @@ fn extract_streaming(
             Ok(())
         });
         let read_result = (|| -> Result<()> {
+            let mut spare: Option<Vec<u8>> = None;
             for entry in &entries {
                 check_cancelled(cancel)?;
                 let gap = entry.offset.checked_sub(pos).ok_or_else(|| unsupported("overlapping zip entries"))?;
@@ -2332,12 +2344,18 @@ fn extract_streaming(
                 let mut crc = crc32fast::Hasher::new();
                 let mut size = 0u64;
                 loop {
-                    let mut buf = rx_free
-                        .try_recv()
-                        .unwrap_or_else(|_| vec![0u8; CHUNK_BUF_CAP]);
+                    // Reuse the bounded 4-slot pool (1 MB cap) instead of allocating a new
+                    // 256 KB zeroed Vec whenever the SD card writer falls behind.
+                    let mut buf = match spare.take() {
+                        Some(buf) => buf,
+                        None => match rx_free.recv() {
+                            Ok(buf) => buf,
+                            Err(_) => return Ok(()),
+                        },
+                    };
                     let n = data.read(&mut buf)?;
                     if n == 0 {
-                        let _ = tx_free.try_send(buf);
+                        spare = Some(buf);
                         break;
                     }
                     crc.update(&buf[..n]);

@@ -32,9 +32,16 @@ pub fn launch(titleid: &str) -> Result<()> {
 #[cfg(target_os = "vita")]
 pub fn release_own_folder() {
     let mount = std::ffi::CString::new("app0:").expect("no interior nul");
-    // SAFETY: `mount` is a live C string.
-    let ret = unsafe { vitasdk_sys::sceAppMgrUmount(mount.as_ptr()) };
-    super::log_file(&format!("sceAppMgrUmount(app0:) = 0x{ret:08x}"));
+    // EBUSY (0x80010010): something still holds a file in app0:, and writing the update would get EACCES.
+    for _ in 0..10 {
+        // SAFETY: `mount` is a live C string.
+        let ret = unsafe { vitasdk_sys::sceAppMgrUmount(mount.as_ptr()) };
+        super::log_file(&format!("sceAppMgrUmount(app0:) = 0x{ret:08x}"));
+        if ret as u32 != 0x8001_0010 {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
 }
 #[cfg(not(target_os = "vita"))]
 pub fn release_own_folder() {}

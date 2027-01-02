@@ -67,8 +67,9 @@ static int cat(char *dst, size_t cap, const char *a, const char *b, const char *
 static void save(int force)
 {
 	uint64_t now = plat_now();
-	/* progress at most every 2 s: each save is ~5 card ops SceShell queues behind; status changes force */
-	if (!force && now >= C.last_save && now - C.last_save < 2) return; /* a clock set back still saves */
+	/* progress at most every 5 s: each save is ~5 card ops SceShell queues behind (took 3.7 s/10 s
+	 * in report #617 under heavy extract I/O); status changes still force immediately. */
+	if (!force && now >= C.last_save && now - C.last_save < 5) return; /* a clock set back still saves */
 	C.last_save = now;
 	C.st.updated = now;
 	if (plat_file_size(C.job_path) < 0) return; /* removed from VitaForge meanwhile: don't recreate its state */
