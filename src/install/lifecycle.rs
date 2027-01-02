@@ -19,6 +19,7 @@ pub fn launch(titleid: &str) -> Result<()> {
     if ret < 0 {
         anyhow::bail!("couldn't launch {id} (0x{ret:08x})");
     }
+    crate::data::settings::flush(); // the caller exits next
     Ok(())
 }
 #[cfg(not(target_os = "vita"))]
@@ -50,6 +51,7 @@ pub fn release_own_folder() {}
 #[cfg(target_os = "vita")]
 pub fn restart_self() -> Result<()> {
     let path = std::ffi::CString::new("app0:eboot.bin")?;
+    crate::data::settings::flush();
     // SAFETY: `path` is a live C string; null means no arguments and no options.
     let ret = unsafe {
         vitasdk_sys::sceAppMgrLoadExec(path.as_ptr(), std::ptr::null(), std::ptr::null())
@@ -68,6 +70,7 @@ pub fn restart_self() -> Result<()> {
 /// Reboots the console so taiHEN reloads config.txt (kernel plugins only load at boot).
 #[cfg(target_os = "vita")]
 pub fn reboot() -> Result<()> {
+    crate::data::settings::flush();
     super::log_file_synced("Rebooting to apply plugin changes");
     // Some consoles powered off and stayed off: go down at stock clocks, once the card has settled.
     crate::idle_clocks();

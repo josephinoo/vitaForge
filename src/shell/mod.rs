@@ -170,6 +170,7 @@ pub fn run(mut app: App) -> Result<()> {
         for event in event_pump.poll_iter() {
             match event {
                 sdl2::event::Event::Quit { .. } => {
+                    crate::data::settings::flush();
                     #[cfg(target_os = "vita")]
                     // SAFETY: plain system call, takes no pointers.
                     unsafe {

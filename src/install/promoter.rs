@@ -73,8 +73,14 @@ mod sys {
                     sceKernelDelayThread(200_000);
                 }
                 let mut result: i32 = 0;
-                if scePromoterUtilityGetResult(&mut result) >= 0 && result < 0 {
+                let ret = scePromoterUtilityGetResult(&mut result);
+                crate::install::log_file(&format!("promoter: get result 0x{ret:08x}, result 0x{result:08x}"));
+                if ret >= 0 && result < 0 {
                     bail!("the system rejected the package (0x{result:08x})");
+                }
+                // A promoted package is moved away: one still here with no result was refused (report #795).
+                if ret < 0 && std::path::Path::new(dir).exists() {
+                    bail!("the system didn't accept the package (0x{ret:08x})");
                 }
             }
             Ok(())

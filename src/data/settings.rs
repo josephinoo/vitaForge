@@ -312,11 +312,28 @@ pub fn load() -> Settings {
     loaded
 }
 
+/// The newest settings not on the card yet.
+static UNSAVED: std::sync::Mutex<Option<Settings>> = std::sync::Mutex::new(None);
+
+/// Takes effect at once; the file is written on its own thread, because a busy card froze the UI
+/// for seconds (reports #617, #821). Call [`flush`] before the process ends.
 pub fn save(settings: &Settings) {
-    let mut guard = SETTINGS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let path = settings_path();
-    save_to(&path, settings);
-    *guard = Some(settings.clone());
+    *SETTINGS_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(settings.clone());
+    let waiting = UNSAVED.lock().unwrap_or_else(|e| e.into_inner()).replace(settings.clone());
+    // A save still waiting means its thread hasn't picked it up: it will take this one instead.
+    if waiting.is_none() && std::thread::Builder::new().name("settings-save".into()).stack_size(128 * 1024).spawn(flush).is_err() {
+        flush();
+    }
+}
+
+/// Writes the pending settings, if any, and waits for a write already under way.
+pub fn flush() {
+    static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _writing = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let unsaved = UNSAVED.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(settings) = unsaved {
+        save_to(&settings_path(), &settings);
+    }
 }
 
 fn save_to(path: &std::path::Path, settings: &Settings) {
@@ -406,11 +423,14 @@ mod tests {
         let mut s = Settings::default();
         s.install_notifications = false;
         save(&s);
+        flush();
         let _ = std::fs::remove_file(settings_path());
         assert!(!load().install_notifications);
         s.install_notifications = true;
         save(&s);
         assert!(load().install_notifications);
+        flush();
+        assert!(settings_path().exists(), "flush leaves the settings on disk");
         let _ = std::fs::remove_file(settings_path());
     }
 

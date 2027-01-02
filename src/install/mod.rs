@@ -412,6 +412,17 @@ fn check_free_space(
     }
     Ok(())
 }
+/// `(needed, free)` when the files of a zip don't fit. Files they replace give their space back;
+/// those are only looked up when it matters, a stat per file is slow on the card.
+fn extract_shortfall(files: &[(PathBuf, u64)], free: u64) -> Option<(u64, u64)> {
+    let total = files.iter().fold(0u64, |sum, (_, size)| sum.saturating_add(*size));
+    if total <= free {
+        return None;
+    }
+    let replaced: u64 = files.iter().filter_map(|(path, _)| std::fs::metadata(path).ok()).map(|m| m.len()).sum();
+    let needed = total.saturating_sub(replaced);
+    (needed > free).then_some((needed, free))
+}
 fn sanitize_data_dest(path: &str) -> Result<PathBuf> {
     let allowed = ["ux0:", "ur0:", "uma0:"];
     if !allowed.iter().any(|root| path.starts_with(root)) {
@@ -2253,6 +2264,17 @@ fn extract_streaming(
     entries.sort_by_key(|e| e.offset);
     let files = entries.iter().filter(|e| !e.name.ends_with('/')).count() as u32;
     let total = total_bytes.div_ceil(MB) as u32;
+    // Before writing anything: OpenSK ran out of space 2 h into the extraction (report #752).
+    if dest.starts_with("ux0:")
+        && let Some((used, size)) = crate::app::sysinfo::storage_fresh("ux0:")
+    {
+        let outputs: Vec<(PathBuf, u64)> = entries.iter().map(|e| (dest.join(&e.name), e.size)).collect();
+        if let Some((needed, free)) = extract_shortfall(&outputs, size.saturating_sub(used)) {
+            let format = crate::data::cache_manager::format_bytes;
+            // The os error is what `fixable_cause` turns into the "card is full" message.
+            bail!("not enough free space to extract: {} required, {} available (os error 28)", format(needed), format(free));
+        }
+    }
 
     source.seek(SeekFrom::Start(0))?;
     let consumed = std::cell::Cell::new(0u64);
@@ -2673,6 +2695,18 @@ mod self_update_tests {
 #[cfg(test)]
 mod progress_tests {
     use super::Progress;
+
+    #[test]
+    fn extraction_needs_room_only_for_what_it_adds() {
+        let old = std::env::temp_dir().join(format!("vf_room_{}", std::process::id()));
+        std::fs::write(&old, [0u8; 40]).unwrap();
+        use super::extract_shortfall;
+        let files = [(old.clone(), 50), (old.with_extension("new"), 100)];
+        assert_eq!(extract_shortfall(&files, 150), None);
+        assert_eq!(extract_shortfall(&files, 110), None, "the replaced file gives 40 back");
+        assert_eq!(extract_shortfall(&files, 109), Some((110, 109)));
+        std::fs::remove_file(&old).unwrap();
+    }
 
     #[test]
     fn failures_the_user_can_fix_say_how() {
