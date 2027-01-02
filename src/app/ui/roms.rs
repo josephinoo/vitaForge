@@ -109,7 +109,7 @@ pub(crate) fn roms_view(
                                     let response = sidebar_row(
                                         ui,
                                         |ui, rect, tint| paint_console_icon(ui, code, rect.expand(2.0), tint),
-                                        &code.to_uppercase(),
+                                        &row_label(code),
                                         view.totals.get(code).copied(),
                                         active,
                                         focused,
@@ -206,6 +206,11 @@ pub(crate) fn roms_view(
     );
 }
 
+/// "DREAMCAST" would run into the game count.
+fn row_label(code: &str) -> String {
+    if code == "dreamcast" { "DC".to_owned() } else { code.to_uppercase() }
+}
+
 /// libretro's monochrome system icons (CC BY 4.0), named by console code.
 fn console_png(code: &str) -> Option<&'static [u8]> {
     macro_rules! png {
@@ -216,7 +221,7 @@ fn console_png(code: &str) -> Option<&'static [u8]> {
             }
         };
     }
-    png!("3ds", "ds", "gba", "snes", "n64", "gb", "gbc", "nes")
+    png!("3ds", "ds", "gba", "snes", "n64", "gb", "gbc", "nes", "dreamcast")
 }
 
 fn paint_console_icon(ui: &egui::Ui, code: &str, rect: egui::Rect, tint: egui::Color32) {
@@ -267,7 +272,7 @@ mod tests {
                 });
             });
             ys = output.shapes.iter().filter_map(|c| match &c.shape {
-                egui::Shape::Text(t) if ROM_CONSOLES.iter().any(|k| k.code.to_uppercase() == t.galley.text()) => Some(t.pos.y),
+                egui::Shape::Text(t) if ROM_CONSOLES.iter().any(|k| row_label(k.code) == t.galley.text()) => Some(t.pos.y),
                 _ => None,
             }).collect();
         }

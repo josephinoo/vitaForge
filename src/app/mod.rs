@@ -2261,9 +2261,7 @@ impl App {
                         }
                         // Only move to things that are actually on screen.
                         let has_shots = !app.screenshot_urls.is_empty();
-                        // The "Get" button is only drawn for an installed app.
-                        let has_dep = self.installed.state(app) != crate::install::installed::InstallState::Absent
-                            && crate::install::requirements::cached_missing_dependency(&app.id, &previous.apps).is_some();
+                        let has_dep = crate::install::requirements::cached_missing_dependency(&app.id, &previous.apps).is_some();
                         let has_social = app.platform != data::Platform::Theme && app.source_catalog != "roms";
                         let side = if has_shots {
                             Some(DetailFocus::Screenshots)

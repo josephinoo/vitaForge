@@ -423,6 +423,17 @@ fn extract_shortfall(files: &[(PathBuf, u64)], free: u64) -> Option<(u64, u64)> 
     let needed = total.saturating_sub(replaced);
     (needed > free).then_some((needed, free))
 }
+/// Fails when a zip's files don't fit on ux0. Call it before writing any of them.
+pub(crate) fn check_extract_space(outputs: &[(PathBuf, u64)]) -> Result<()> {
+    if let Some((used, size)) = crate::app::sysinfo::storage_fresh("ux0:")
+        && let Some((needed, free)) = extract_shortfall(outputs, size.saturating_sub(used))
+    {
+        let format = crate::data::cache_manager::format_bytes;
+        // The os error is what `fixable_cause` turns into the "card is full" message.
+        bail!("not enough free space to extract: {} required, {} available (os error 28)", format(needed), format(free));
+    }
+    Ok(())
+}
 fn sanitize_data_dest(path: &str) -> Result<PathBuf> {
     let allowed = ["ux0:", "ur0:", "uma0:"];
     if !allowed.iter().any(|root| path.starts_with(root)) {
@@ -2265,15 +2276,9 @@ fn extract_streaming(
     let files = entries.iter().filter(|e| !e.name.ends_with('/')).count() as u32;
     let total = total_bytes.div_ceil(MB) as u32;
     // Before writing anything: OpenSK ran out of space 2 h into the extraction (report #752).
-    if dest.starts_with("ux0:")
-        && let Some((used, size)) = crate::app::sysinfo::storage_fresh("ux0:")
-    {
+    if dest.starts_with("ux0:") {
         let outputs: Vec<(PathBuf, u64)> = entries.iter().map(|e| (dest.join(&e.name), e.size)).collect();
-        if let Some((needed, free)) = extract_shortfall(&outputs, size.saturating_sub(used)) {
-            let format = crate::data::cache_manager::format_bytes;
-            // The os error is what `fixable_cause` turns into the "card is full" message.
-            bail!("not enough free space to extract: {} required, {} available (os error 28)", format(needed), format(free));
-        }
+        check_extract_space(&outputs)?;
     }
 
     source.seek(SeekFrom::Start(0))?;

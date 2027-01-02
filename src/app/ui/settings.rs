@@ -90,7 +90,7 @@ pub const SECTIONS: [(Section, &[Row]); 6] = [
         Section::Plugins,
         &[Row::BgDownloadPlugin, Row::BgDownloadsManager, Row::PluginManager, Row::ConfigViewer, Row::ConfigBackups, Row::Profiles, Row::SafeMode, Row::MigrateConfig, Row::Reboot],
     ),
-    (Section::Storage, &[Row::PspStorage, Row::RomsDir(0), Row::RomsDir(1), Row::RomsDir(2), Row::RomsDir(3), Row::RomsDir(4), Row::RomsDir(5), Row::RomsDir(6), Row::RomsDir(7), Row::ClearIcons, Row::ClearCatalog, Row::PurgeAll]),
+    (Section::Storage, &[Row::PspStorage, Row::RomsDir(0), Row::RomsDir(1), Row::RomsDir(2), Row::RomsDir(3), Row::RomsDir(4), Row::RomsDir(5), Row::RomsDir(6), Row::RomsDir(7), Row::RomsDir(8), Row::ClearIcons, Row::ClearCatalog, Row::PurgeAll]),
     (Section::About, &[Row::NetworkTest, Row::SendLogs]),
 ];
 

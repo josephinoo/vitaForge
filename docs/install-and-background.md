@@ -22,7 +22,7 @@ on a PS Vita.
 | PSP / PS1 NPS, target **Adrenaline** | Always **in-app**: download the PKG, convert it with pkg2zip, write the license. | `run_psp` → `install_pbp_pkg` |
 | Homebrew / port VPK | Always **in-app** (download → extract → digest check → promoter). | `run_vita` |
 | Game data of a port | **Background plugin**, queued only *after* the VPK is promoted. Falls back to in-app if the plugin can't take it. | `run_vita` → `try_queue_bg_data` |
-| ROMs | Background plugin. | `src/roms/mod.rs` → `try_queue_native_bg_rom` |
+| ROMs | Background plugin. Dreamcast zips are GDI dumps that all use the same track names, so each game gets its own folder (`game_dir`), and the ROM folder is added to Flycast's `emu.cfg` (`register_in_flycast`). | `src/roms/mod.rs` → `try_queue_native_bg_rom` |
 | Themes, tai plugins | In-app. | `theme::run`, `run_plugin` |
 
 The target (LiveArea / Adrenaline) is the existing Settings option `psp_install_target`.

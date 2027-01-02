@@ -22,7 +22,7 @@ const fn console(code: &'static str, label: &'static str, default_dir: &'static 
 
 /// Order of the ROMs sidebar and of the folder rows in Settings (`Row::RomsDir` indexes it).
 /// RetroArch has no fixed content folder, so its consoles sit next to its other data.
-pub const ROM_CONSOLES: [RomConsole; 8] = [
+pub const ROM_CONSOLES: [RomConsole; 9] = [
     console("3ds", "Nintendo 3DS", "ux0:data/azahar/roms"),
     // DSVita reads this folder only.
     console("ds", "Nintendo DS", "ux0:data/dsvita"),
@@ -32,6 +32,8 @@ pub const ROM_CONSOLES: [RomConsole; 8] = [
     console("gb", "Game Boy", "ux0:data/retroarch/roms/gb"),
     console("gbc", "Game Boy Color", "ux0:data/retroarch/roms/gbc"),
     console("nes", "NES", "ux0:data/retroarch/roms/nes"),
+    // Flycast scans subfolders, but only of the folders in its settings: see `register_in_flycast`.
+    console("dreamcast", "Dreamcast", "ux0:data/flycast/roms"),
 ];
 
 pub fn default_dir(rom_type: &str) -> String {
@@ -43,6 +45,69 @@ pub fn default_dir(rom_type: &str) -> String {
 
 pub fn storage_dir_for(rom_type: &str) -> PathBuf {
     PathBuf::from(crate::data::settings::roms_dir(rom_type))
+}
+
+/// Every Dreamcast zip is a GDI dump with the same track names (`track01.bin`, …), so each game
+/// gets its own folder or it would overwrite the previous one.
+fn game_dir(rom_type: &str, dir: PathBuf, filename: &str) -> PathBuf {
+    match Path::new(filename).file_stem() {
+        Some(stem) if rom_type == "dreamcast" => dir.join(stem),
+        _ => dir,
+    }
+}
+
+const FLYCAST_CONFIG: &str = "ux0:data/flycast/emu.cfg";
+
+/// `config` with `dir` in Flycast's list of game folders; None when it needs no change, or has
+/// a value we can't extend safely.
+fn with_flycast_dir(config: &str, dir: &str) -> Option<String> {
+    const KEY: &str = "Dreamcast.ContentPath";
+    // Flycast's own picker writes "ux0:/data/x".
+    let plain = |path: &str| path.trim().trim_end_matches('/').replacen(":/", ":", 1).to_lowercase();
+    let mut lines: Vec<String> = config.lines().map(str::to_owned).collect();
+    let (mut in_config, mut header, mut entry) = (false, None, None);
+    for (i, line) in lines.iter().enumerate() {
+        let line = line.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_config = line == "[config]";
+            if in_config {
+                header = Some(i);
+            }
+        } else if in_config && line.split_once('=').is_some_and(|(key, _)| key.trim() == KEY) {
+            entry = Some(i); // the last one wins in Flycast
+        }
+    }
+    let old = entry.and_then(|i| lines[i].split_once('=')).map_or("", |(_, value)| value.trim()).to_owned();
+    let wanted = plain(dir);
+    // A listed parent counts: scans are recursive, and adding both would show every game twice.
+    let covered = old.split(';').map(plain).any(|have| !have.is_empty() && format!("{wanted}/").starts_with(&format!("{have}/")));
+    let value = if old.is_empty() { dir.to_owned() } else { format!("{old};{dir}") };
+    let line = format!("{KEY} = {value}");
+    // Flycast quotes paths that contain ';' and reads lines of up to 511 bytes.
+    if covered || old.contains('"') || dir.contains([';', '"']) || line.len() > 500 {
+        return None;
+    }
+    match (entry, header) {
+        (Some(i), _) => lines[i] = line,
+        (None, Some(i)) => lines.insert(i + 1, line),
+        (None, None) => lines.extend(["[config]".to_owned(), line]),
+    }
+    Some(lines.join("\n") + "\n")
+}
+
+/// Adds the Dreamcast folder to Flycast's settings, so its games show up without a manual step.
+fn register_in_flycast(dir: &Path) -> Result<()> {
+    let path = Path::new(FLYCAST_CONFIG);
+    let config = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        // Flycast not opened yet: it fills in the defaults of whatever is missing.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(err.into()),
+    };
+    if let Some(text) = with_flycast_dir(&config, &dir.to_string_lossy()) {
+        crate::install::tai::store::write_atomically(path, &text)?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -152,7 +217,6 @@ pub fn start_rom_install(
     let cancel = std::sync::Arc::new(AtomicBool::new(false));
     let cancel_bg = cancel.clone();
     let rom_type = entry.kind.strip_prefix("rom_").unwrap_or(DEFAULT_ROM_TYPE).to_owned();
-    let storage = storage_dir_for(&rom_type);
     let rom = RomEntry {
         id: entry.id,
         title: entry.name,
@@ -162,7 +226,15 @@ pub fn start_rom_install(
         icon_url: entry.icon_url,
         genres: entry.genres,
     };
+    let storage = game_dir(&rom_type, storage_dir_for(&rom_type), &rom.filename);
     tokio::spawn(async move {
+        if rom_type == "dreamcast" {
+            let dir = storage_dir_for(&rom_type);
+            let added = tokio::task::spawn_blocking(move || register_in_flycast(&dir)).await;
+            if let Ok(Err(err)) = added {
+                crate::install::log_file(&format!("couldn't add the folder to Flycast: {err:#}"));
+            }
+        }
         if let Err(err) = download_rom(&rom, &storage, &tx, &cancel_bg).await {
             let _ = tx.send(crate::install::Progress::Failed(format!("{err:#}")));
         }
@@ -337,14 +409,22 @@ pub fn extract_rom_zip(
         .with_context(|| format!("failed to open {}", zip_path.display()))?;
     let mut archive = zip::ZipArchive::new(file).context("invalid zip archive")?;
     let total_files = archive.len() as u32;
-    let total_bytes: u64 = (0..archive.len())
-        .filter_map(|i| archive.by_index(i).ok().filter(|e| !e.is_dir()).map(|e| e.size()))
-        .sum();
+    let outputs: Vec<(PathBuf, u64)> = (0..archive.len())
+        .filter_map(|i| {
+            let entry = archive.by_index(i).ok().filter(|e| !e.is_dir())?;
+            Some((out_dir.join(Path::new(entry.name()).file_name()?), entry.size()))
+        })
+        .collect();
+    let total_bytes: u64 = outputs.iter().map(|(_, size)| size).sum();
+    // A 60 MB Dreamcast zip can unpack to 1.2 GB.
+    if out_dir.to_string_lossy().starts_with("ux0:") {
+        crate::install::check_extract_space(&outputs)?;
+    }
     let total_mib = (total_bytes / MIB).max(1) as u32;
     let mut done_bytes = 0u64;
     let mut last_reported_mib = u32::MAX;
     let mut buf = vec![0u8; 256 * 1024];
-    let mut first_rom: Option<PathBuf> = None;
+    let mut written: Vec<PathBuf> = Vec::new();
 
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
@@ -381,17 +461,17 @@ pub fn extract_rom_zip(
             Ok(())
         })();
         drop(out); // closed first: an open file can't be deleted
+        written.push(target);
         if let Err(err) = copied {
             // half a ROM would be listed as a playable one
-            let _ = std::fs::remove_file(&target);
+            for path in &written {
+                let _ = std::fs::remove_file(path);
+            }
             return Err(err);
-        }
-        if first_rom.is_none() {
-            first_rom = Some(target);
         }
     }
 
-    first_rom.ok_or_else(|| anyhow::anyhow!("zip archive contained no files"))
+    written.into_iter().next().ok_or_else(|| anyhow::anyhow!("zip archive contained no files"))
 }
 
 #[cfg(test)]
@@ -403,6 +483,31 @@ mod tests {
         let dirs: std::collections::HashSet<_> = ROM_CONSOLES.iter().map(|c| c.default_dir).collect();
         assert_eq!(dirs.len(), ROM_CONSOLES.len());
         assert_eq!(default_dir("ds"), "ux0:data/dsvita");
+    }
+
+    #[test]
+    fn dreamcast_games_do_not_share_a_folder() {
+        let dir = || PathBuf::from("ux0:data/x");
+        assert_eq!(game_dir("dreamcast", dir(), "Game v1.000 (US)[!].zip"), dir().join("Game v1.000 (US)[!]"));
+        assert_eq!(game_dir("dreamcast", dir(), "../../app/Game.zip"), dir().join("Game"));
+        assert_eq!(game_dir("gba", dir(), "Game.zip"), dir());
+    }
+
+    #[test]
+    fn flycast_gets_the_folder_once_and_keeps_its_settings() {
+        let dir = "ux0:data/flycast/roms";
+        let line = "Dreamcast.ContentPath = ux0:data/flycast/roms";
+        assert_eq!(with_flycast_dir("", dir).unwrap(), format!("[config]\n{line}\n"));
+        let config = "[audio]\nbackend = auto\n\n[config]\nDreamcast.Region = 1\n\n[input]\na = b\n";
+        let added = with_flycast_dir(config, dir).unwrap();
+        assert_eq!(added, config.replace("[config]\n", &format!("[config]\n{line}\n")));
+        assert_eq!(with_flycast_dir(&added, dir), None);
+        let of = |value: &str| format!("[config]\nDreamcast.ContentPath = {value}\n");
+        assert_eq!(with_flycast_dir(&of(""), dir).unwrap(), of(dir));
+        assert_eq!(with_flycast_dir(&of("uma0:/dc"), dir).unwrap(), of("uma0:/dc;ux0:data/flycast/roms"));
+        assert_eq!(with_flycast_dir(&of("ux0:/data/flycast/roms2"), dir).unwrap(), of("ux0:/data/flycast/roms2;ux0:data/flycast/roms"));
+        assert_eq!(with_flycast_dir(&of("uma0:/dc;ux0:/data/flycast/"), dir), None, "the parent is scanned too");
+        assert_eq!(with_flycast_dir(&of("\"ux0:/a;b\""), dir), None);
     }
 
     #[test]

@@ -2081,8 +2081,7 @@ fn requirements_block(
                             .size(FONT_BODY)
                             .color(pal().text),
                     );
-                    if installed
-                        && item.status == ReqStatus::Missing
+                    if item.status == ReqStatus::Missing
                         && let Some(dep) =
                             crate::install::requirements::dependency(apps, &item.text)
                     {

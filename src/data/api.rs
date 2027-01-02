@@ -221,6 +221,8 @@ struct RawApp {
     #[serde(default)]
     requires: Vec<String>,
     #[serde(default)]
+    required_plugins: Vec<crate::install::requirements::RequiredPlugin>,
+    #[serde(default)]
     kernel_priority: Option<i32>,
     #[serde(default)]
     reboot_required: Option<bool>,
@@ -328,7 +330,10 @@ impl RawApp {
             .unwrap_or_else(|| "unknown".to_owned());
         let description = self.description.unwrap_or_default();
         let long_description = self.long_description.unwrap_or_default();
-        let requirements = self.requirements.unwrap_or_default();
+        let requirements = crate::install::requirements::with_plugins(
+            &self.requirements.unwrap_or_default(),
+            &self.required_plugins,
+        );
         let changelog = self.changelog.unwrap_or_default();
         let version = self.version.unwrap_or_else(|| "1.0".to_owned());
         // Single VitaForge catalog — no per-feed source tags from the API.

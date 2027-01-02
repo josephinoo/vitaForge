@@ -47,12 +47,53 @@ fn parse_line(line: &str, titleid: &str) -> Option<(String, String)> {
     Some((item.to_owned(), dir.to_owned()))
 }
 
+/// The files of "a.skprx" or "fd_fix.skprx OR repatch_ex.skprx"; None when `item` is prose.
+fn plain_files(item: &str) -> Option<Vec<&str>> {
+    let files: Vec<&str> = item.split(" OR ").map(str::trim).collect();
+    files.iter().all(|file| !file.contains(' ') && file.contains('.')).then_some(files)
+}
+
+/// One entry of the API's `required_plugins`.
+#[derive(Debug, serde::Deserialize)]
+pub struct RequiredPlugin {
+    #[serde(default)]
+    file: String,
+    /// Full path, `ur0:tai/kubridge.skprx`.
+    #[serde(default)]
+    path: String,
+}
+
+/// The requirements text with each plugin as a "file in folder" line, the form the page can
+/// check on the card and offer to install.
+pub fn with_plugins(requirements: &str, plugins: &[RequiredPlugin]) -> String {
+    let mut lines: Vec<String> = requirements.lines().map(str::to_owned).collect();
+    for plugin in plugins {
+        let Some((dir, _)) = plugin.path.rsplit_once('/').filter(|_| !plugin.file.is_empty()) else {
+            continue;
+        };
+        let lists = |item: &str| {
+            plain_files(item).is_some_and(|files| files.iter().any(|f| f.eq_ignore_ascii_case(&plugin.file)))
+        };
+        let text = |line: &str| line.trim().trim_start_matches(['-', '*']).trim().to_owned();
+        if lines.iter().any(|line| parse_line(&text(line), "").is_some_and(|(item, _)| lists(&item))) {
+            continue;
+        }
+        match lines.iter_mut().find(|line| lists(&text(line))) {
+            Some(line) => *line = format!("{} in {dir}", line.trim_end()),
+            None => lines.push(format!("- {} in {dir}", plugin.file)),
+        }
+    }
+    lines.join("\n")
+}
+
 pub fn check_line(line: &str, titleid: &str) -> ReqStatus {
     let Some((item, dir)) = parse_line(line, titleid) else {
         return ReqStatus::Unknown;
     };
-    let found = if !item.contains(' ') && item.contains('.') {
-        vita_fs::exists(&format!("{dir}/{item}"))
+    let found = if let Some(files) = plain_files(&item) {
+        // taiHEN plugins work from either card folder.
+        let dirs = if matches!(dir.as_str(), "ur0:tai" | "ux0:tai") { vec!["ur0:tai", "ux0:tai"] } else { vec![dir.as_str()] };
+        dirs.iter().any(|dir| files.iter().any(|file| vita_fs::exists(&format!("{dir}/{file}"))))
     } else {
         vita_fs::list_dir(&dir).is_ok_and(|names| !names.is_empty())
     };
@@ -128,8 +169,7 @@ pub fn invalidate_all() {
 
 fn plain_file_name(line: &str) -> Option<String> {
     let at = line.rfind(" in ")?;
-    let item = line[..at].trim();
-    (!item.contains(' ') && item.contains('.')).then(|| item.to_lowercase())
+    Some(plain_files(line[..at].trim())?.first()?.to_lowercase())
 }
 
 fn url_file(url: &str) -> String {
@@ -157,7 +197,8 @@ pub fn dependency(apps: &[crate::data::AppEntry], line: &str) -> Option<Dependen
     type Hit = Option<(String, String)>;
     static FOUND: OnceLock<Mutex<HashMap<String, (usize, Hit)>>> = OnceLock::new();
     let wanted = plain_file_name(line)?;
-    let (file, dir) = parse_line(line, "")?;
+    let (item, dir) = parse_line(line, "")?;
+    let file = (*plain_files(&item)?.first()?).to_owned();
     if !(dir.starts_with("ur0:tai") || dir.starts_with("ux0:tai")) {
         return None;
     }
@@ -166,9 +207,10 @@ pub fn dependency(apps: &[crate::data::AppEntry], line: &str) -> Option<Dependen
     let hit = match cached {
         Some((count, hit)) if hit.is_some() || count == apps.len() => hit,
         _ => {
+            let stem = wanted.rsplit_once('.').map_or(wanted.as_str(), |(stem, _)| stem);
             let hit = apps
                 .iter()
-                .find(|app| {
+                .filter(|app| {
                     app.platform == crate::data::Platform::Plugin
                         && (url_file(&app.download_url) == wanted
                             || app
@@ -176,6 +218,8 @@ pub fn dependency(apps: &[crate::data::AppEntry], line: &str) -> Option<Dependen
                                 .as_deref()
                                 .is_some_and(|config| config.trim().to_lowercase().ends_with(&wanted)))
                 })
+                // VitaGrafix also ships ioplus.skprx: the plugin named after the file wins.
+                .min_by_key(|app| !app.name.eq_ignore_ascii_case(stem))
                 .map(|app| (app.id.clone(), app.name.clone()));
             found.lock().unwrap_or_else(|e| e.into_inner()).insert(wanted, (apps.len(), hit.clone()));
             hit
@@ -234,6 +278,22 @@ mod tests {
         assert_eq!(parse_line("libshacccg.suprx", "X"), None);
         assert_eq!(parse_line("data in somewhere", "X"), None);
         assert_eq!(parse_line("cfg in ux0:app/ABCD12345/data", "ABCD12345"), None);
+    }
+
+    #[test]
+    fn api_plugins_become_checkable_lines() {
+        let plugin = |file: &str| RequiredPlugin { file: file.into(), path: format!("ur0:tai/{file}") };
+        let plugins = [plugin("kubridge.skprx"), plugin("fd_fix.skprx")];
+        assert_eq!(
+            with_plugins("- libshacccg.suprx\n- kubridge.skprx\n- fd_fix.skprx OR repatch_ex.skprx", &plugins),
+            "- libshacccg.suprx\n- kubridge.skprx in ur0:tai\n- fd_fix.skprx OR repatch_ex.skprx in ur0:tai"
+        );
+        assert_eq!(with_plugins("", &plugins[..1]), "- kubridge.skprx in ur0:tai");
+        let done = "- KuBridge.skprx in ux0:tai";
+        assert_eq!(with_plugins(done, &plugins[..1]), done);
+        assert_eq!(with_plugins("kubridge.skprx (v0.3.1+)", &plugins[..1]), "kubridge.skprx (v0.3.1+)\n- kubridge.skprx in ur0:tai");
+        assert_eq!(with_plugins("- a", &[]), "- a");
+        assert_eq!(plain_file_name("fd_fix.skprx OR repatch_ex.skprx in ur0:tai"), Some("fd_fix.skprx".into()));
     }
 
     #[test]

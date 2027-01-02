@@ -60,7 +60,7 @@ fn read_or_empty(path: &Path) -> Result<String> {
     }
 }
 
-fn write_atomically(path: &Path, text: &str) -> Result<()> {
+pub(crate) fn write_atomically(path: &Path, text: &str) -> Result<()> {
     use std::io::Write;
     if let Some(parent) = path.parent() {
         crate::install::ensure_dir(parent)?;
